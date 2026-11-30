@@ -178,7 +178,7 @@ async fn handle_lease_change(
             // 固定 IP モード、または MAP Rule 選択による MapeParams 計算
             let computed = match config.fixed_ip {
                 Some(ref fixed) => {
-                    match MapeParams::fixed_ip(ce_prefix, ce_prefix_len, fixed.ipv4_addr, fixed.br_addr) {
+                    match MapeParams::fixed_ip(ce_prefix, ce_prefix_len, fixed.ipv4_addr, fixed.br_addr, fixed.interface_id_bits()) {
                         Ok(p) => Some(p),
                         Err(e) => {
                             warn!("cannot build fixed IP params from {ce_prefix}/{ce_prefix_len}: {e}");

@@ -157,14 +157,16 @@ pub struct MapeParams {
 impl MapeParams {
     /// v6プラス 固定 IP サービス用のパラメータを構成する。
     ///
+    /// CE IPv6 アドレスは委任プレフィックスの先頭 /64 に `interface_id` を付けたもの。
     /// ポート制限はなく（PSID offset = 0、PSID length = 0）、全ポートを使用できる。
-    /// `ce_prefix_len` が 64 より長い場合は CE アドレスの IID を置けないため
+    /// `ce_prefix_len` が 64 より長い場合はインターフェース ID を置けないため
     /// `MapEError::InvalidCePrefix` を返す。
     pub fn fixed_ip(
         ce_prefix: Ipv6Addr,
         ce_prefix_len: u8,
         ipv4_addr: Ipv4Addr,
         br_addr: Ipv6Addr,
+        interface_id: u64,
     ) -> Result<Self, MapEError> {
         if ce_prefix_len > 64 {
             return Err(MapEError::InvalidCePrefix);
@@ -172,7 +174,7 @@ impl MapeParams {
         let ce_prefix_bits = u128::from_be_bytes(ce_prefix.octets());
         Ok(MapeParams {
             ipv4_addr,
-            ce_ipv6_addr: calc::build_ce_ipv6_fixed(ce_prefix_bits, ipv4_addr),
+            ce_ipv6_addr: calc::build_ce_ipv6_from_iid(ce_prefix_bits, interface_id),
             br_ipv6_addr: br_addr,
             psid: 0,
             port_params: PortParams {
@@ -206,9 +208,11 @@ mod tests {
             56,
             Ipv4Addr::new(203, 0, 113, 10),
             "2001:db8:ffff::65".parse().unwrap(),
+            0x0012_3456_789a_bc00,
         )
         .unwrap();
-        assert_eq!(p.ce_ipv6_addr, "2001:db8:1:2300:cb:71:a00:0".parse::<Ipv6Addr>().unwrap());
+        // CE アドレスは IPv4 からではなく、指定したインターフェース ID から決まる
+        assert_eq!(p.ce_ipv6_addr, "2001:db8:1:2300:12:3456:789a:bc00".parse::<Ipv6Addr>().unwrap());
         assert_eq!(p.ipv4_addr, Ipv4Addr::new(203, 0, 113, 10));
         assert_eq!(p.br_ipv6_addr, "2001:db8:ffff::65".parse::<Ipv6Addr>().unwrap());
         assert_eq!(p.port_params.psid_offset, 0);
@@ -224,6 +228,7 @@ mod tests {
             80,
             Ipv4Addr::new(203, 0, 113, 10),
             "2001:db8:ffff::65".parse().unwrap(),
+            0x0012_3456_789a_bc00,
         );
         assert!(matches!(r, Err(MapEError::InvalidCePrefix)));
     }

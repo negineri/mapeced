@@ -18,6 +18,33 @@ pub struct FixedIpConfig {
     pub ipv4_addr: Ipv4Addr,
     /// 固定 IP サービスの BR の IPv6 アドレス
     pub br_addr: Ipv6Addr,
+    /// CE IPv6 アドレスのインターフェース ID（下位 64 bit）。ISP から通知された値。
+    /// IPv6 アドレス表記で指定し、上位 64 bit は 0 であること（例: `"::12:3456:789a:bc00"`）。
+    /// 委任プレフィックスの先頭 /64 と組み合わせて CE IPv6 アドレスになる。
+    pub interface_id: Ipv6Addr,
+}
+
+impl FixedIpConfig {
+    /// インターフェース ID の下位 64 bit
+    pub fn interface_id_bits(&self) -> u64 {
+        u128::from_be_bytes(self.interface_id.octets()) as u64
+    }
+
+    fn validate(&self) -> Result<(), MapEError> {
+        let bits = u128::from_be_bytes(self.interface_id.octets());
+        if bits >> 64 != 0 {
+            return Err(MapEError::InvalidConfig(format!(
+                "fixed_ip.interface_id must have the upper 64 bits zero (e.g. \"::12:3456:789a:bc00\"), got {}",
+                self.interface_id
+            )));
+        }
+        if bits == 0 {
+            return Err(MapEError::InvalidConfig(
+                "fixed_ip.interface_id must not be zero".to_string(),
+            ));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -75,6 +102,10 @@ impl Config {
             return Err(MapEError::InvalidConfig(
                 "upstream_interface and tunnel_interface must be different".to_string(),
             ));
+        }
+
+        if let Some(ref fixed) = self.fixed_ip {
+            fixed.validate()?;
         }
 
         if self.fixed_ip.is_some() && self.static_rule {
@@ -464,16 +495,61 @@ mod tests {
             [fixed_ip]
             ipv4_addr = "203.0.113.10"
             br_addr = "2001:db8:ffff::65"
+            interface_id = "::12:3456:789a:bc00"
             "#,
         )
         .unwrap();
-        assert_eq!(
-            cfg.fixed_ip,
-            Some(FixedIpConfig {
-                ipv4_addr: "203.0.113.10".parse().unwrap(),
-                br_addr: "2001:db8:ffff::65".parse().unwrap(),
-            })
+        let fixed = cfg.fixed_ip.unwrap();
+        assert_eq!(fixed.ipv4_addr, "203.0.113.10".parse::<std::net::Ipv4Addr>().unwrap());
+        assert_eq!(fixed.br_addr, "2001:db8:ffff::65".parse::<std::net::Ipv6Addr>().unwrap());
+        assert_eq!(fixed.interface_id_bits(), 0x0012_3456_789a_bc00);
+    }
+
+    #[test]
+    fn test_fixed_ip_missing_interface_id() {
+        let result = parse(
+            r#"
+            upstream_interface = "eth0"
+            tunnel_interface = "ip6tnl0"
+
+            [fixed_ip]
+            ipv4_addr = "203.0.113.10"
+            br_addr = "2001:db8:ffff::65"
+            "#,
         );
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_fixed_ip_interface_id_upper_bits_set() {
+        let result = parse(
+            r#"
+            upstream_interface = "eth0"
+            tunnel_interface = "ip6tnl0"
+
+            [fixed_ip]
+            ipv4_addr = "203.0.113.10"
+            br_addr = "2001:db8:ffff::65"
+            interface_id = "2001:db8::12:3456:789a:bc00"
+            "#,
+        );
+        assert!(matches!(result, Err(MapEError::InvalidConfig(_))));
+    }
+
+    #[test]
+    fn test_fixed_ip_interface_id_zero() {
+        let result = parse(
+            r#"
+            upstream_interface = "eth0"
+            tunnel_interface = "ip6tnl0"
+
+            [fixed_ip]
+            ipv4_addr = "203.0.113.10"
+            br_addr = "2001:db8:ffff::65"
+            interface_id = "::"
+            "#,
+        );
+        assert!(matches!(result, Err(MapEError::InvalidConfig(_))));
     }
 
     #[test]
@@ -500,6 +576,7 @@ mod tests {
             [fixed_ip]
             ipv4_addr = "203.0.113.10"
             br_addr = "2001:db8:ffff::65"
+            interface_id = "::12:3456:789a:bc00"
             br = "2001:db8:ffff::64"
             "#,
         );
@@ -517,6 +594,7 @@ mod tests {
             [fixed_ip]
             ipv4_addr = "203.0.113.10"
             br_addr = "2001:db8:ffff::65"
+            interface_id = "::12:3456:789a:bc00"
             "#,
         );
         assert!(matches!(result, Err(MapEError::InvalidConfig(_))));

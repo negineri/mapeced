@@ -665,6 +665,7 @@ async fn lc_13_apply_cleanup_fixed_ip() {
         56,
         Ipv4Addr::new(203, 0, 113, 10),
         "2404:9200:225:100::65".parse().unwrap(),
+        0x0012_3456_789a_bc00,
     )
     .expect("fixed_ip params");
 
