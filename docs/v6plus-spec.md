@@ -150,12 +150,15 @@ v6プラスではインターフェース識別子のレイアウトが RFC 7597
 ce_ipv6 = rule_ipv6_prefix
 ce_ipv6[rule_prefix_len : rule_prefix_len+ea_len] = ea_bits
 ce_ipv6[128-56 : 128-24]                           = ipv4_addr   (32 bits)
-ce_ipv6[128-24 : 128-8 ]                           = psid << (16 - k)
+ce_ipv6[128-24 : 128-8 ]                           = psid   (16 bit 欄に右詰め、上位は 0)
 # ce_ipv6[128-8 : 128] は 0x00 (暗黙の 0 埋め)
 ```
 
 > RFC 7597 では `ce_ipv6[128-48 : 128-16] = ipv4_addr` だが、
 > v6プラスでは先頭パディングが 8 ビット短いため `128-56` から始まる点が異なる。
+>
+> PSID は 16 ビット欄に**右詰め**で格納する（例: k=8, PSID=0xC4 → IID 下位 24 ビットは `0x00C400`）。
+> NTT 西日本 光クロス上の XG-100NE が BR と通信する際の CE アドレスで確認済み。
 
 ---
 

@@ -79,8 +79,10 @@ pub fn build_ce_ipv6_rfc(
 /// アドレス全体のレイアウト（v6plus-spec.md Draft 準拠）:
 /// `[rule_ipv6_prefix (prefix6_len bits)][EA-bits (ea_len bits)][0x00 (8 bits)][IPv4 (32 bits)][PSID (16 bits)][0x00 (8 bits)]`
 ///
-/// IID: `[0x00(8)] [IPv4(32)] [PSID left-aligned(16)] [0x00(8)]`
-/// PSID フィールド（16 bit）への配置: 左詰め（`psid << (16 - psid_len)` で上位に詰める）。
+/// IID: `[0x00(8)] [IPv4(32)] [PSID right-aligned(16)] [0x00(8)]`
+/// PSID フィールド（16 bit）への配置: 右詰め（上位を 0 埋め）。
+/// 実機（NTT 西日本 光クロス + v6プラス、XG-100NE）のキャプチャで確認済み:
+/// PSID=0xC4 のとき IID 下位 24 bit は `0x00C400` となる。
 #[inline]
 pub fn build_ce_ipv6_v6plus(
     rule_ipv6_prefix: u128,
@@ -94,14 +96,14 @@ pub fn build_ce_ipv6_v6plus(
     let ea_shift = 128 - rule_prefix_len - ea_len;
     let base = rule_ipv6_prefix | ((ea_bits as u128) << ea_shift);
 
-    // IID: [0x00(8)] [IPv4(32)] [PSID left-aligned(16)] [0x00(8)]
-    // bits 55..24: IPv4（<< 24）, bits 23..8: PSID 左詰め（<< 8）
-    let psid_leftpad: u128 = if psid_len == 0 {
+    // IID: [0x00(8)] [IPv4(32)] [PSID right-aligned(16)] [0x00(8)]
+    // bits 55..24: IPv4（<< 24）, bits 23..8: PSID 右詰め（<< 8）
+    let psid_field: u128 = if psid_len == 0 {
         0
     } else {
-        (psid as u128) << (16 - psid_len)
+        (psid as u128) & ((1u128 << psid_len) - 1)
     };
-    let iid = ((u32::from(ipv4_addr) as u128) << 24) | (psid_leftpad << 8);
+    let iid = ((u32::from(ipv4_addr) as u128) << 24) | (psid_field << 8);
 
     let upper = base & (u128::MAX << 64);
     Ipv6Addr::from(upper | iid)
@@ -265,12 +267,12 @@ mod tests {
         // rule: 2001:db8::/32, ea_bits=0x01AB, ea_len=16
         // IPv4=203.0.113.1 (0xCB007101), PSID=0xAB=171, psid_len=8
         //
-        // psid_leftpad = 0xAB << 8 = 0xAB00
-        // IID: (0xCB007101 << 24) | (0xAB00 << 8)
-        //    = 0x00CB007101000000 | 0x0000000000AB0000
-        //    = 0x00CB007101AB0000
-        // groups 4..7: 0x00CB, 0x0071, 0x01AB, 0x0000
-        // → 2001:0db8:01ab:0000:00cb:0071:01ab:0000
+        // psid_field = 0x00AB（右詰め）
+        // IID: (0xCB007101 << 24) | (0x00AB << 8)
+        //    = 0x00CB007101000000 | 0x000000000000AB00
+        //    = 0x00CB00710100AB00
+        // groups 4..7: 0x00CB, 0x0071, 0x0100, 0xAB00
+        // → 2001:0db8:01ab:0000:00cb:0071:0100:ab00
         let rule_prefix: u128 = 0x20010db8_00000000_00000000_00000000;
         let result = build_ce_ipv6_v6plus(
             rule_prefix,
@@ -281,7 +283,7 @@ mod tests {
             0xAB,
             8,
         );
-        let expected = Ipv6Addr::new(0x2001, 0x0db8, 0x01ab, 0x0000, 0x00cb, 0x0071, 0x01ab, 0x0000);
+        let expected = Ipv6Addr::new(0x2001, 0x0db8, 0x01ab, 0x0000, 0x00cb, 0x0071, 0x0100, 0xab00);
         assert_eq!(result, expected);
     }
 
@@ -289,7 +291,7 @@ mod tests {
     fn test_build_ce_ipv6_v6plus_psid_zero() {
         // PSID=0 の境界値テスト
         // ea_bits=0x0500, IPv4=203.0.113.5 (0xCB007105)
-        // psid_leftpad = 0
+        // psid_field = 0
         // IID: (0xCB007105 << 24) | 0 = 0x00CB007105000000
         // groups 4..7: 0x00CB, 0x0071, 0x0500, 0x0000
         let rule_prefix: u128 = 0x20010db8_00000000_00000000_00000000;
@@ -310,11 +312,11 @@ mod tests {
     fn test_build_ce_ipv6_v6plus_psid_max() {
         // PSID=255（最大）の境界値テスト
         // ea_bits=0x00FF, IPv4=203.0.113.0 (0xCB007100)
-        // psid_leftpad = 0xFF << 8 = 0xFF00
-        // IID: (0xCB007100 << 24) | (0xFF00 << 8)
-        //    = 0x00CB007100000000 | 0x0000000000FF0000
-        //    = 0x00CB007100FF0000
-        // groups 4..7: 0x00CB, 0x0071, 0x00FF, 0x0000
+        // psid_field = 0x00FF（右詰め）
+        // IID: (0xCB007100 << 24) | (0x00FF << 8)
+        //    = 0x00CB007100000000 | 0x000000000000FF00
+        //    = 0x00CB00710000FF00
+        // groups 4..7: 0x00CB, 0x0071, 0x0000, 0xFF00
         let rule_prefix: u128 = 0x20010db8_00000000_00000000_00000000;
         let result = build_ce_ipv6_v6plus(
             rule_prefix,
@@ -325,7 +327,7 @@ mod tests {
             255,
             8,
         );
-        let expected = Ipv6Addr::new(0x2001, 0x0db8, 0x00ff, 0x0000, 0x00cb, 0x0071, 0x00ff, 0x0000);
+        let expected = Ipv6Addr::new(0x2001, 0x0db8, 0x00ff, 0x0000, 0x00cb, 0x0071, 0x0000, 0xff00);
         assert_eq!(result, expected);
     }
 }
