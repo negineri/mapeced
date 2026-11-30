@@ -1,206 +1,231 @@
-use std::ffi::OsStr;
-use std::net::Ipv6Addr;
-use std::os::unix::io::{AsFd, AsRawFd, RawFd};
-use std::path::{Path, PathBuf};
+//! systemd-networkd が取得した DHCPv6 IA_PD プレフィックスの監視。
+//!
+//! systemd-networkd は DHCPv6-PD の情報を `/run/systemd/netif/leases/` に書き出さない
+//! （同ディレクトリは DHCPv4 リース専用）。そのため D-Bus の
+//! `org.freedesktop.network1.Manager.DescribeLink(ifindex)` が返す JSON の
+//! `DHCPv6Client.Prefixes` を情報源とする。
+//!
+//! 再取得の契機:
+//! - netlink の IPv6 ルート / アドレス / リンク変化イベント
+//!   （networkd は委任プレフィックスに対し `unreachable <prefix> proto dhcp` を追加・削除する）
+//! - 取りこぼし対策の定期ポーリング
 
-use nix::net::if_::if_nametoindex;
-use nix::sys::inotify::{AddWatchFlags, InitFlags, Inotify};
-use tokio::io::unix::AsyncFd;
+use std::net::Ipv6Addr;
+use std::time::Duration;
+
+use serde::Deserialize;
 use tokio::sync::watch;
-use tracing::warn;
 
 use crate::error::MapEError;
 
-const LEASES_DIR: &str = "/run/systemd/netif/leases/";
+/// networkd の D-Bus 名・オブジェクトパス・インターフェース
+const NETWORKD_BUS_NAME: &str = "org.freedesktop.network1";
+const NETWORKD_OBJECT_PATH: &str = "/org/freedesktop/network1";
+const NETWORKD_MANAGER_IFACE: &str = "org.freedesktop.network1.Manager";
 
-/// Wrapper to make `Inotify` usable with `AsyncFd` (which requires `AsRawFd`).
-struct InotifyFd(Inotify);
+/// 定期ポーリング間隔（netlink イベント取りこぼし対策）
+const POLL_INTERVAL: Duration = Duration::from_secs(30);
 
-impl AsRawFd for InotifyFd {
-    fn as_raw_fd(&self) -> RawFd {
-        self.0.as_fd().as_raw_fd()
-    }
+/// netlink イベントが連続した場合にまとめるための待ち時間
+const DEBOUNCE: Duration = Duration::from_millis(500);
+
+#[derive(Debug, Deserialize)]
+struct DescribeLink {
+    #[serde(rename = "DHCPv6Client")]
+    dhcpv6_client: Option<Dhcpv6Client>,
 }
 
-impl InotifyFd {
-    fn inner(&self) -> &Inotify {
-        &self.0
-    }
+#[derive(Debug, Deserialize)]
+struct Dhcpv6Client {
+    #[serde(rename = "Prefixes", default)]
+    prefixes: Vec<DelegatedPrefix>,
 }
 
-/// Read the delegated IPv6 prefix from a systemd-networkd lease file.
-/// Looks for a line `PREFIXES=<addr>/<len> ...` and returns the first
-/// prefix with len <= 64 (IA_PD prefix).
-fn read_lease_prefix(path: &Path) -> Option<(Ipv6Addr, u8)> {
-    let content = std::fs::read_to_string(path).ok()?;
-    for line in content.lines() {
-        if let Some(value) = line.strip_prefix("PREFIXES=") {
-            // Take the first whitespace-separated entry
-            if let Some(first) = value.split_whitespace().next()
-                && let Some((addr_str, len_str)) = first.split_once('/')
-                && let Ok(len) = len_str.parse::<u8>()
-                && len <= 64
-                && let Ok(addr) = addr_str.parse::<Ipv6Addr>()
-            {
-                return Some((addr, len));
-            }
-        }
-    }
-    None
+#[derive(Debug, Deserialize)]
+struct DelegatedPrefix {
+    #[serde(rename = "Prefix")]
+    prefix: Vec<u8>,
+    #[serde(rename = "PrefixLength")]
+    prefix_length: u8,
 }
 
-/// Inner watcher logic. Takes the leases directory path and the exact
-/// filename to watch (`ifindex_name`). Exported for integration testing.
+/// `DescribeLink` が返す JSON から IA_PD プレフィックスを取り出す。
 ///
-/// Sends `Some((addr, len))` when a valid prefix is found in the lease file,
-/// or `None` when the lease file is deleted or contains no IA_PD prefix.
-pub async fn run_lease_watcher_inner(
-    leases_dir: &Path,
-    ifindex_name: &str,
-    tx: watch::Sender<Option<(Ipv6Addr, u8)>>,
-) -> Result<(), MapEError> {
-    let lease_path: PathBuf = leases_dir.join(ifindex_name);
-    let ifindex_os = OsStr::new(ifindex_name).to_owned();
+/// プレフィックス長が 64 以下の最初のエントリを返す。
+/// DHCPv6 クライアント情報やプレフィックスが無い場合は `None`。
+pub fn parse_describe_link(json: &str) -> Result<Option<(Ipv6Addr, u8)>, MapEError> {
+    let desc: DescribeLink = serde_json::from_str(json)
+        .map_err(|e| MapEError::NetlinkError(format!("DescribeLink JSON parse failed: {e}")))?;
 
-    // Send initial value if lease file already exists
-    if lease_path.exists() {
-        let initial = read_lease_prefix(&lease_path);
-        let _ = tx.send(initial);
+    let Some(client) = desc.dhcpv6_client else {
+        return Ok(None);
+    };
+
+    for p in client.prefixes {
+        if p.prefix_length > 64 {
+            continue;
+        }
+        let Ok(octets) = <[u8; 16]>::try_from(p.prefix.as_slice()) else {
+            continue;
+        };
+        return Ok(Some((Ipv6Addr::from(octets), p.prefix_length)));
     }
+    Ok(None)
+}
 
-    // Create inotify instance
-    let inotify = Inotify::init(InitFlags::IN_CLOEXEC | InitFlags::IN_NONBLOCK).map_err(|e| {
-        MapEError::NetlinkError(format!("inotify init failed: {e}"))
-    })?;
+/// D-Bus 経由で networkd に問い合わせ、現在の IA_PD プレフィックスを返す。
+async fn query_prefix(
+    conn: &zbus::Connection,
+    ifindex: u32,
+) -> Result<Option<(Ipv6Addr, u8)>, MapEError> {
+    let ifindex_i32 = i32::try_from(ifindex)
+        .map_err(|_| MapEError::NetlinkError(format!("ifindex out of range: {ifindex}")))?;
 
-    // Watch the leases directory for writes, moves, and deletes
-    inotify
-        .add_watch(
-            leases_dir,
-            AddWatchFlags::IN_CLOSE_WRITE
-                | AddWatchFlags::IN_MOVED_TO
-                | AddWatchFlags::IN_DELETE,
+    let reply = conn
+        .call_method(
+            Some(NETWORKD_BUS_NAME),
+            NETWORKD_OBJECT_PATH,
+            Some(NETWORKD_MANAGER_IFACE),
+            "DescribeLink",
+            &(ifindex_i32,),
         )
-        .map_err(|e| MapEError::NetlinkError(format!("inotify add_watch failed: {e}")))?;
+        .await
+        .map_err(|e| MapEError::NetlinkError(format!("networkd DescribeLink failed: {e}")))?;
 
-    let async_fd = AsyncFd::new(InotifyFd(inotify)).map_err(|e| {
-        MapEError::NetlinkError(format!("AsyncFd::new failed: {e}"))
-    })?;
+    let json: String = reply
+        .body()
+        .deserialize()
+        .map_err(|e| MapEError::NetlinkError(format!("DescribeLink reply decode failed: {e}")))?;
 
-    loop {
-        let mut guard = async_fd.readable().await.map_err(|e| {
-            MapEError::NetlinkError(format!("readable() failed: {e}"))
-        })?;
-
-        let result = guard.try_io(|fd| {
-            fd.get_ref()
-                .inner()
-                .read_events()
-                .map_err(|e| std::io::Error::from_raw_os_error(e as i32))
-        });
-
-        match result {
-            Ok(Ok(events)) => {
-                for event in events {
-                    let matches = event
-                        .name
-                        .as_deref()
-                        .map(|n| n == ifindex_os.as_os_str())
-                        .unwrap_or(false);
-
-                    if !matches {
-                        continue;
-                    }
-
-                    if event.mask.contains(AddWatchFlags::IN_DELETE) {
-                        let _ = tx.send(None);
-                    } else {
-                        let prefix = read_lease_prefix(&lease_path);
-                        let _ = tx.send(prefix);
-                    }
-                }
-            }
-            Ok(Err(e)) => {
-                warn!("inotify read error: {e}");
-            }
-            Err(_would_block) => {
-                // WouldBlock: continue
-                continue;
-            }
-        }
-    }
+    parse_describe_link(&json)
 }
 
-/// Watch the systemd-networkd lease file for the given interface and send
-/// prefix updates via `tx`.
+/// netlink のルート / アドレス / リンク変化を購読する受信チャネルを作る。
+fn subscribe_netlink() -> Result<
+    futures::channel::mpsc::UnboundedReceiver<(
+        netlink_packet_core::NetlinkMessage<netlink_packet_route::RouteNetlinkMessage>,
+        netlink_sys::SocketAddr,
+    )>,
+    MapEError,
+> {
+    use rtnetlink::constants::{RTMGRP_IPV6_IFADDR, RTMGRP_IPV6_ROUTE, RTMGRP_LINK};
+    use netlink_sys::{AsyncSocket, SocketAddr};
+
+    let (mut conn, _handle, messages) =
+        rtnetlink::new_connection().map_err(|e| MapEError::NetlinkError(e.to_string()))?;
+    let groups = RTMGRP_IPV6_ROUTE | RTMGRP_IPV6_IFADDR | RTMGRP_LINK;
+    conn.socket_mut()
+        .socket_mut()
+        .bind(&SocketAddr::new(0, groups))
+        .map_err(|e| MapEError::NetlinkError(format!("netlink bind failed: {e}")))?;
+    tokio::spawn(conn);
+    Ok(messages)
+}
+
+/// 指定インターフェースの IA_PD プレフィックスを監視し、変化があれば `tx` に送る。
 ///
-/// Sends `Some((addr, len))` when a valid prefix is found, or `None` when
-/// the lease file is deleted.
+/// プレフィックスが得られた場合は `Some((addr, len))`、失われた場合は `None` を送る。
+/// D-Bus 問い合わせに失敗した場合は状態を変えずにログを出して次の契機を待つ。
 pub async fn run_lease_watcher(
     ifname: &str,
     tx: watch::Sender<Option<(Ipv6Addr, u8)>>,
 ) -> Result<(), MapEError> {
-    let ifindex = if_nametoindex(ifname).map_err(|e| {
-        MapEError::NetlinkError(format!("if_nametoindex({ifname}): {e}"))
-    })?;
+    use futures::StreamExt;
+    use nix::net::if_::if_nametoindex;
+    use tracing::{debug, info, warn};
 
-    let leases_dir = Path::new(LEASES_DIR);
-    if !leases_dir.exists() {
-        return Err(MapEError::InvalidConfig(format!(
-            "leases directory not found: {LEASES_DIR}"
-        )));
+    let ifindex = if_nametoindex(ifname)
+        .map_err(|e| MapEError::NetlinkError(format!("if_nametoindex({ifname}): {e}")))?;
+
+    let conn = zbus::Connection::system()
+        .await
+        .map_err(|e| MapEError::NetlinkError(format!("D-Bus system bus connect failed: {e}")))?;
+
+    let mut events = subscribe_netlink()?;
+    let mut ticker = tokio::time::interval(POLL_INTERVAL);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+    loop {
+        match query_prefix(&conn, ifindex).await {
+            Ok(prefix) => {
+                tx.send_if_modified(|cur| {
+                    if *cur == prefix {
+                        return false;
+                    }
+                    match prefix {
+                        Some((addr, len)) => info!("delegated prefix on {ifname}: {addr}/{len}"),
+                        None => info!("delegated prefix on {ifname} lost"),
+                    }
+                    *cur = prefix;
+                    true
+                });
+            }
+            Err(e) => warn!("{e}"),
+        }
+
+        tokio::select! {
+            _ = ticker.tick() => {}
+            msg = events.next() => {
+                if msg.is_none() {
+                    return Err(MapEError::NetlinkError("netlink event stream closed".into()));
+                }
+                // 連続するイベントをまとめる
+                tokio::time::sleep(DEBOUNCE).await;
+                let mut drained = 0usize;
+                while events.try_recv().is_ok() {
+                    drained += 1;
+                }
+                debug!("netlink change detected ({} more queued)", drained);
+            }
+        }
     }
-
-    run_lease_watcher_inner(leases_dir, &ifindex.to_string(), tx).await
 }
 
 #[cfg(test)]
 mod tests {
-    use std::io::Write;
-    use std::net::Ipv6Addr;
-
-    use super::read_lease_prefix;
-
-    fn write_temp_file(content: &str) -> tempfile::NamedTempFile {
-        let mut f = tempfile::NamedTempFile::new().expect("failed to create temp file");
-        f.write_all(content.as_bytes()).expect("failed to write");
-        f
-    }
+    use super::*;
 
     #[test]
-    fn test_read_valid_prefix() {
-        let f = write_temp_file("PREFIXES=2404:9200:225:100::/48\n");
-        let result = read_lease_prefix(f.path());
+    fn test_parse_prefix() {
+        // networkctl status --json=short の DHCPv6Client 部分と同形式
+        let json = r#"{"Index":2,"Name":"eth0","DHCPv6Client":{"Prefixes":[{"Prefix":[32,1,13,184,0,1,2,0,0,0,0,0,0,0,0,0],"PrefixLength":56,"PreferredLifetimeUSec":1,"ValidLifetimeUSec":2}],"DUID":[0,3,0,1]}}"#;
         assert_eq!(
-            result,
-            Some(("2404:9200:225:100::".parse::<Ipv6Addr>().unwrap(), 48))
+            parse_describe_link(json).unwrap(),
+            Some(("2001:db8:1:200::".parse().unwrap(), 56))
         );
     }
 
     #[test]
-    fn test_read_multiple_prefixes() {
-        let f = write_temp_file(
-            "PREFIXES=2404:9200:225:100::/48 2404:9200:225:200::/48\n",
-        );
-        let result = read_lease_prefix(f.path());
+    fn test_parse_skips_too_long_prefix() {
+        let json = r#"{"DHCPv6Client":{"Prefixes":[
+            {"Prefix":[32,1,13,184,0,0,0,0,0,0,0,0,0,0,0,1],"PrefixLength":128},
+            {"Prefix":[32,1,13,184,0,2,0,0,0,0,0,0,0,0,0,0],"PrefixLength":48}]}}"#;
         assert_eq!(
-            result,
-            Some(("2404:9200:225:100::".parse::<Ipv6Addr>().unwrap(), 48))
+            parse_describe_link(json).unwrap(),
+            Some(("2001:db8:2::".parse().unwrap(), 48))
         );
     }
 
     #[test]
-    fn test_skip_too_long_prefix() {
-        // len=128 > 64, should be skipped
-        let f = write_temp_file("PREFIXES=2404:9200:225:100::1/128\n");
-        let result = read_lease_prefix(f.path());
-        assert_eq!(result, None);
+    fn test_parse_no_dhcpv6_client() {
+        let json = r#"{"Index":2,"Name":"eth0"}"#;
+        assert_eq!(parse_describe_link(json).unwrap(), None);
     }
 
     #[test]
-    fn test_no_prefixes() {
-        let f = write_temp_file("ADDRESS=2404:9200:225:100::1\nROUTER=fe80::1\n");
-        let result = read_lease_prefix(f.path());
-        assert_eq!(result, None);
+    fn test_parse_no_prefixes() {
+        let json = r#"{"DHCPv6Client":{"Lease":{"Timeout1USec":1},"DUID":[0,3]}}"#;
+        assert_eq!(parse_describe_link(json).unwrap(), None);
+    }
+
+    #[test]
+    fn test_parse_invalid_prefix_bytes() {
+        let json = r#"{"DHCPv6Client":{"Prefixes":[{"Prefix":[32,1],"PrefixLength":56}]}}"#;
+        assert_eq!(parse_describe_link(json).unwrap(), None);
+    }
+
+    #[test]
+    fn test_parse_invalid_json() {
+        assert!(parse_describe_link("not json").is_err());
     }
 }
