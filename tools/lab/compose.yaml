@@ -1,0 +1,47 @@
+# mapeced 疑似 ISP 環境
+#
+#   ce ── eth0 ═══ wan0 ── isp ── core0 ═══ eth0 ── inet
+#
+# Docker のネットワーク機能（IPAM・iptables・IPv6 設定）が干渉しないよう、
+# すべて network_mode: none とし、lab.sh が veth でコンテナ同士をつなぐ。
+# 使い方は README.md を参照。
+
+name: mapeced-lab
+
+services:
+  # CE: systemd（PID 1）+ systemd-networkd + mapeced
+  ce:
+    build: ce
+    hostname: ce
+    privileged: true
+    network_mode: none
+    tmpfs:
+      - /run
+      - /run/lock
+      - /tmp
+    sysctls:
+      net.ipv6.conf.all.disable_ipv6: "0"
+      net.ipv6.conf.default.disable_ipv6: "0"
+    volumes:
+      # ホストでビルドした mapeced（ホストと同じアーキテクチャ・glibc 互換が必要）
+      - ${MAPECED_BIN:-../../target/release/mapeced}:/usr/sbin/mapeced:ro
+      - ../../contrib/mapeced.service:/etc/systemd/system/mapeced.service:ro
+      - ./ce/10-wan.network:/etc/systemd/network/10-wan.network:ro
+      - ./ce/mapeced:/etc/mapeced-lab:ro
+
+  # ISP: RA（radvd）+ DHCPv6-PD（Kea）+ 疑似 BR（ip6tnl + nftables）
+  isp:
+    build: isp
+    hostname: isp
+    privileged: true
+    network_mode: none
+    env_file: lab.env
+
+  # インターネット側のホスト。接続元の IPv4 アドレスとポートを返す HTTP サーバー
+  inet:
+    build: inet
+    hostname: inet
+    cap_add:
+      - NET_ADMIN
+    network_mode: none
+    env_file: lab.env

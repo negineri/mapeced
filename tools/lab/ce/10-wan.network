@@ -1,0 +1,21 @@
+# README の「WAN 側 systemd-networkd の設定」と同じ内容（フレッツ光クロス実機で確認済み）
+[Match]
+Name=eth0
+
+[Network]
+DHCP=ipv6
+IPv6AcceptRA=yes
+LinkLocalAddressing=ipv6
+KeepConfiguration=dhcp-on-stop
+
+[DHCPv6]
+WithoutRA=solicit
+PrefixDelegationHint=::/56
+UseDelegatedPrefix=yes
+UseAddress=no
+SendHostname=no
+RapidCommit=no
+DUIDType=link-layer
+
+[Link]
+RequiredForOnline=no
