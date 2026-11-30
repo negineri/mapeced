@@ -211,8 +211,8 @@ pub fn build_ce_ipv6_rfc(
 ///     base = rule_ipv6_prefix | ((ea_bits as u128) << (128 - rule_prefix_len - ea_len))
 ///   残り下位 64 ビットが IID（`v6plus-spec.md` の擬似コード参照）:
 ///   IID: [0x00(8)] [IPv4(32)] [PSID(16)] [0x00(8)]
-///   PSID フィールド（16 bit）への配置: v6プラス仕様に従い**左詰め**（`psid << (16 - psid_len)` で上位に詰める）。
-///   すなわち `v6plus-spec.md` の `psid << (16 - k)` に相当し、`psid_len` がシフト量の計算に使用される。
+///   PSID フィールド（16 bit）への配置: **右詰め**（上位を 0 埋め）。実機（XG-100NE）のキャプチャで確認済み。
+///   `psid_len` は PSID 値のマスクに使用される。
 pub fn build_ce_ipv6_v6plus(
     rule_ipv6_prefix: u128,
     rule_prefix_len: u8,

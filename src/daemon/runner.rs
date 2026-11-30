@@ -31,7 +31,8 @@ pub async fn run(config: Config) -> Result<(), MapEError> {
 
     // 2. キャッシュ読み込み（static_rule = false かつ cache_file が Some の場合）
     let mut initial_rules: Vec<MapRule> = Vec::new();
-    if !config.static_rule
+    if config.fixed_ip.is_none()
+        && !config.static_rule
         && let Some(ref cache_path) = config.map_rules_cache_file
         && cache_path.exists()
     {
@@ -52,7 +53,12 @@ pub async fn run(config: Config) -> Result<(), MapEError> {
     }
 
     // 3. 静的ルール設定（static_rule = true の場合）
-    if config.static_rule {
+    if let Some(ref fixed) = config.fixed_ip {
+        info!(
+            "fixed IP mode: ipv4={} br={} (MAP-E disabled)",
+            fixed.ipv4_addr, fixed.br_addr
+        );
+    } else if config.static_rule {
         let rules = crate::map::static_rules::static_rules();
         initial_rules = rules.to_vec();
         info!("using {} static MAP rules", initial_rules.len());
@@ -74,8 +80,10 @@ pub async fn run(config: Config) -> Result<(), MapEError> {
         }
     });
 
-    // capture タスク（static_rule = false の場合のみ）
-    let mut capture_rx_opt: Option<mpsc::Receiver<Vec<MapRule>>> = if !config.static_rule {
+    // capture タスク（MAP-E かつ static_rule = false の場合のみ）
+    let mut capture_rx_opt: Option<mpsc::Receiver<Vec<MapRule>>> = if config.fixed_ip.is_none()
+        && !config.static_rule
+    {
         let (capture_tx, capture_rx) = mpsc::channel::<Vec<MapRule>>(16);
         let upstream_for_capture = config.upstream_interface.clone();
         tokio::spawn(async move {
@@ -167,9 +175,23 @@ async fn handle_lease_change(
             }
         }
         Some((ce_prefix, ce_prefix_len)) => {
-            // MAP Rule 選択と MapeParams 計算
-            let use_v6plus = config.ce_calc.use_v6plus();
-            match select_and_compute(&state.pending_map_rules, ce_prefix, ce_prefix_len, config.p_exclude_max, use_v6plus) {
+            // 固定 IP モード、または MAP Rule 選択による MapeParams 計算
+            let computed = match config.fixed_ip {
+                Some(ref fixed) => {
+                    match MapeParams::fixed_ip(ce_prefix, ce_prefix_len, fixed.ipv4_addr, fixed.br_addr, fixed.interface_id_bits()) {
+                        Ok(p) => Some(p),
+                        Err(e) => {
+                            warn!("cannot build fixed IP params from {ce_prefix}/{ce_prefix_len}: {e}");
+                            return;
+                        }
+                    }
+                }
+                None => {
+                    let use_v6plus = config.ce_calc.use_v6plus();
+                    select_and_compute(&state.pending_map_rules, ce_prefix, ce_prefix_len, config.p_exclude_max, use_v6plus)
+                }
+            };
+            match computed {
                 Some(new_params) => {
                     info!(
                         "computed MAP-E params: ce_ipv6={} ipv4={}",

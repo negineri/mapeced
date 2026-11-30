@@ -1,3 +1,4 @@
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 use serde::Deserialize;
 
@@ -6,6 +7,44 @@ use crate::map::static_rules::CeCalcMethod;
 
 fn default_p_exclude_max() -> u16 {
     1023
+}
+
+/// v6プラス 固定 IP サービスの設定。
+/// 指定した場合は MAP-E（MAP ルール）を使わず、固定 IPv4 アドレス用のトンネルを張る。
+#[derive(Debug, Deserialize, Clone, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct FixedIpConfig {
+    /// ISP から割り当てられた固定 IPv4 アドレス
+    pub ipv4_addr: Ipv4Addr,
+    /// 固定 IP サービスの BR の IPv6 アドレス
+    pub br_addr: Ipv6Addr,
+    /// CE IPv6 アドレスのインターフェース ID（下位 64 bit）。ISP から通知された値。
+    /// IPv6 アドレス表記で指定し、上位 64 bit は 0 であること（例: `"::12:3456:789a:bc00"`）。
+    /// 委任プレフィックスの先頭 /64 と組み合わせて CE IPv6 アドレスになる。
+    pub interface_id: Ipv6Addr,
+}
+
+impl FixedIpConfig {
+    /// インターフェース ID の下位 64 bit
+    pub fn interface_id_bits(&self) -> u64 {
+        u128::from_be_bytes(self.interface_id.octets()) as u64
+    }
+
+    fn validate(&self) -> Result<(), MapEError> {
+        let bits = u128::from_be_bytes(self.interface_id.octets());
+        if bits >> 64 != 0 {
+            return Err(MapEError::InvalidConfig(format!(
+                "fixed_ip.interface_id must have the upper 64 bits zero (e.g. \"::12:3456:789a:bc00\"), got {}",
+                self.interface_id
+            )));
+        }
+        if bits == 0 {
+            return Err(MapEError::InvalidConfig(
+                "fixed_ip.interface_id must not be zero".to_string(),
+            ));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -26,6 +65,9 @@ pub struct Config {
     pub ce_calc: CeCalcMethod,
     #[serde(default = "default_p_exclude_max")]
     pub p_exclude_max: u16,
+    /// v6プラス 固定 IP サービスを使う場合に指定する（MAP-E は無効になる）。
+    #[serde(default)]
+    pub fixed_ip: Option<FixedIpConfig>,
 }
 
 fn validate_interface_name(name: &str, field: &str) -> Result<(), MapEError> {
@@ -59,6 +101,17 @@ impl Config {
         if self.upstream_interface == self.tunnel_interface {
             return Err(MapEError::InvalidConfig(
                 "upstream_interface and tunnel_interface must be different".to_string(),
+            ));
+        }
+
+        if let Some(ref fixed) = self.fixed_ip {
+            fixed.validate()?;
+        }
+
+        if self.fixed_ip.is_some() && self.static_rule {
+            return Err(MapEError::InvalidConfig(
+                "fixed_ip and static_rule cannot be used together (fixed_ip disables MAP-E)"
+                    .to_string(),
             ));
         }
 
@@ -418,5 +471,132 @@ mod tests {
     fn test_load_config_not_found() {
         let result = load_config(Path::new("/nonexistent/path/config.toml"));
         assert!(matches!(result, Err(MapEError::ConfigNotFound { .. })));
+    }
+
+    #[test]
+    fn test_fixed_ip_default_none() {
+        let cfg = parse(
+            r#"
+            upstream_interface = "eth0"
+            tunnel_interface = "ip6tnl0"
+            "#,
+        )
+        .unwrap();
+        assert_eq!(cfg.fixed_ip, None);
+    }
+
+    #[test]
+    fn test_fixed_ip() {
+        let cfg = parse(
+            r#"
+            upstream_interface = "eth0"
+            tunnel_interface = "ip6tnl0"
+
+            [fixed_ip]
+            ipv4_addr = "203.0.113.10"
+            br_addr = "2001:db8:ffff::65"
+            interface_id = "::12:3456:789a:bc00"
+            "#,
+        )
+        .unwrap();
+        let fixed = cfg.fixed_ip.unwrap();
+        assert_eq!(fixed.ipv4_addr, "203.0.113.10".parse::<std::net::Ipv4Addr>().unwrap());
+        assert_eq!(fixed.br_addr, "2001:db8:ffff::65".parse::<std::net::Ipv6Addr>().unwrap());
+        assert_eq!(fixed.interface_id_bits(), 0x0012_3456_789a_bc00);
+    }
+
+    #[test]
+    fn test_fixed_ip_missing_interface_id() {
+        let result = parse(
+            r#"
+            upstream_interface = "eth0"
+            tunnel_interface = "ip6tnl0"
+
+            [fixed_ip]
+            ipv4_addr = "203.0.113.10"
+            br_addr = "2001:db8:ffff::65"
+            "#,
+        );
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_fixed_ip_interface_id_upper_bits_set() {
+        let result = parse(
+            r#"
+            upstream_interface = "eth0"
+            tunnel_interface = "ip6tnl0"
+
+            [fixed_ip]
+            ipv4_addr = "203.0.113.10"
+            br_addr = "2001:db8:ffff::65"
+            interface_id = "2001:db8::12:3456:789a:bc00"
+            "#,
+        );
+        assert!(matches!(result, Err(MapEError::InvalidConfig(_))));
+    }
+
+    #[test]
+    fn test_fixed_ip_interface_id_zero() {
+        let result = parse(
+            r#"
+            upstream_interface = "eth0"
+            tunnel_interface = "ip6tnl0"
+
+            [fixed_ip]
+            ipv4_addr = "203.0.113.10"
+            br_addr = "2001:db8:ffff::65"
+            interface_id = "::"
+            "#,
+        );
+        assert!(matches!(result, Err(MapEError::InvalidConfig(_))));
+    }
+
+    #[test]
+    fn test_fixed_ip_missing_br_addr() {
+        let result = parse(
+            r#"
+            upstream_interface = "eth0"
+            tunnel_interface = "ip6tnl0"
+
+            [fixed_ip]
+            ipv4_addr = "203.0.113.10"
+            "#,
+        );
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_fixed_ip_unknown_field() {
+        let result = parse(
+            r#"
+            upstream_interface = "eth0"
+            tunnel_interface = "ip6tnl0"
+
+            [fixed_ip]
+            ipv4_addr = "203.0.113.10"
+            br_addr = "2001:db8:ffff::65"
+            interface_id = "::12:3456:789a:bc00"
+            br = "2001:db8:ffff::64"
+            "#,
+        );
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_fixed_ip_with_static_rule_is_error() {
+        let result = parse(
+            r#"
+            upstream_interface = "eth0"
+            tunnel_interface = "ip6tnl0"
+            static_rule = true
+
+            [fixed_ip]
+            ipv4_addr = "203.0.113.10"
+            br_addr = "2001:db8:ffff::65"
+            interface_id = "::12:3456:789a:bc00"
+            "#,
+        );
+        assert!(matches!(result, Err(MapEError::InvalidConfig(_))));
     }
 }

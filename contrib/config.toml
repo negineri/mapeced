@@ -23,3 +23,12 @@ tunnel_interface = "mape0"
 # "rfc7597" : RFC 7597 標準方式
 # "draft"   : Internet Draft 方式（v6プラス・OCN VC 等）
 # ce_calc = "draft"
+
+# ── v6プラス 固定 IP サービス ─────────────────────────────────────────────
+
+# 指定すると MAP-E を無効にし、固定 IPv4 アドレス用のトンネルを張る
+# （static_rule = true とは併用不可）
+# [fixed_ip]
+# ipv4_addr    = "203.0.113.10"
+# br_addr      = "2404:9200:225:100::65"
+# interface_id = "::12:3456:789a:bc00"

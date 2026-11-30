@@ -153,3 +153,83 @@ pub struct MapeParams {
     /// マッチした `MapRule::prefix4_len`。FMR ルート設定時（`is_fmr == true`）に使用する。
     pub fmr_prefix4_len: u8,
 }
+
+impl MapeParams {
+    /// v6プラス 固定 IP サービス用のパラメータを構成する。
+    ///
+    /// CE IPv6 アドレスは委任プレフィックスの先頭 /64 に `interface_id` を付けたもの。
+    /// ポート制限はなく（PSID offset = 0、PSID length = 0）、全ポートを使用できる。
+    /// `ce_prefix_len` が 64 より長い場合はインターフェース ID を置けないため
+    /// `MapEError::InvalidCePrefix` を返す。
+    pub fn fixed_ip(
+        ce_prefix: Ipv6Addr,
+        ce_prefix_len: u8,
+        ipv4_addr: Ipv4Addr,
+        br_addr: Ipv6Addr,
+        interface_id: u64,
+    ) -> Result<Self, MapEError> {
+        if ce_prefix_len > 64 {
+            return Err(MapEError::InvalidCePrefix);
+        }
+        let ce_prefix_bits = u128::from_be_bytes(ce_prefix.octets());
+        Ok(MapeParams {
+            ipv4_addr,
+            ce_ipv6_addr: calc::build_ce_ipv6_from_iid(ce_prefix_bits, interface_id),
+            br_ipv6_addr: br_addr,
+            psid: 0,
+            port_params: PortParams {
+                psid_offset: 0,
+                psid_len: 0,
+                psid: Some(0),
+            },
+            port_ranges: vec![(0, u16::MAX)],
+            port_start: 0,
+            port_end: u16::MAX,
+            is_fmr: false,
+            fmr_ipv4_prefix: Ipv4Addr::UNSPECIFIED,
+            fmr_prefix4_len: 0,
+        })
+    }
+
+    /// ポート制限がない（固定 IP）パラメータかどうか
+    pub fn is_unrestricted(&self) -> bool {
+        self.port_params.psid_len == 0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_fixed_ip_params() {
+        let p = MapeParams::fixed_ip(
+            "2001:db8:1:2300::".parse().unwrap(),
+            56,
+            Ipv4Addr::new(203, 0, 113, 10),
+            "2001:db8:ffff::65".parse().unwrap(),
+            0x0012_3456_789a_bc00,
+        )
+        .unwrap();
+        // CE アドレスは IPv4 からではなく、指定したインターフェース ID から決まる
+        assert_eq!(p.ce_ipv6_addr, "2001:db8:1:2300:12:3456:789a:bc00".parse::<Ipv6Addr>().unwrap());
+        assert_eq!(p.ipv4_addr, Ipv4Addr::new(203, 0, 113, 10));
+        assert_eq!(p.br_ipv6_addr, "2001:db8:ffff::65".parse::<Ipv6Addr>().unwrap());
+        assert_eq!(p.port_params.psid_offset, 0);
+        assert!(p.is_unrestricted());
+        assert!(!p.port_ranges.is_empty());
+        assert!(!p.is_fmr);
+    }
+
+    #[test]
+    fn test_fixed_ip_rejects_prefix_longer_than_64() {
+        let r = MapeParams::fixed_ip(
+            "2001:db8:1:2300::".parse().unwrap(),
+            80,
+            Ipv4Addr::new(203, 0, 113, 10),
+            "2001:db8:ffff::65".parse().unwrap(),
+            0x0012_3456_789a_bc00,
+        );
+        assert!(matches!(r, Err(MapEError::InvalidCePrefix)));
+    }
+}

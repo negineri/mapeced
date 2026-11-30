@@ -11,7 +11,7 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 use mapeced::config::Config;
 use mapeced::daemon::lifecycle::{apply, cleanup, startup_cleanup, update};
 use mapeced::daemon::state::DaemonState;
-use mapeced::map::rule::{MapRule, PortParams};
+use mapeced::map::rule::{MapRule, MapeParams, PortParams};
 use mapeced::map::static_rules::CeCalcMethod;
 use mapeced::nftables::manager::{NftManager, TcManager};
 
@@ -38,6 +38,7 @@ fn test_config() -> Config {
         static_rule: false,
         ce_calc: CeCalcMethod::Rfc7597,
         p_exclude_max: 1023,
+        fixed_ip: None,
     }
 }
 
@@ -645,4 +646,64 @@ async fn lc_12_startup_cleanup_removes_stale_config() {
         !nft_result.status.success(),
         "nft table should be removed by startup_cleanup"
     );
+}
+
+/// lc_13: apply() / cleanup() — 固定 IP モードで設定・削除される。
+/// tc は設定されず、nftables の SNAT はポート範囲なしになる。
+#[tokio::test(flavor = "current_thread")]
+async fn lc_13_apply_cleanup_fixed_ip() {
+    require_cap_net_admin!();
+    let _ns = TestNetns::new().expect("TestNetns::new failed");
+    let (handle, conn) = _ns.rtnetlink_handle().expect("rtnetlink_handle failed");
+    tokio::spawn(conn);
+
+    let config = test_config();
+    let nft = NftManager::new();
+    let tc = TcManager;
+    let params = MapeParams::fixed_ip(
+        "2404:9200:225:100::".parse().unwrap(),
+        56,
+        Ipv4Addr::new(203, 0, 113, 10),
+        "2404:9200:225:100::65".parse().unwrap(),
+        0x0012_3456_789a_bc00,
+    )
+    .expect("fixed_ip params");
+
+    let mut state = DaemonState {
+        params: None,
+        pending_map_rules: vec![],
+        tunnel_ifindex: None,
+        wan_ifindex: LO_IFINDEX,
+    };
+
+    apply(&mut state, params.clone(), &config, &handle, &nft, &tc)
+        .await
+        .expect("apply failed");
+
+    let tunnel_ifindex = state.tunnel_ifindex.expect("tunnel_ifindex should be set");
+    assert_fully_applied(&handle, &params, tunnel_ifindex).await;
+
+    let ruleset = std::process::Command::new("nft")
+        .args(["list", "table", "ip", "mapeced"])
+        .output()
+        .expect("nft list failed");
+    let ruleset = String::from_utf8_lossy(&ruleset.stdout);
+    assert!(
+        ruleset.contains("snat to 203.0.113.10\n"),
+        "SNAT should have no port range:\n{ruleset}"
+    );
+
+    let tc_out = std::process::Command::new("tc")
+        .args(["qdisc", "show", "dev", TNL_NAME])
+        .output()
+        .expect("tc failed");
+    assert!(
+        !String::from_utf8_lossy(&tc_out.stdout).contains("clsact"),
+        "tc clsact should not be configured in fixed IP mode"
+    );
+
+    cleanup(&mut state, &config, &handle, &nft, &tc)
+        .await
+        .expect("cleanup failed");
+    assert_fully_cleaned(&handle, &params).await;
 }

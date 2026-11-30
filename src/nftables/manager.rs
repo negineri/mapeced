@@ -23,9 +23,13 @@ impl NftManager {
     /// nftables は SNAT で連続ポートレンジを指定するのみで、ポート変換の詳細は tc が担当する。
     pub fn generate_ruleset(&self, params: &MapeParams, tunnel_iface: &str) -> String {
         let ce_ipv4 = params.ipv4_addr;
-        let port_start = params.port_start;
-        let port_end = params.port_end;
         let table = &self.table_name;
+        // 固定 IP（ポート制限なし）では送信元ポートをできるだけ保つためポート範囲を付けない
+        let snat_to = if params.is_unrestricted() {
+            format!("{ce_ipv4}")
+        } else {
+            format!("{ce_ipv4}:{}-{}", params.port_start, params.port_end)
+        };
 
         format!(
             "table ip {table} {{\n\
@@ -42,7 +46,7 @@ impl NftManager {
             \t}}\n\
             \tchain {table}-snat {{\n\
             \t\ttype nat hook postrouting priority srcnat - 5; policy accept;\n\
-            \t\toifname \"{tunnel_iface}\" meta l4proto {{ tcp, udp, icmp }} counter snat to {ce_ipv4}:{port_start}-{port_end}\n\
+            \t\toifname \"{tunnel_iface}\" meta l4proto {{ tcp, udp, icmp }} counter snat to {snat_to}\n\
             \t}}\n\
             }}\n"
         )
@@ -440,6 +444,22 @@ mod tests {
 
         // tunnel_iface が正しく埋め込まれること
         assert!(ruleset.contains("oifname \"ip6tnl0\""));
+    }
+
+    #[test]
+    fn test_generate_ruleset_fixed_ip_has_no_port_range() {
+        let nft = NftManager::new();
+        let params = MapeParams::fixed_ip(
+            "2001:db8:1:2300::".parse().unwrap(),
+            56,
+            Ipv4Addr::new(203, 0, 113, 10),
+            "2001:db8:ffff::65".parse().unwrap(),
+            0x0012_3456_789a_bc00,
+        )
+        .unwrap();
+        let ruleset = nft.generate_ruleset(&params, "ip6tnl0");
+        assert!(ruleset.contains("snat to 203.0.113.10\n"), "ruleset:\n{ruleset}");
+        assert!(TcManager::generate_tc_commands(&params, "ip6tnl0").is_empty());
     }
 
     #[test]
