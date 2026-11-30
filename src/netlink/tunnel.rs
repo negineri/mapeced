@@ -1,7 +1,7 @@
 use std::net::Ipv6Addr;
 
-use futures::TryStreamExt;
 use netlink_packet_route::link::{InfoData, InfoKind, LinkAttribute, LinkInfo};
+use nix::net::if_::if_nametoindex;
 use rtnetlink::Handle;
 
 use crate::error::MapEError;
@@ -53,21 +53,25 @@ fn build_iptun_data(local: Ipv6Addr, remote: Ipv6Addr, link_ifindex: u32) -> Vec
 }
 
 /// インターフェース名から ifindex を取得する
-async fn get_link_index(handle: &Handle, name: &str) -> Result<u32, MapEError> {
-    let mut links = handle.link().get().match_name(name.to_string()).execute();
+///
+/// RTM_GETLINK は使わない。応答のリンクメッセージを netlink-packet-route が解析すると、
+/// クレートが知らない新しいカーネルの属性（IFLA_INET6_CONF の拡張など）で警告が出るため。
+fn get_link_index(name: &str) -> Result<u32, MapEError> {
+    if_nametoindex(name)
+        .map_err(|e| MapEError::NetlinkError(format!("interface not found: {name}: {e}")))
+}
 
-    if let Some(msg) = links
-        .try_next()
+/// 名前のインターフェースが存在すれば削除する
+async fn delete_link_if_exists(handle: &Handle, name: &str) -> Result<(), MapEError> {
+    let Ok(ifindex) = get_link_index(name) else {
+        return Ok(());
+    };
+    handle
+        .link()
+        .del(ifindex)
+        .execute()
         .await
-        .map_err(|e| MapEError::NetlinkError(e.to_string()))?
-    {
-        Ok(msg.header.index)
-    } else {
-        Err(MapEError::NetlinkError(format!(
-            "interface not found: {}",
-            name
-        )))
-    }
+        .map_err(|e| MapEError::NetlinkError(e.to_string()))
 }
 
 /// ip6tnl トンネルインターフェースを作成する
@@ -95,7 +99,7 @@ pub async fn create_tunnel(
         .await
         .map_err(|e| MapEError::NetlinkError(e.to_string()))?;
 
-    let ifindex = get_link_index(handle, name).await?;
+    let ifindex = get_link_index(name)?;
 
     if let Some(mtu_val) = mtu {
         handle
@@ -121,23 +125,7 @@ pub async fn create_tunnel(
 
 /// ip6tnl トンネルインターフェースを削除する（存在しない場合は成功を返す）
 pub async fn delete_tunnel(handle: &Handle, name: &str) -> Result<(), MapEError> {
-    let existing = handle
-        .link()
-        .get()
-        .match_name(name.to_string())
-        .execute()
-        .try_next()
-        .await;
-
-    if let Ok(Some(msg)) = existing {
-        handle
-            .link()
-            .del(msg.header.index)
-            .execute()
-            .await
-            .map_err(|e| MapEError::NetlinkError(e.to_string()))?;
-    }
-    Ok(())
+    delete_link_if_exists(handle, name).await
 }
 
 /// トンネルが既に存在する場合は削除して再作成する（初回 apply・CE IPv6 変化時に使用）
@@ -150,22 +138,7 @@ pub async fn ensure_tunnel(
     mtu: Option<u32>,
 ) -> Result<u32, MapEError> {
     // 既存トンネルがあれば削除
-    let existing = handle
-        .link()
-        .get()
-        .match_name(name.to_string())
-        .execute()
-        .try_next()
-        .await;
-
-    if let Ok(Some(msg)) = existing {
-        handle
-            .link()
-            .del(msg.header.index)
-            .execute()
-            .await
-            .map_err(|e| MapEError::NetlinkError(e.to_string()))?;
-    }
+    delete_link_if_exists(handle, name).await?;
 
     create_tunnel(handle, name, local, remote, link_ifindex, mtu).await
 }
