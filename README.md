@@ -44,7 +44,7 @@ sudo chmod 755 /usr/local/sbin/mapeced
 ### 設定ディレクトリの作成
 
 ```bash
-sudo mkdir -p /etc/mapeced /run/mapeced
+sudo mkdir -p /etc/mapeced
 ```
 
 ### WAN 側 systemd-networkd の設定
@@ -89,41 +89,8 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now mapeced
 ```
 
-#### systemd unit ファイルサンプル
-
-`/etc/systemd/system/mapeced.service`:
-
-```ini
-[Unit]
-Description=MAP-E Client Daemon
-Documentation=https://github.com/negineri/mapeced
-After=network-online.target
-Wants=network-online.target
-# systemd-networkd の DHCPv6 リース取得後に起動する場合
-After=systemd-networkd.service
-
-[Service]
-Type=simple
-ExecStart=/usr/local/sbin/mapeced
-Restart=on-failure
-RestartSec=5s
-
-# 必要な権限
-AmbientCapabilities=CAP_NET_RAW CAP_NET_ADMIN
-CapabilityBoundingSet=CAP_NET_RAW CAP_NET_ADMIN
-NoNewPrivileges=yes
-
-# セキュリティ強化（任意）
-ProtectSystem=strict
-ProtectHome=yes
-PrivateTmp=yes
-# /run/mapeced と /var/lib/mapeced は systemd が起動時に作成する（/run は tmpfs のため）
-RuntimeDirectory=mapeced
-StateDirectory=mapeced
-
-[Install]
-WantedBy=multi-user.target
-```
+ユニットファイルは [contrib/mapeced.service](contrib/mapeced.service) の 1 本だけで管理しています（deb パッケージも同じファイルを使います）。
+必要なケーパビリティ（`CAP_NET_ADMIN` / `CAP_NET_RAW`）とサンドボックス設定（`ProtectSystem=strict` など）を含みます。
 
 ## 使い方
 

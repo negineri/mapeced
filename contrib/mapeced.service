@@ -3,18 +3,30 @@ Description=MAP-E CE (Customer Edge) daemon
 Documentation=https://github.com/negineri/mapeced
 After=network-online.target
 Wants=network-online.target
+# systemd-networkd が委任プレフィックスを取得した後に参照するため
+After=systemd-networkd.service
 
 [Service]
 Type=simple
+# deb パッケージの配置先。手動インストールの場合は README を参照
 ExecStart=/usr/sbin/mapeced
 Restart=on-failure
 RestartSec=5s
 
-# /run/mapeced/ を起動時に作成
+# 必要な権限（nft / tc の子プロセスにも引き継がれる）
+AmbientCapabilities=CAP_NET_RAW CAP_NET_ADMIN
+CapabilityBoundingSet=CAP_NET_RAW CAP_NET_ADMIN
+NoNewPrivileges=yes
+
+# セキュリティ強化
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+
+# /run/mapeced/ と /var/lib/mapeced/（DUID ファイル保存先）は systemd が起動時に作成する。
+# /run は tmpfs のため、ReadWritePaths で指定すると再起動後に起動できなくなる
 RuntimeDirectory=mapeced
 RuntimeDirectoryMode=0755
-
-# /var/lib/mapeced/ を作成（DUID ファイル保存先）
 StateDirectory=mapeced
 StateDirectoryMode=0700
 
