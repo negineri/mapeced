@@ -1,21 +1,26 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use futures::TryStreamExt;
-use netlink_packet_route::address::AddressAttribute;
+use netlink_packet_route::address::{AddressAttribute, AddressFlag};
 use rtnetlink::Handle;
 
 use crate::error::MapEError;
 
 /// WAN または tunnel インターフェースに IPv6 /128 アドレスを追加する
+///
+/// CE アドレスは委任プレフィックスから一意に決まり重複し得ないため、
+/// `IFA_F_NODAD` を付けて DAD（約 1 秒の tentative 期間）を省略する。
+/// tentative の間はトンネルの送信元に使えず、起動直後に通信できないため。
 pub async fn add_ipv6_addr(
     handle: &Handle,
     ifindex: u32,
     addr: Ipv6Addr,
 ) -> Result<(), MapEError> {
-    handle
-        .address()
-        .add(ifindex, IpAddr::V6(addr), 128)
-        .execute()
+    let mut req = handle.address().add(ifindex, IpAddr::V6(addr), 128);
+    req.message_mut()
+        .attributes
+        .push(AddressAttribute::Flags(vec![AddressFlag::Nodad]));
+    req.execute()
         .await
         .map_err(|e| MapEError::NetlinkError(e.to_string()))
 }
