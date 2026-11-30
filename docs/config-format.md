@@ -56,6 +56,13 @@ tunnel_interface = "mape0"
 # DHCPv6 DUID ファイルのパス
 # デフォルト: "/var/lib/mapecd/duid"
 # duid_file = "/var/lib/mapecd/duid"
+
+# ── v6プラス 固定 IP サービス ─────────────────────────────────────────────
+
+# 指定すると MAP-E を無効にし、固定 IPv4 アドレス用のトンネルを張る
+# [fixed_ip]
+# ipv4_addr = "203.0.113.10"
+# br_addr   = "2404:9200:225:100::65"
 ```
 
 ---
@@ -73,6 +80,17 @@ tunnel_interface = "mape0"
 | `pid_file`             | string  | いいえ   | `"/run/mapecd.pid"`         | PID ファイルのパス                                                                                           |
 | `map_rules_cache_file` | string  | いいえ   | `"/run/mapecd/rules.cache"` | MAP ルールキャッシュファイルのパス。`static_rule = false`（DHCPv6 モード）使用時に有効                       |
 | `duid_file`            | string  | いいえ   | `"/var/lib/mapecd/duid"`    | DHCPv6 DUID ファイルのパス                                                                                   |
+| `fixed_ip`             | table   | いいえ   | なし                        | v6プラス 固定 IP サービスの設定（下記）。指定すると MAP-E は無効になる。`static_rule = true` とは併用不可    |
+
+### `[fixed_ip]` セクション
+
+| キー        | 型     | 必須     | 説明                                     |
+| ----------- | ------ | -------- | ---------------------------------------- |
+| `ipv4_addr` | string | **はい** | ISP から割り当てられた固定 IPv4 アドレス |
+| `br_addr`   | string | **はい** | 固定 IP サービスの BR の IPv6 アドレス   |
+
+CE の IPv6 アドレスは、委任プレフィックスの先頭 /64 に `0x00 | 固定 IPv4 (32 bit) | 0x0000 | 0x00` を IID として付けたものになる（v6プラス Draft 方式で PSID = 0 と同じ形）。
+ポート制限はなく、nftables の SNAT はポート範囲を指定しない。tc によるポート変換も行わない。
 
 ---
 
@@ -122,6 +140,18 @@ tunnel_mtu         = 1460
 ```
 
 ---
+
+## v6プラス 固定 IP サービス向け構成例
+
+```toml
+upstream_interface = "eth0"
+tunnel_interface   = "mape0"
+tunnel_mtu         = 1460
+
+[fixed_ip]
+ipv4_addr = "203.0.113.10"
+br_addr   = "2404:9200:225:100::65"
+```
 
 ## OCN バーチャルコネクト向け構成例（静的ルール）
 

@@ -1,3 +1,4 @@
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 use serde::Deserialize;
 
@@ -6,6 +7,17 @@ use crate::map::static_rules::CeCalcMethod;
 
 fn default_p_exclude_max() -> u16 {
     1023
+}
+
+/// v6プラス 固定 IP サービスの設定。
+/// 指定した場合は MAP-E（MAP ルール）を使わず、固定 IPv4 アドレス用のトンネルを張る。
+#[derive(Debug, Deserialize, Clone, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct FixedIpConfig {
+    /// ISP から割り当てられた固定 IPv4 アドレス
+    pub ipv4_addr: Ipv4Addr,
+    /// 固定 IP サービスの BR の IPv6 アドレス
+    pub br_addr: Ipv6Addr,
 }
 
 #[derive(Debug, Deserialize)]
@@ -26,6 +38,9 @@ pub struct Config {
     pub ce_calc: CeCalcMethod,
     #[serde(default = "default_p_exclude_max")]
     pub p_exclude_max: u16,
+    /// v6プラス 固定 IP サービスを使う場合に指定する（MAP-E は無効になる）。
+    #[serde(default)]
+    pub fixed_ip: Option<FixedIpConfig>,
 }
 
 fn validate_interface_name(name: &str, field: &str) -> Result<(), MapEError> {
@@ -59,6 +74,13 @@ impl Config {
         if self.upstream_interface == self.tunnel_interface {
             return Err(MapEError::InvalidConfig(
                 "upstream_interface and tunnel_interface must be different".to_string(),
+            ));
+        }
+
+        if self.fixed_ip.is_some() && self.static_rule {
+            return Err(MapEError::InvalidConfig(
+                "fixed_ip and static_rule cannot be used together (fixed_ip disables MAP-E)"
+                    .to_string(),
             ));
         }
 
@@ -418,5 +440,85 @@ mod tests {
     fn test_load_config_not_found() {
         let result = load_config(Path::new("/nonexistent/path/config.toml"));
         assert!(matches!(result, Err(MapEError::ConfigNotFound { .. })));
+    }
+
+    #[test]
+    fn test_fixed_ip_default_none() {
+        let cfg = parse(
+            r#"
+            upstream_interface = "eth0"
+            tunnel_interface = "ip6tnl0"
+            "#,
+        )
+        .unwrap();
+        assert_eq!(cfg.fixed_ip, None);
+    }
+
+    #[test]
+    fn test_fixed_ip() {
+        let cfg = parse(
+            r#"
+            upstream_interface = "eth0"
+            tunnel_interface = "ip6tnl0"
+
+            [fixed_ip]
+            ipv4_addr = "203.0.113.10"
+            br_addr = "2001:db8:ffff::65"
+            "#,
+        )
+        .unwrap();
+        assert_eq!(
+            cfg.fixed_ip,
+            Some(FixedIpConfig {
+                ipv4_addr: "203.0.113.10".parse().unwrap(),
+                br_addr: "2001:db8:ffff::65".parse().unwrap(),
+            })
+        );
+    }
+
+    #[test]
+    fn test_fixed_ip_missing_br_addr() {
+        let result = parse(
+            r#"
+            upstream_interface = "eth0"
+            tunnel_interface = "ip6tnl0"
+
+            [fixed_ip]
+            ipv4_addr = "203.0.113.10"
+            "#,
+        );
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_fixed_ip_unknown_field() {
+        let result = parse(
+            r#"
+            upstream_interface = "eth0"
+            tunnel_interface = "ip6tnl0"
+
+            [fixed_ip]
+            ipv4_addr = "203.0.113.10"
+            br_addr = "2001:db8:ffff::65"
+            br = "2001:db8:ffff::64"
+            "#,
+        );
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_fixed_ip_with_static_rule_is_error() {
+        let result = parse(
+            r#"
+            upstream_interface = "eth0"
+            tunnel_interface = "ip6tnl0"
+            static_rule = true
+
+            [fixed_ip]
+            ipv4_addr = "203.0.113.10"
+            br_addr = "2001:db8:ffff::65"
+            "#,
+        );
+        assert!(matches!(result, Err(MapEError::InvalidConfig(_))));
     }
 }

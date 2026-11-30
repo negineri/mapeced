@@ -227,6 +227,23 @@ v6プラスでは DHCPv6 で MAP ルールが配信されません。
 
 詳細は [docs/v6plus-spec.md](docs/v6plus-spec.md) を参照してください。
 
+### v6プラス 固定 IP サービス
+
+`[fixed_ip]` セクションを設定すると、MAP-E の代わりに固定 IPv4 アドレス用のトンネルを張ります（MAP-E は無効になります）。
+ポート制限はなく、全ポートで送受信できます。
+
+```toml
+upstream_interface = "eth0"
+tunnel_interface   = "mape0"
+tunnel_mtu         = 1460
+
+[fixed_ip]
+ipv4_addr = "203.0.113.10"           # 割り当てられた固定 IPv4 アドレス
+br_addr   = "2404:9200:225:100::65"  # 固定 IP サービスの BR
+```
+
+固定 IPv4 アドレスは外部から全ポートに直接届くため、CE 自身のサービス（sshd など）を守るファイアウォールを別途設定してください。
+
 ## ディレクトリ構成
 
 | パス                       | 用途                         |

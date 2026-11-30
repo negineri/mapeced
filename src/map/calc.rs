@@ -109,6 +109,20 @@ pub fn build_ce_ipv6_v6plus(
     Ipv6Addr::from(upper | iid)
 }
 
+/// v6プラス 固定 IP サービスの CE IPv6 アドレスを構成する。
+///
+/// 委任プレフィックスの先頭 /64 に、v6プラス Draft 方式で PSID = 0 とした IID を付ける。
+/// IID: `[0x00(8)] [固定 IPv4(32)] [0x0000(16)] [0x00(8)]`
+///
+/// 実機（NTT 西日本 光クロス + v6プラス 固定 IP）で、固定 IP の BR からこのアドレス宛てに
+/// トンネルパケットが届くことを確認済み。
+#[inline]
+pub fn build_ce_ipv6_fixed(ce_prefix: u128, ipv4_addr: Ipv4Addr) -> Ipv6Addr {
+    let upper = ce_prefix & (u128::MAX << 64);
+    let iid = (u32::from(ipv4_addr) as u128) << 24;
+    Ipv6Addr::from(upper | iid)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -329,5 +343,23 @@ mod tests {
         );
         let expected = Ipv6Addr::new(0x2001, 0x0db8, 0x00ff, 0x0000, 0x00cb, 0x0071, 0x0000, 0xff00);
         assert_eq!(result, expected);
+    }
+
+    #[test]
+    fn test_build_ce_ipv6_fixed() {
+        // 委任プレフィックス 2001:db8:1:2300::/56、固定 IPv4 203.0.113.10 (0xCB00710A)
+        // IID: 0xCB00710A << 24 = 0x00CB00710A000000
+        // → 2001:db8:1:2300:cb:71:a00:0
+        let prefix = u128::from_be_bytes("2001:db8:1:2300::".parse::<Ipv6Addr>().unwrap().octets());
+        let result = build_ce_ipv6_fixed(prefix, Ipv4Addr::new(203, 0, 113, 10));
+        assert_eq!(result, "2001:db8:1:2300:cb:71:a00:0".parse::<Ipv6Addr>().unwrap());
+    }
+
+    #[test]
+    fn test_build_ce_ipv6_fixed_ignores_lower_prefix_bits() {
+        // /64 より下位のビットが立っていても IID で上書きされる
+        let prefix = u128::from_be_bytes("2001:db8:1:2300:ffff::1".parse::<Ipv6Addr>().unwrap().octets());
+        let result = build_ce_ipv6_fixed(prefix, Ipv4Addr::new(203, 0, 113, 10));
+        assert_eq!(result, "2001:db8:1:2300:cb:71:a00:0".parse::<Ipv6Addr>().unwrap());
     }
 }
