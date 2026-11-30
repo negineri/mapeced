@@ -73,9 +73,6 @@ SendHostname=no
 RapidCommit=no
 DUIDType=link-layer    # NGN は systemd 既定の DUID-EN では応答しなかった
 
-[IPv6AcceptRA]
-DHCPv6Client=always
-
 [Link]
 RequiredForOnline=no   # WAN にグローバルアドレスが付かないため
 ```
