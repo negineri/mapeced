@@ -1,7 +1,7 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use futures::TryStreamExt;
-use netlink_packet_route::address::{AddressAttribute, AddressFlag};
+use netlink_packet_route::address::{AddressAttribute, AddressFlags};
 use rtnetlink::Handle;
 
 use crate::error::MapEError;
@@ -15,7 +15,7 @@ pub async fn add_ipv6_addr(handle: &Handle, ifindex: u32, addr: Ipv6Addr) -> Res
     let mut req = handle.address().add(ifindex, IpAddr::V6(addr), 128);
     req.message_mut()
         .attributes
-        .push(AddressAttribute::Flags(vec![AddressFlag::Nodad]));
+        .push(AddressAttribute::Flags(AddressFlags::Nodad));
     req.execute()
         .await
         .map_err(|e| MapEError::NetlinkError(e.to_string()))
