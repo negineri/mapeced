@@ -26,4 +26,7 @@ pub enum MapEError {
 
     #[error("nft error: {0}")]
     NftError(String),
+
+    #[error("tc error: {0}")]
+    TcError(String),
 }

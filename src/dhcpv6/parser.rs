@@ -60,12 +60,10 @@ pub fn parse_mape_option(payload: &[u8]) -> Result<Option<Vec<MapRule>>, MapEErr
                 let rule = parse_s46_rule(data)?;
                 rules.push(rule);
             }
-            OPTION_S46_BR => {
-                if br_addr.is_none() && data.len() >= 16 {
-                    let mut octets = [0u8; 16];
-                    octets.copy_from_slice(&data[..16]);
-                    br_addr = Some(Ipv6Addr::from(octets));
-                }
+            OPTION_S46_BR if br_addr.is_none() && data.len() >= 16 => {
+                let mut octets = [0u8; 16];
+                octets.copy_from_slice(&data[..16]);
+                br_addr = Some(Ipv6Addr::from(octets));
             }
             _ => {}
         }
@@ -115,9 +113,7 @@ fn find_option(options: &[u8], target_code: u16) -> Option<&[u8]> {
 ///   then: sub-options (may include OPTION_S46_PORTPARAMS)
 fn parse_s46_rule(data: &[u8]) -> Result<MapRule, MapEError> {
     if data.len() < 8 {
-        return Err(MapEError::InvalidConfig(
-            "S46_RULE too short".to_string(),
-        ));
+        return Err(MapEError::InvalidConfig("S46_RULE too short".to_string()));
     }
 
     let flags = data[0];
@@ -167,18 +163,17 @@ fn parse_s46_rule(data: &[u8]) -> Result<MapRule, MapEError> {
     })
 }
 
-/// Parse OPTION_S46_PORTPARAMS data (3 bytes).
-/// Byte 0: upper 4 bits = psid_offset, lower 4 bits = psid_len
-/// Bytes 1-2: PSID left-aligned (>> (16 - psid_len) to right-align; if psid_len == 0, psid = 0)
+/// Parse OPTION_S46_PORTPARAMS data (4 bytes, RFC 7598 Section 4.5).
+/// Byte 0: offset (a-bits)
+/// Byte 1: PSID-len (k)
+/// Bytes 2-3: PSID left-aligned (>> (16 - psid_len) to right-align; if psid_len == 0, psid = 0)
 fn parse_portparams(data: &[u8]) -> Result<PortParams, MapEError> {
-    if data.len() < 3 {
-        return Err(MapEError::InvalidConfig(
-            "PORTPARAMS too short".to_string(),
-        ));
+    if data.len() < 4 {
+        return Err(MapEError::InvalidConfig("PORTPARAMS too short".to_string()));
     }
 
-    let psid_offset = (data[0] >> 4) & 0x0F;
-    let psid_len = data[0] & 0x0F;
+    let psid_offset = data[0];
+    let psid_len = data[1];
 
     if psid_offset as u16 + psid_len as u16 >= 16 {
         return Err(MapEError::InvalidConfig(
@@ -186,7 +181,7 @@ fn parse_portparams(data: &[u8]) -> Result<PortParams, MapEError> {
         ));
     }
 
-    let raw_psid = u16::from_be_bytes([data[1], data[2]]);
+    let raw_psid = u16::from_be_bytes([data[2], data[3]]);
     let psid = if psid_len == 0 {
         0
     } else {
@@ -209,32 +204,25 @@ mod tests {
     // Valid DHCPv6 Reply with 1 MAP rule + PORTPARAMS + BR
     // Packet layout (bytes):
     // 07 11 22 33 - Reply header
-    // 00 5e 00 2f - OPTION_S46_CONT_MAPE (code=94, length=47)
-    //   00 59 00 17 - OPTION_S46_RULE (code=89, length=23)
+    // 00 5e 00 30 - OPTION_S46_CONT_MAPE (code=94, length=48)
+    //   00 59 00 18 - OPTION_S46_RULE (code=89, length=24)
     //     01 - flags (FMR=true)
     //     10 - ea_len=16
     //     0f - prefix4_len=15
     //     6a 49 00 00 - ipv4_prefix=106.73.0.0
     //     40 - ipv6_prefix_len=64
     //     24 04 92 00 02 25 01 00 - ipv6_prefix=2404:9200:225:100::
-    //     00 5d 00 03 - OPTION_S46_PORTPARAMS (code=93, length=3)
-    //       48 - offset=4 (bits 7-4), psid_len=8 (bits 3-0)
+    //     00 5d 00 04 - OPTION_S46_PORTPARAMS (code=93, length=4)
+    //       04 - offset=4
+    //       08 - psid_len=8
     //       00 00 - psid=0 (left-aligned)
     //   00 5a 00 10 - OPTION_S46_BR (code=90, length=16)
     //     24 04 92 00 02 25 01 00 00 00 00 00 00 00 00 64 - BR=2404:9200:225:100::64
     const VALID_REPLY: &[u8] = &[
-        0x07, 0x11, 0x22, 0x33,
-        0x00, 0x5e, 0x00, 0x2f,
-        0x00, 0x59, 0x00, 0x17,
-        0x01, 0x10, 0x0f,
-        0x6a, 0x49, 0x00, 0x00,
-        0x40,
-        0x24, 0x04, 0x92, 0x00, 0x02, 0x25, 0x01, 0x00,
-        0x00, 0x5d, 0x00, 0x03,
-        0x48, 0x00, 0x00,
-        0x00, 0x5a, 0x00, 0x10,
-        0x24, 0x04, 0x92, 0x00, 0x02, 0x25, 0x01, 0x00,
-        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x64,
+        0x07, 0x11, 0x22, 0x33, 0x00, 0x5e, 0x00, 0x30, 0x00, 0x59, 0x00, 0x18, 0x01, 0x10, 0x0f,
+        0x6a, 0x49, 0x00, 0x00, 0x40, 0x24, 0x04, 0x92, 0x00, 0x02, 0x25, 0x01, 0x00, 0x00, 0x5d,
+        0x00, 0x04, 0x04, 0x08, 0x00, 0x00, 0x00, 0x5a, 0x00, 0x10, 0x24, 0x04, 0x92, 0x00, 0x02,
+        0x25, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x64,
     ];
 
     #[test]
@@ -292,17 +280,16 @@ mod tests {
     #[test]
     fn test_missing_br() {
         // Same as VALID_REPLY but without the OPTION_S46_BR bytes.
-        // CONT_MAPE starts at byte 4. The total length in the header says 0x2f=47.
-        // OPTION_S46_RULE occupies 4 + 23 = 27 bytes.
-        // BR would start at 4 + 4 + 27 = 35, total packet length = 4+4+27+4+16 = 55
+        // CONT_MAPE starts at byte 4. The total length in the header says 0x30=48.
+        // OPTION_S46_RULE occupies 4 + 24 = 28 bytes.
         // We truncate CONT_MAPE to only include the RULE (no BR):
-        // Rewrite length of CONT_MAPE to 27 (0x1b) and truncate after the rule.
+        // Rewrite length of CONT_MAPE to 28 (0x1c) and truncate after the rule.
         let mut packet = VALID_REPLY.to_vec();
-        // CONT_MAPE length is at bytes 6-7; set to 27 (0x00 0x1b)
+        // CONT_MAPE length is at bytes 6-7; set to 28 (0x00 0x1c)
         packet[6] = 0x00;
-        packet[7] = 0x1b;
-        // Truncate to header(4) + CONT_MAPE header(4) + RULE(4+23)
-        packet.truncate(4 + 4 + 4 + 23);
+        packet[7] = 0x1c;
+        // Truncate to header(4) + CONT_MAPE header(4) + RULE(4+24)
+        packet.truncate(4 + 4 + 4 + 24);
         let result = parse_mape_option(&packet);
         assert!(matches!(result, Err(MapEError::MissingBrAddress)));
     }
@@ -324,10 +311,11 @@ mod tests {
         // 19: ipv6_prefix_len (=64)
         // 20..27: ipv6_prefix (8 bytes for /64)
         // 28..31: PORTPARAMS header
-        // 32: PORTPARAMS byte 0 (offset/psid_len)
-        // 33..34: PSID
+        // 32: PORTPARAMS offset
+        // 33: PORTPARAMS psid_len
+        // 34..35: PSID
         let mut packet = VALID_REPLY.to_vec();
-        packet[32] = 0x88; // offset=8 (bits 7-4), psid_len=8 (bits 3-0) → 8+8=16 ≥ 16
+        packet[32] = 0x08; // offset=8, psid_len=8 → 8+8=16 ≥ 16
         let result = parse_mape_option(&packet);
         assert!(matches!(result, Err(MapEError::InvalidConfig(_))));
     }
@@ -335,20 +323,18 @@ mod tests {
     #[test]
     fn test_no_portparams() {
         // Build VALID_REPLY without PORTPARAMS inside the RULE.
-        // Original RULE data (23 bytes):
-        //   01 10 0f 6a 49 00 00 40 24 04 92 00 02 25 01 00 00 5d 00 03 48 00 00
+        // Original RULE data (24 bytes):
+        //   01 10 0f 6a 49 00 00 40 24 04 92 00 02 25 01 00 00 5d 00 04 04 08 00 00
         // Without PORTPARAMS = first 16 bytes (flags + ea + prefix4 + ipv4 + prefix6len + ipv6prefix):
         //   01 10 0f 6a 49 00 00 40 24 04 92 00 02 25 01 00
         // New RULE length = 16 (0x10), new CONT_MAPE length = 4+16+4+16 = 40 (0x28)
         let new_rule_data: &[u8] = &[
-            0x01, 0x10, 0x0f,
-            0x6a, 0x49, 0x00, 0x00,
-            0x40,
-            0x24, 0x04, 0x92, 0x00, 0x02, 0x25, 0x01, 0x00,
+            0x01, 0x10, 0x0f, 0x6a, 0x49, 0x00, 0x00, 0x40, 0x24, 0x04, 0x92, 0x00, 0x02, 0x25,
+            0x01, 0x00,
         ];
         let br_data: &[u8] = &[
-            0x24, 0x04, 0x92, 0x00, 0x02, 0x25, 0x01, 0x00,
-            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x64,
+            0x24, 0x04, 0x92, 0x00, 0x02, 0x25, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x64,
         ];
         let rule_len = new_rule_data.len() as u16;
         let br_len = br_data.len() as u16;

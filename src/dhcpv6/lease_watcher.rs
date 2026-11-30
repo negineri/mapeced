@@ -108,8 +108,8 @@ fn subscribe_netlink() -> Result<
     )>,
     MapEError,
 > {
-    use rtnetlink::constants::{RTMGRP_IPV6_IFADDR, RTMGRP_IPV6_ROUTE, RTMGRP_LINK};
     use netlink_sys::{AsyncSocket, SocketAddr};
+    use rtnetlink::constants::{RTMGRP_IPV6_IFADDR, RTMGRP_IPV6_ROUTE, RTMGRP_LINK};
 
     let (mut conn, _handle, messages) =
         rtnetlink::new_connection().map_err(|e| MapEError::NetlinkError(e.to_string()))?;

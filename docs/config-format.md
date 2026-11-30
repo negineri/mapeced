@@ -50,8 +50,9 @@ tunnel_interface = "mape0"
 
 # MAP ルールキャッシュファイルのパス（JSON 形式）
 # static_rule = false（DHCPv6 モード）使用時に有効
-# デフォルト: "/run/mapecd/rules.cache"
-# map_rules_cache_file = "/run/mapecd/rules.cache"
+# DHCPv6 で受信したルールを保存し、再起動直後はこのファイルから復元する
+# デフォルト: なし（キャッシュしない）
+# map_rules_cache_file = "/var/lib/mapeced/rules.cache"
 
 # DHCPv6 DUID ファイルのパス
 # デフォルト: "/var/lib/mapecd/duid"
@@ -79,7 +80,7 @@ tunnel_interface = "mape0"
 | `p_exclude_max`        | integer | いいえ   | 1023                        | 除外ポート上限値                                                                                             |
 | `tunnel_mtu`           | integer | いいえ   | なし（システム依存）        | トンネル MTU（バイト）。1280〜65535 の範囲                                                                   |
 | `pid_file`             | string  | いいえ   | `"/run/mapecd.pid"`         | PID ファイルのパス                                                                                           |
-| `map_rules_cache_file` | string  | いいえ   | `"/run/mapecd/rules.cache"` | MAP ルールキャッシュファイルのパス。`static_rule = false`（DHCPv6 モード）使用時に有効                       |
+| `map_rules_cache_file` | string  | いいえ   | なし（キャッシュしない）    | MAP ルールキャッシュファイルのパス。`static_rule = false`（DHCPv6 モード）使用時に有効。受信したルールを保存し、再起動時に復元する。systemd unit では、停止しても消えない `/var/lib/mapeced/`（StateDirectory）配下を指定する（`/run/mapeced/` は停止時に削除される） |
 | `duid_file`            | string  | いいえ   | `"/var/lib/mapecd/duid"`    | DHCPv6 DUID ファイルのパス                                                                                   |
 | `fixed_ip`             | table   | いいえ   | なし                        | v6プラス 固定 IP サービスの設定（下記）。指定すると MAP-E は無効になる。`static_rule = true` とは併用不可    |
 
@@ -173,5 +174,5 @@ tunnel_mtu         = 1460
 ```toml
 upstream_interface      = "eth0"
 tunnel_interface        = "mape0"
-map_rules_cache_file    = "/run/mapecd/rules.cache"
+map_rules_cache_file    = "/var/lib/mapeced/rules.cache"
 ```

@@ -57,9 +57,9 @@ OPTION_S46_CONT_MAPE (code 94)          ← MAP-E コンテナ
        ├─ ipv6-prefix-len (1 byte)       ← IPv6 プレフィックス長
        ├─ ipv6-prefix     (可変長)       ← IPv6 プレフィックス
        └─ OPTION_S46_PORTPARAMS (code 93)
-            ├─ offset     (4 bits)       ← PSID offset a = 4
-            ├─ psid-len   (4 bits)       ← PSID length k = 8
-            └─ psid       (2 bytes)      ← この CE の PSID 値
+            ├─ offset     (1 byte)       ← PSID offset a = 4
+            ├─ psid-len   (1 byte)       ← PSID length k = 8
+            └─ psid       (2 bytes)      ← PSID（左詰め）。EA-bits が PSID を含む場合は EA-bits の値を使う
   └─ OPTION_S46_BR (code 90)            ← BR の IPv6 アドレス（16 bytes）
 ```
 

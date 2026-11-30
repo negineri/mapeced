@@ -136,7 +136,11 @@ mod linux {
                 .args(["link", "set", "lo", "up"])
                 .status()
                 .map_err(|e| anyhow::anyhow!("ip link set lo up: {e}"))?;
-            anyhow::ensure!(status.success(), "ip link set lo up failed in netns {}", name);
+            anyhow::ensure!(
+                status.success(),
+                "ip link set lo up failed in netns {}",
+                name
+            );
 
             Ok(Self { name, original_fd })
         }
@@ -149,6 +153,7 @@ mod linux {
 
         /// この名前空間に対応した rtnetlink Handle を作成する。
         /// `TestNetns::new()` の後、tokio 非同期コンテキスト内で呼び出すこと。
+        #[allow(dead_code)] // dhcpv6_e2e では未使用
         pub fn rtnetlink_handle(
             &self,
         ) -> anyhow::Result<(Handle, impl std::future::Future<Output = ()> + use<>)> {
@@ -231,10 +236,10 @@ mod linux {
 
         while let Ok(Some(msg)) = stream.try_next().await {
             for a in &msg.attributes {
-                if let AddressAttribute::Address(a) = a {
-                    if *a == target {
-                        return true;
-                    }
+                if let AddressAttribute::Address(a) = a
+                    && *a == target
+                {
+                    return true;
                 }
             }
         }
@@ -253,10 +258,10 @@ mod linux {
 
         while let Ok(Some(msg)) = stream.try_next().await {
             for a in &msg.attributes {
-                if let AddressAttribute::Address(a) = a {
-                    if *a == target {
-                        return true;
-                    }
+                if let AddressAttribute::Address(a) = a
+                    && *a == target
+                {
+                    return true;
                 }
             }
         }
@@ -295,9 +300,9 @@ mod linux {
             if route.header.destination_prefix_length != prefix_len {
                 continue;
             }
-            let has_dest = route.attributes.iter().any(|a| {
-                matches!(a, RouteAttribute::Destination(RouteAddress::Inet(d)) if *d == prefix)
-            });
+            let has_dest = route.attributes.iter().any(
+                |a| matches!(a, RouteAttribute::Destination(RouteAddress::Inet(d)) if *d == prefix),
+            );
             let has_oif = route
                 .attributes
                 .iter()

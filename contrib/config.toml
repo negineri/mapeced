@@ -16,6 +16,11 @@ tunnel_interface = "mape0"
 # IPv6 ヘッダー 40 bytes 分を差し引いた値を推奨
 # tunnel_mtu = 1460
 
+# DHCPv6 で受信した MAP ルールのキャッシュ（再起動直後の復元に使う）
+# systemd unit では停止しても消えない /var/lib/mapeced/ 配下を指定する
+# （/run/mapeced/ はサービス停止時に削除される）
+# map_rules_cache_file = "/var/lib/mapeced/rules.cache"
+
 # 組み込み静的 MAP ルールを使用する場合は true
 # static_rule = true
 

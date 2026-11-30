@@ -1,16 +1,13 @@
 use std::net::Ipv4Addr;
 
 use futures::TryStreamExt;
-use netlink_packet_route::route::{RouteAttribute, RouteAddress};
+use netlink_packet_route::route::{RouteAddress, RouteAttribute};
 use rtnetlink::{Handle, IpVersion};
 
 use crate::error::MapEError;
 
 /// デフォルトルート（0.0.0.0/0）を tunnel インターフェース経由に設定する
-pub async fn add_default_route(
-    handle: &Handle,
-    tunnel_ifindex: u32,
-) -> Result<(), MapEError> {
+pub async fn add_default_route(handle: &Handle, tunnel_ifindex: u32) -> Result<(), MapEError> {
     handle
         .route()
         .add()
@@ -23,10 +20,7 @@ pub async fn add_default_route(
 }
 
 /// デフォルトルート（0.0.0.0/0）を tunnel インターフェース経由から削除する（存在しない場合は無視）
-pub async fn del_default_route(
-    handle: &Handle,
-    tunnel_ifindex: u32,
-) -> Result<(), MapEError> {
+pub async fn del_default_route(handle: &Handle, tunnel_ifindex: u32) -> Result<(), MapEError> {
     let mut routes = handle.route().get(IpVersion::V4).execute();
 
     while let Some(route) = routes
@@ -37,9 +31,10 @@ pub async fn del_default_route(
         if route.header.destination_prefix_length != 0 {
             continue;
         }
-        let has_oif = route.attributes.iter().any(|attr| {
-            matches!(attr, RouteAttribute::Oif(oif) if *oif == tunnel_ifindex)
-        });
+        let has_oif = route
+            .attributes
+            .iter()
+            .any(|attr| matches!(attr, RouteAttribute::Oif(oif) if *oif == tunnel_ifindex));
         if has_oif {
             handle
                 .route()
@@ -94,9 +89,10 @@ pub async fn del_fmr_route(
                 RouteAttribute::Destination(RouteAddress::Inet(dest)) if *dest == prefix
             )
         });
-        let has_oif = route.attributes.iter().any(|attr| {
-            matches!(attr, RouteAttribute::Oif(oif) if *oif == tunnel_ifindex)
-        });
+        let has_oif = route
+            .attributes
+            .iter()
+            .any(|attr| matches!(attr, RouteAttribute::Oif(oif) if *oif == tunnel_ifindex));
         if has_dest && has_oif {
             handle
                 .route()

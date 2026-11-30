@@ -7,8 +7,8 @@ use crate::error::MapEError;
 use super::{calc, port_set};
 
 /// MAP Rule（BMR: Basic Mapping Rule）1 件分。
-/// キャッシュ保存に serde_json を使用するため `#[derive(Serialize, Deserialize, Clone)]` を付与する。
-#[derive(Serialize, Deserialize, Clone)]
+/// キャッシュ保存に serde_json を使用するため `Serialize` / `Deserialize` を付与する。
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct MapRule {
     pub ipv4_prefix: Ipv4Addr,   // IPv4 プレフィックスアドレス
     pub prefix4_len: u8,         // IPv4 プレフィックス長（0–32）
@@ -40,16 +40,25 @@ impl MapRule {
         let ce_prefix_bits = u128::from_be_bytes(ce_prefix.octets());
         let rule_prefix_bits = u128::from_be_bytes(self.ipv6_prefix.octets());
 
-        let ea_bits =
-            calc::extract_ea_bits(ce_prefix_bits, self.prefix6_len, self.ea_len);
+        let ea_bits = calc::extract_ea_bits(ce_prefix_bits, self.prefix6_len, self.ea_len);
 
-        let ipv4_addr =
-            calc::derive_ipv4_addr(ea_bits, self.ipv4_prefix, self.prefix4_len, self.port_params.psid_len);
+        let ipv4_addr = calc::derive_ipv4_addr(
+            ea_bits,
+            self.ipv4_prefix,
+            self.prefix4_len,
+            self.port_params.psid_len,
+        );
 
-        let psid = self
-            .port_params
-            .psid
-            .unwrap_or_else(|| calc::derive_psid(ea_bits, self.port_params.psid_len));
+        // EA-bits が PSID を含む（ea_len が IPv4 サフィックス長より長い）場合は EA-bits から導出する。
+        // PORTPARAMS の PSID 欄は、EA-bits に PSID が含まれない場合にだけ使う。
+        // DHCPv6 では EA-bits から導出させる場合も PSID 欄は 0 で届くため、優先すると PSID が 0 になる。
+        let derived_psid = calc::derive_psid(ea_bits, self.port_params.psid_len);
+        let ipv4_suffix_len = 32 - self.prefix4_len.min(32);
+        let psid = if self.ea_len > ipv4_suffix_len {
+            derived_psid
+        } else {
+            self.port_params.psid.unwrap_or(derived_psid)
+        };
 
         let ce_ipv6_addr = if use_v6plus {
             calc::build_ce_ipv6_v6plus(
@@ -119,7 +128,7 @@ impl MapRule {
     }
 }
 
-#[derive(Serialize, Deserialize, Clone)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct PortParams {
     pub psid_offset: u8, // a: PSID offset（v6プラスは 4）
     pub psid_len: u8,    // k: PSID length（v6プラスは 8）
@@ -212,9 +221,17 @@ mod tests {
         )
         .unwrap();
         // CE アドレスは IPv4 からではなく、指定したインターフェース ID から決まる
-        assert_eq!(p.ce_ipv6_addr, "2001:db8:1:2300:12:3456:789a:bc00".parse::<Ipv6Addr>().unwrap());
+        assert_eq!(
+            p.ce_ipv6_addr,
+            "2001:db8:1:2300:12:3456:789a:bc00"
+                .parse::<Ipv6Addr>()
+                .unwrap()
+        );
         assert_eq!(p.ipv4_addr, Ipv4Addr::new(203, 0, 113, 10));
-        assert_eq!(p.br_ipv6_addr, "2001:db8:ffff::65".parse::<Ipv6Addr>().unwrap());
+        assert_eq!(
+            p.br_ipv6_addr,
+            "2001:db8:ffff::65".parse::<Ipv6Addr>().unwrap()
+        );
         assert_eq!(p.port_params.psid_offset, 0);
         assert!(p.is_unrestricted());
         assert!(!p.port_ranges.is_empty());

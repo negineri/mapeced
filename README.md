@@ -239,12 +239,12 @@ mapeced が作る nftables のテーブル（`table ip mapeced`）は SNAT・マ
 
 ## ディレクトリ構成
 
-| パス                       | 用途                         |
-| -------------------------- | ---------------------------- |
-| `/etc/mapeced/config.toml` | 設定ファイル（デフォルト）   |
-| `/run/mapeced.pid`         | PID ファイル                 |
-| `/run/mapeced/rules.cache` | MAP ルールキャッシュ（JSON） |
-| `/var/lib/mapeced/duid`    | DHCPv6 DUID ファイル         |
+| パス                           | 用途                                                    |
+| ------------------------------ | ------------------------------------------------------- |
+| `/etc/mapeced/config.toml`     | 設定ファイル（デフォルト）                              |
+| `/run/mapeced.pid`             | PID ファイル                                            |
+| `/var/lib/mapeced/rules.cache` | MAP ルールキャッシュ（JSON、`map_rules_cache_file` で指定） |
+| `/var/lib/mapeced/duid`        | DHCPv6 DUID ファイル                                    |
 
 ## 対応プラットフォーム
 

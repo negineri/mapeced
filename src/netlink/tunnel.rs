@@ -44,17 +44,17 @@ fn build_iptun_data(local: Ipv6Addr, remote: Ipv6Addr, link_ifindex: u32) -> Vec
     write_nla(&mut buf, IFLA_IPTUN_REMOTE, &remote.octets());
     write_nla(&mut buf, IFLA_IPTUN_TTL, &[64u8]);
     write_nla(&mut buf, IFLA_IPTUN_PROTO, &[IPPROTO_IPIP]);
-    write_nla(&mut buf, IFLA_IPTUN_FLAGS, &IP6_TNL_F_IGN_ENCAP_LIMIT.to_ne_bytes());
+    write_nla(
+        &mut buf,
+        IFLA_IPTUN_FLAGS,
+        &IP6_TNL_F_IGN_ENCAP_LIMIT.to_ne_bytes(),
+    );
     buf
 }
 
 /// インターフェース名から ifindex を取得する
 async fn get_link_index(handle: &Handle, name: &str) -> Result<u32, MapEError> {
-    let mut links = handle
-        .link()
-        .get()
-        .match_name(name.to_string())
-        .execute();
+    let mut links = handle.link().get().match_name(name.to_string()).execute();
 
     if let Some(msg) = links
         .try_next()
@@ -85,8 +85,7 @@ pub async fn create_tunnel(
     let mut req = handle.link().add();
     {
         let msg = req.message_mut();
-        msg.attributes
-            .push(LinkAttribute::IfName(name.to_string()));
+        msg.attributes.push(LinkAttribute::IfName(name.to_string()));
         msg.attributes.push(LinkAttribute::LinkInfo(vec![
             LinkInfo::Kind(InfoKind::Other("ip6tnl".to_string())),
             LinkInfo::Data(InfoData::Other(iptun_data)),
@@ -216,16 +215,12 @@ mod tests {
 
         // IFLA_IPTUN_REMOTE (type=3) の 16 バイトが含まれることを確認
         let remote_bytes = remote.octets();
-        let found = data
-            .windows(16)
-            .any(|window| window == remote_bytes);
+        let found = data.windows(16).any(|window| window == remote_bytes);
         assert!(found, "remote IPv6 address should be present in NLA data");
 
         // IFLA_IPTUN_LOCAL (type=2) の 16 バイトが含まれることを確認
         let local_bytes = local.octets();
-        let found = data
-            .windows(16)
-            .any(|window| window == local_bytes);
+        let found = data.windows(16).any(|window| window == local_bytes);
         assert!(found, "local IPv6 address should be present in NLA data");
     }
 

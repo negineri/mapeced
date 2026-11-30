@@ -1,3 +1,4 @@
+use std::fmt;
 use std::process::Stdio;
 
 use tokio::io::AsyncWriteExt;
@@ -6,15 +7,67 @@ use tokio::process::Command;
 use crate::error::MapEError;
 use crate::map::rule::MapeParams;
 
-pub struct NftManager {
-    table_name: String,
+/// mapeced が管理する nftables テーブル名（`ip` ファミリ）
+pub const TABLE_NAME: &str = "mapeced";
+
+/// 外部コマンド実行の失敗
+#[derive(Debug)]
+enum CmdError {
+    /// 起動・入出力に失敗した
+    Io(std::io::Error),
+    /// 非 0 で終了した（stderr を保持）
+    Failed(String),
 }
+
+impl fmt::Display for CmdError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            CmdError::Io(e) => write!(f, "{e}"),
+            CmdError::Failed(stderr) => write!(f, "{}", stderr.trim_end()),
+        }
+    }
+}
+
+/// 外部コマンドを実行する。`stdin` を渡した場合は標準入力に書き込む。
+async fn run_cmd(program: &str, args: &[&str], stdin: Option<&[u8]>) -> Result<(), CmdError> {
+    let mut child = Command::new(program)
+        .args(args)
+        .stdin(if stdin.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(CmdError::Io)?;
+
+    if let (Some(input), Some(mut pipe)) = (stdin, child.stdin.take()) {
+        pipe.write_all(input).await.map_err(CmdError::Io)?;
+        // drop で EOF を送る
+    }
+
+    let output = child.wait_with_output().await.map_err(CmdError::Io)?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        Err(CmdError::Failed(
+            String::from_utf8_lossy(&output.stderr).into_owned(),
+        ))
+    }
+}
+
+/// `nft delete table` の stderr が「テーブルが存在しない」ことを示すか
+fn is_table_missing(stderr: &str) -> bool {
+    stderr.contains("No such file or directory") || stderr.contains("No such table")
+}
+
+#[derive(Default)]
+pub struct NftManager;
 
 impl NftManager {
     pub fn new() -> Self {
-        Self {
-            table_name: "mapeced".to_string(),
-        }
+        Self
     }
 
     /// ルールセット文字列を生成する（副作用なし・テスト可能）。
@@ -23,7 +76,7 @@ impl NftManager {
     /// nftables は SNAT で連続ポートレンジを指定するのみで、ポート変換の詳細は tc が担当する。
     pub fn generate_ruleset(&self, params: &MapeParams, tunnel_iface: &str) -> String {
         let ce_ipv4 = params.ipv4_addr;
-        let table = &self.table_name;
+        let table = TABLE_NAME;
         // 固定 IP（ポート制限なし）では送信元ポートをできるだけ保つためポート範囲を付けない
         let snat_to = if params.is_unrestricted() {
             format!("{ce_ipv4}")
@@ -52,68 +105,23 @@ impl NftManager {
         )
     }
 
-    /// nft -f - でルールセットを適用する。
+    /// nft -f - でルールセットを適用する（既存テーブルは置き換える）。
     pub async fn apply(&self, params: &MapeParams, tunnel_iface: &str) -> Result<(), MapEError> {
-        // 既存テーブルを削除（存在しない場合は無視）
-        let _ = Command::new("nft")
-            .args(["delete", "table", "ip", &self.table_name])
-            .output()
-            .await;
+        self.delete_table().await?;
 
         let ruleset = self.generate_ruleset(params, tunnel_iface);
-
-        let mut child = Command::new("nft")
-            .arg("-f")
-            .arg("-")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| MapEError::NftError(format!("failed to spawn nft: {e}")))?;
-
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin
-                .write_all(ruleset.as_bytes())
-                .await
-                .map_err(|e| MapEError::NftError(format!("failed to write to nft stdin: {e}")))?;
-        }
-
-        let output = child
-            .wait_with_output()
+        run_cmd("nft", &["-f", "-"], Some(ruleset.as_bytes()))
             .await
-            .map_err(|e| MapEError::NftError(format!("failed to wait for nft: {e}")))?;
-
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            return Err(MapEError::NftError(format!("nft failed: {stderr}")));
-        }
-
-        Ok(())
+            .map_err(|e| MapEError::NftError(format!("nft -f failed: {e}")))
     }
 
-    /// テーブルを削除する（クリーンアップ時）。
-    /// テーブルが存在しない場合はエラーを無視する。
+    /// テーブルを削除する。テーブルが存在しない場合は成功とみなす。
     pub async fn delete_table(&self) -> Result<(), MapEError> {
-        let output = Command::new("nft")
-            .args(["delete", "table", "ip", &self.table_name])
-            .output()
-            .await
-            .map_err(|e| MapEError::NftError(format!("failed to spawn nft: {e}")))?;
-
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            // テーブルが存在しない場合は正常終了とみなす
-            if !stderr.contains("No such file or directory")
-                && !stderr.contains("No such table")
-                && !stderr.contains("Could not process")
-            {
-                return Err(MapEError::NftError(format!(
-                    "nft delete table failed: {stderr}"
-                )));
-            }
+        match run_cmd("nft", &["delete", "table", "ip", TABLE_NAME], None).await {
+            Ok(()) => Ok(()),
+            Err(CmdError::Failed(stderr)) if is_table_missing(&stderr) => Ok(()),
+            Err(e) => Err(MapEError::NftError(format!("nft delete table failed: {e}"))),
         }
-
-        Ok(())
     }
 }
 
@@ -128,41 +136,26 @@ impl TcManager {
         }
 
         // 既存 qdisc を削除（存在しない場合は無視）
-        self.cleanup(tunnel_iface).await?;
+        self.cleanup(tunnel_iface).await;
 
-        let commands = Self::generate_tc_commands(params, tunnel_iface);
-
-        for cmd in &commands {
-            let parts: Vec<&str> = cmd.split_whitespace().collect();
-            if parts.is_empty() {
+        for cmd in Self::generate_tc_commands(params, tunnel_iface) {
+            let mut parts = cmd.split_whitespace();
+            let Some(program) = parts.next() else {
                 continue;
-            }
-
-            let output = Command::new(parts[0])
-                .args(&parts[1..])
-                .output()
+            };
+            let args: Vec<&str> = parts.collect();
+            run_cmd(program, &args, None)
                 .await
-                .map_err(|e| MapEError::NftError(format!("failed to spawn tc: {e}")))?;
-
-            if !output.status.success() {
-                let stderr = String::from_utf8_lossy(&output.stderr);
-                return Err(MapEError::NftError(format!(
-                    "tc command failed [{cmd}]: {stderr}"
-                )));
-            }
+                .map_err(|e| MapEError::TcError(format!("[{cmd}]: {e}")))?;
         }
 
         Ok(())
     }
 
     /// tc 設定を削除する（clsact qdisc 削除で filter も連動削除される）。
-    pub async fn cleanup(&self, tunnel_iface: &str) -> Result<(), MapEError> {
-        let _ = Command::new("tc")
-            .args(["qdisc", "del", "dev", tunnel_iface, "clsact"])
-            .output()
-            .await;
-
-        Ok(())
+    /// qdisc が存在しない場合を含め、失敗は無視する。
+    pub async fn cleanup(&self, tunnel_iface: &str) {
+        let _ = run_cmd("tc", &["qdisc", "del", "dev", tunnel_iface, "clsact"], None).await;
     }
 
     /// tc コマンド文字列列を生成する（副作用なし・テスト可能）。
@@ -371,6 +364,17 @@ mod tests {
     use super::*;
     use crate::map::rule::{MapeParams, PortParams};
 
+    #[test]
+    fn test_is_table_missing() {
+        assert!(is_table_missing(
+            "Error: Could not process rule: No such file or directory\ndelete table ip mapeced\n"
+        ));
+        // 権限不足など、テーブル不在以外の失敗は無視しない
+        assert!(!is_table_missing(
+            "Error: Could not process rule: Operation not permitted\n"
+        ));
+    }
+
     fn make_v6plus_params(psid: u16, a_min: u16) -> MapeParams {
         // v6プラス固定パラメータ: psid_offset=4, psid_len=8, M=4
         // port_start/port_end は calc_continuous_range に準拠
@@ -458,7 +462,10 @@ mod tests {
         )
         .unwrap();
         let ruleset = nft.generate_ruleset(&params, "ip6tnl0");
-        assert!(ruleset.contains("snat to 203.0.113.10\n"), "ruleset:\n{ruleset}");
+        assert!(
+            ruleset.contains("snat to 203.0.113.10\n"),
+            "ruleset:\n{ruleset}"
+        );
         assert!(TcManager::generate_tc_commands(&params, "ip6tnl0").is_empty());
     }
 
@@ -769,7 +776,10 @@ mod tests {
         let cmds = TcManager::generate_tc_commands(&params, "ip6tnl0");
         let cmd = &cmds[34];
         assert!(cmd.contains("match mark 0x79 0x000000ff"), "cmd = {cmd}");
-        assert!(cmd.contains("match ip dport 0x1000 0x1000 at 48"), "cmd = {cmd}");
+        assert!(
+            cmd.contains("match ip dport 0x1000 0x1000 at 48"),
+            "cmd = {cmd}"
+        );
         assert!(
             cmd.contains("pedit munge offset 48 u16 set 0x0010 retain 0x0010"),
             "cmd = {cmd}"

@@ -1,4 +1,4 @@
-use crate::map::rule::{MapeParams, MapRule};
+use crate::map::rule::{MapRule, MapeParams};
 
 pub struct DaemonState {
     /// 現在適用中のパラメータ（None = 未設定）

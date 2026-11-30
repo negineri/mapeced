@@ -11,11 +11,7 @@ use crate::error::MapEError;
 /// CE アドレスは委任プレフィックスから一意に決まり重複し得ないため、
 /// `IFA_F_NODAD` を付けて DAD（約 1 秒の tentative 期間）を省略する。
 /// tentative の間はトンネルの送信元に使えず、起動直後に通信できないため。
-pub async fn add_ipv6_addr(
-    handle: &Handle,
-    ifindex: u32,
-    addr: Ipv6Addr,
-) -> Result<(), MapEError> {
+pub async fn add_ipv6_addr(handle: &Handle, ifindex: u32, addr: Ipv6Addr) -> Result<(), MapEError> {
     let mut req = handle.address().add(ifindex, IpAddr::V6(addr), 128);
     req.message_mut()
         .attributes
@@ -26,11 +22,7 @@ pub async fn add_ipv6_addr(
 }
 
 /// WAN または tunnel インターフェースから IPv6 /128 アドレスを削除する（存在しない場合は無視）
-pub async fn del_ipv6_addr(
-    handle: &Handle,
-    ifindex: u32,
-    addr: Ipv6Addr,
-) -> Result<(), MapEError> {
+pub async fn del_ipv6_addr(handle: &Handle, ifindex: u32, addr: Ipv6Addr) -> Result<(), MapEError> {
     let target = IpAddr::V6(addr);
     let mut addrs = handle
         .address()
@@ -61,11 +53,7 @@ pub async fn del_ipv6_addr(
 }
 
 /// tunnel インターフェースに IPv4 /32 アドレスを追加する（CE IPv4）
-pub async fn add_ipv4_addr(
-    handle: &Handle,
-    ifindex: u32,
-    addr: Ipv4Addr,
-) -> Result<(), MapEError> {
+pub async fn add_ipv4_addr(handle: &Handle, ifindex: u32, addr: Ipv4Addr) -> Result<(), MapEError> {
     handle
         .address()
         .add(ifindex, IpAddr::V4(addr), 32)
@@ -75,11 +63,7 @@ pub async fn add_ipv4_addr(
 }
 
 /// tunnel インターフェースから IPv4 /32 アドレスを削除する（存在しない場合は無視）
-pub async fn del_ipv4_addr(
-    handle: &Handle,
-    ifindex: u32,
-    addr: Ipv4Addr,
-) -> Result<(), MapEError> {
+pub async fn del_ipv4_addr(handle: &Handle, ifindex: u32, addr: Ipv4Addr) -> Result<(), MapEError> {
     let target = IpAddr::V4(addr);
     let mut addrs = handle
         .address()

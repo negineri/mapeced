@@ -5,7 +5,6 @@
 ///   cargo run --example show_nft_rules -- --psid 0xab --a-min 1
 ///
 /// デフォルトは v6プラス相当（psid_offset=4, psid_len=8, psid=0xab, a_min=1）
-
 use std::net::{Ipv4Addr, Ipv6Addr};
 
 use mapeced::map::rule::{MapeParams, PortParams};
@@ -46,21 +45,17 @@ fn main() {
     let mgr = NftManager::new();
     let ruleset = mgr.generate_ruleset(&params, &iface);
 
-    println!(
-        "# nft ruleset  iface={iface}  psid=0x{psid:02x}  a_min={a_min}\n"
-    );
+    println!("# nft ruleset  iface={iface}  psid=0x{psid:02x}  a_min={a_min}\n");
     print!("{ruleset}");
 }
 
 fn parse_arg(args: &[String], name: &str) -> Option<u64> {
-    args.windows(2)
-        .find(|w| w[0] == name)
-        .and_then(|w| {
-            let s = &w[1];
-            if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
-                u64::from_str_radix(hex, 16).ok()
-            } else {
-                s.parse().ok()
-            }
-        })
+    args.windows(2).find(|w| w[0] == name).and_then(|w| {
+        let s = &w[1];
+        if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+            u64::from_str_radix(hex, 16).ok()
+        } else {
+            s.parse().ok()
+        }
+    })
 }
