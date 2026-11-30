@@ -86,7 +86,7 @@ mod linux {
     use netlink_packet_route::link::LinkAttribute;
     use netlink_packet_route::route::{RouteAddress, RouteAttribute};
     use nix::sched::CloneFlags;
-    use rtnetlink::{Handle, IpVersion};
+    use rtnetlink::{Handle, RouteMessageBuilder};
 
     // ── TestNetns ──────────────────────────────────────────────────────────────
 
@@ -271,7 +271,10 @@ mod linux {
     /// デフォルトルート（0.0.0.0/0）が指定 ifindex 経由で存在するか確認する。
     #[allow(dead_code)]
     pub async fn default_route_exists(handle: &Handle, tunnel_ifindex: u32) -> bool {
-        let mut routes = handle.route().get(IpVersion::V4).execute();
+        let mut routes = handle
+            .route()
+            .get(RouteMessageBuilder::<Ipv4Addr>::new().build())
+            .execute();
         while let Ok(Some(route)) = routes.try_next().await {
             if route.header.destination_prefix_length != 0 {
                 continue;
@@ -295,7 +298,10 @@ mod linux {
         prefix_len: u8,
         tunnel_ifindex: u32,
     ) -> bool {
-        let mut routes = handle.route().get(IpVersion::V4).execute();
+        let mut routes = handle
+            .route()
+            .get(RouteMessageBuilder::<Ipv4Addr>::new().build())
+            .execute();
         while let Ok(Some(route)) = routes.try_next().await {
             if route.header.destination_prefix_length != prefix_len {
                 continue;
