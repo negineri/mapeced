@@ -245,7 +245,20 @@ interface_id = "::12:3456:789a:bc00"    # ISP から通知されたインター�
 
 CE の IPv6 アドレスは、委任プレフィックスの先頭 /64 と `interface_id` を組み合わせたものになります。
 
-固定 IPv4 アドレスは外部から全ポートに直接届くため、CE 自身のサービス（sshd など）を守るファイアウォールを別途設定してください。
+固定 IPv4 アドレスは外部から全ポートに直接届くため、CE 自身のサービス（sshd など）を守るファイアウォールを別途設定してください（[ファイアウォール](#ファイアウォール)）。
+
+## ファイアウォール
+
+mapeced は受信フィルタを設定しません（責務外。[docs/responsibilities.md](docs/responsibilities.md)）。
+mapeced が作る nftables のテーブル（`table ip mapeced`）は SNAT・マーク付け・MSS クランプ専用なので、受信フィルタは別のテーブルに書けば干渉しません。
+例を [contrib/nftables-example.conf](contrib/nftables-example.conf) に置いています。
+
+受信フィルタを書くときは、次の点に注意してください。
+
+- **トンネルの外側のパケットも input フックを通ります。** BR から CE の IPv6 アドレス宛てに届く IPv4-in-IPv6 パケット（`meta l4proto ipip`）を WAN で許可しないと、トンネル越しの着信がすべて落ちます。
+- **WAN では ICMPv6 の一部と DHCPv6 を許可してください。** 近隣探索（ND）・RA・Packet Too Big と、DHCPv6 クライアント宛ての UDP 546 番が必要です。
+- **CE の IPv6 アドレスはグローバルアドレスです。** MAP-E のみの運用でも、WAN 側の IPv6 から CE 自身のサービス（sshd など）に届きます。
+- **固定 IP サービスでは全ポートが外部から届きます。** 公開しないサービスはトンネル側（`tunnel_interface`）で受け付けないようにしてください。
 
 ## ディレクトリ構成
 
