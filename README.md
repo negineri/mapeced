@@ -79,8 +79,12 @@ RequiredForOnline=no   # WAN にグローバルアドレスが付かないため
 
 ### systemd サービスの設定
 
+`contrib/mapeced.service` は deb パッケージ用で、`ExecStart=/usr/sbin/mapeced` になっています。
+上の手順で `/usr/local/sbin` にインストールした場合は、パスを書き換えて配置してください。
+
 ```bash
-sudo cp contrib/mapeced.service /etc/systemd/system/
+sed 's|^ExecStart=/usr/sbin/mapeced|ExecStart=/usr/local/sbin/mapeced|' contrib/mapeced.service \
+  | sudo tee /etc/systemd/system/mapeced.service >/dev/null
 sudo systemctl daemon-reload
 sudo systemctl enable --now mapeced
 ```
