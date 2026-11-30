@@ -2,10 +2,11 @@
 # mapeced 疑似 ISP 環境の操作スクリプト
 #
 #   ./lab.sh up              ビルドして起動し、veth で配線して mapeced を v6plus モードで起動する
-#   ./lab.sh mode <v6plus|fixed>
+#   ./lab.sh mode <v6plus|fixed|dhcp>
 #                            mapeced の設定を切り替えて再起動する
 #   ./lab.sh test            現在のモードで疎通・アドレス・ポートを検査する
-#   ./lab.sh test-all        v6plus と fixed の両方を検査する
+#   ./lab.sh test-dhcp       DHCPv6 で MAP ルールを受け取る流れとキャッシュを検査する
+#   ./lab.sh test-all        v6plus・fixed・dhcp をすべて検査する
 #   ./lab.sh logs [svc]      ログを表示する（ce は mapeced の journal）
 #   ./lab.sh shell <svc>     コンテナに入る
 #   ./lab.sh down            停止して削除する
@@ -68,7 +69,7 @@ wait_for() {
 
 set_mode() {
     local mode=$1
-    [ -f "ce/mapeced/${mode}.toml" ] || fail "unknown mode: $mode (v6plus | fixed)"
+    [ -f "ce/mapeced/${mode}.toml" ] || fail "unknown mode: $mode (v6plus | fixed | dhcp)"
     ce cp "/etc/mapeced-lab/${mode}.toml" /etc/mapeced/config.toml
     ce systemctl restart mapeced
     log "mapeced mode: $mode"
@@ -95,7 +96,19 @@ cmd_down() {
 }
 
 current_mode() {
-    if ce grep -q '^\[fixed_ip\]' /etc/mapeced/config.toml; then echo fixed; else echo v6plus; fi
+    if ce grep -q '^\[fixed_ip\]' /etc/mapeced/config.toml; then
+        echo fixed
+    elif ce grep -qE '^static_rule *= *true' /etc/mapeced/config.toml; then
+        echo v6plus
+    else
+        echo dhcp
+    fi
+}
+
+# 直近の mapeced 起動以降の journal に、パターン（awk の正規表現）に一致する行があるか
+since_start() {
+    ce journalctl -u mapeced -o cat --no-pager \
+        | awk -v pat="$1" '/Started mapeced/ {ok = 0} $0 ~ pat {ok = 1} END {exit !ok}'
 }
 
 # 現在のモードの検査
@@ -106,6 +119,7 @@ cmd_test() {
         expect_v6=$FIXED_CE_IPV6
         expect_v4=$FIXED_IPV4
     else
+        # v6plus（静的ルール）も dhcp（DHCPv6 で受け取るルール）も同じルールなので期待値は同じ
         expect_v6=$EXPECTED_MAPE_CE_IPV6
         expect_v4=$EXPECTED_MAPE_IPV4
     fi
@@ -129,7 +143,7 @@ cmd_test() {
         addr=${out%:*}
         port=${out##*:}
         [ "$addr" = "$expect_v4" ] || fail "[$mode] source address ${addr}, expected ${expect_v4}"
-        if [ "$mode" = v6plus ]; then
+        if [ "$mode" != fixed ]; then
             if ((port < 4096 || ((port >> 4) & 0xff) != EXPECTED_PSID)); then
                 fail "[$mode] source port ${port} is outside PSID ${EXPECTED_PSID}"
             fi
@@ -139,11 +153,45 @@ cmd_test() {
     log "[$mode] PASS"
 }
 
+DHCP_CACHE=/var/lib/mapeced/rules.cache
+
+# DHCPv6 で MAP ルールを受け取るモードの検査
+#   1. 委任プレフィックスが MAP ルールより先に届いても、ルール受信後に適用されること
+#   2. 受信したルールがキャッシュに保存され、再起動後はキャッシュから適用されること
+cmd_test_dhcp() {
+    log "[dhcp] MAP rules arriving after the delegated prefix"
+    ce systemctl stop mapeced
+    ce rm -f "$DHCP_CACHE"
+    ce cp /etc/mapeced-lab/dhcp.toml /etc/mapeced/config.toml
+    ce systemctl start mapeced
+    # networkd は委任プレフィックスを保持済みなので先に届く。ルールはまだないため適用できない
+    wait_for "mapeced to see the prefix without MAP rules" 30 since_start 'no MAP rule matches'
+    if since_start 'configuration applied' && ! since_start 'MAP rules from DHCPv6 capture'; then
+        fail "[dhcp] applied before receiving MAP rules"
+    fi
+    log "[dhcp] prefix arrived before MAP rules: ok"
+
+    # Kea の T1 は 20 秒なので、networkd が委任プレフィックスを変えずに Renew し、Reply で MAP ルールが届く
+    # （networkctl renew は DHCPv6 を送らないため、自然な更新を待つ）
+    wait_for "MAP rules from DHCPv6 (Renew/Reply)" 60 since_start 'received [0-9]+ MAP rules from DHCPv6 capture'
+    log "[dhcp] MAP rules received from DHCPv6: ok"
+    cmd_test
+    ce test -s "$DHCP_CACHE" || fail "[dhcp] cache file ${DHCP_CACHE} was not written"
+    log "[dhcp] cache written to ${DHCP_CACHE}: ok"
+
+    log "[dhcp] restoring MAP rules from cache after restart"
+    ce systemctl restart mapeced
+    wait_for "MAP rules loaded from cache" 30 since_start 'loaded [0-9]+ MAP rules from cache'
+    log "[dhcp] MAP rules loaded from cache: ok"
+    cmd_test
+}
+
 cmd_test_all() {
     set_mode v6plus
     cmd_test
     set_mode fixed
     cmd_test
+    cmd_test_dhcp
     set_mode v6plus
     log "ALL PASS"
 }
@@ -162,8 +210,9 @@ case "${1:-}" in
     down) cmd_down ;;
     mode) set_mode "${2:?mode required (v6plus | fixed)}" ;;
     test) cmd_test ;;
+    test-dhcp) cmd_test_dhcp ;;
     test-all) cmd_test_all ;;
     logs) cmd_logs "${2:-}" ;;
     shell) "${COMPOSE[@]}" exec "${2:?service required}" bash ;;
-    *) sed -n '2,13p' "$0"; exit 1 ;;
+    *) sed -n '2,14p' "$0"; exit 1 ;;
 esac
