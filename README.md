@@ -116,7 +116,9 @@ NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes
-ReadWritePaths=/run/mapeced /etc/mapeced
+# /run/mapeced と /var/lib/mapeced は systemd が起動時に作成する（/run は tmpfs のため）
+RuntimeDirectory=mapeced
+StateDirectory=mapeced
 
 [Install]
 WantedBy=multi-user.target
