@@ -11,10 +11,16 @@ const IFLA_IPTUN_LINK: u16 = 1;
 const IFLA_IPTUN_LOCAL: u16 = 2;
 const IFLA_IPTUN_REMOTE: u16 = 3;
 const IFLA_IPTUN_TTL: u16 = 4;
+const IFLA_IPTUN_FLAGS: u16 = 8;
 const IFLA_IPTUN_PROTO: u16 = 9;
 
 /// IPPROTO_IPIP: IPv4-in-IPv6
 const IPPROTO_IPIP: u8 = 4;
+
+/// IP6_TNL_F_IGN_ENCAP_LIMIT（linux/ip6_tunnel.h）
+/// Tunnel Encapsulation Limit オプション（Destination Options ヘッダー）を付けない。
+/// v6プラスの BR は IPv6 ヘッダー直後に IPv4 が続くパケットのみ受け付ける。
+const IP6_TNL_F_IGN_ENCAP_LIMIT: u32 = 0x1;
 
 /// ネストした NLA を Vec<u8> に書き込む（4 バイトアライメントでパディング）
 fn write_nla(buf: &mut Vec<u8>, nla_type: u16, data: &[u8]) {
@@ -38,13 +44,7 @@ fn build_iptun_data(local: Ipv6Addr, remote: Ipv6Addr, link_ifindex: u32) -> Vec
     write_nla(&mut buf, IFLA_IPTUN_REMOTE, &remote.octets());
     write_nla(&mut buf, IFLA_IPTUN_TTL, &[64u8]);
     write_nla(&mut buf, IFLA_IPTUN_PROTO, &[IPPROTO_IPIP]);
-    buf
-}
-
-/// IFLA_IPTUN_DATA（remote のみ更新用）
-fn build_iptun_remote_update(remote: Ipv6Addr) -> Vec<u8> {
-    let mut buf = Vec::new();
-    write_nla(&mut buf, IFLA_IPTUN_REMOTE, &remote.octets());
+    write_nla(&mut buf, IFLA_IPTUN_FLAGS, &IP6_TNL_F_IGN_ENCAP_LIMIT.to_ne_bytes());
     buf
 }
 
@@ -171,14 +171,19 @@ pub async fn ensure_tunnel(
     create_tunnel(handle, name, local, remote, link_ifindex, mtu).await
 }
 
-/// BR アドレス（remote エンドポイント）のみを RTM_NEWLINK + NLM_F_REPLACE で in-place 更新する
+/// BR アドレス（remote エンドポイント）を in-place 更新する
 /// トンネルを再作成せずに済むため、BR 変化時の通信断を最小化する
+///
+/// カーネルの ip6tnl changelink は渡されなかったパラメータを 0 で上書きするため、
+/// remote だけでなく作成時と同じ全パラメータを送る。
 pub async fn update_tunnel_remote(
     handle: &Handle,
     ifindex: u32,
+    local: Ipv6Addr,
     new_remote: Ipv6Addr,
+    link_ifindex: u32,
 ) -> Result<(), MapEError> {
-    let iptun_data = build_iptun_remote_update(new_remote);
+    let iptun_data = build_iptun_data(local, new_remote, link_ifindex);
 
     let mut req = handle.link().set(ifindex);
     {
@@ -224,20 +229,29 @@ mod tests {
         assert!(found, "local IPv6 address should be present in NLA data");
     }
 
+    /// NLA 列から指定 type のペイロードを取り出す
+    fn find_nla(data: &[u8], nla_type: u16) -> Option<&[u8]> {
+        let mut off = 0;
+        while off + 4 <= data.len() {
+            let len = u16::from_ne_bytes([data[off], data[off + 1]]) as usize;
+            let ty = u16::from_ne_bytes([data[off + 2], data[off + 3]]);
+            if ty == nla_type {
+                return Some(&data[off + 4..off + len]);
+            }
+            off += (len + 3) & !3;
+        }
+        None
+    }
+
     #[test]
-    fn build_iptun_remote_update_contains_remote() {
-        let remote = Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 99);
-        let data = build_iptun_remote_update(remote);
-
-        let remote_bytes = remote.octets();
-        let found = data
-            .windows(16)
-            .any(|window| window == remote_bytes);
-        assert!(found, "remote IPv6 address should be present");
-
-        // NLA ヘッダー: len = 4 + 16 = 20, type = IFLA_IPTUN_REMOTE = 3
-        assert_eq!(&data[..2], &20u16.to_ne_bytes());
-        assert_eq!(&data[2..4], &IFLA_IPTUN_REMOTE.to_ne_bytes());
+    fn build_iptun_data_ignores_encap_limit() {
+        // v6プラス BR は Destination Options ヘッダー付きパケットを受け付けないため
+        // IP6_TNL_F_IGN_ENCAP_LIMIT が必須
+        let data = build_iptun_data(Ipv6Addr::LOCALHOST, Ipv6Addr::LOCALHOST, 1);
+        let flags = find_nla(&data, IFLA_IPTUN_FLAGS).expect("IFLA_IPTUN_FLAGS missing");
+        let flags = u32::from_ne_bytes(flags.try_into().unwrap());
+        assert_eq!(flags & IP6_TNL_F_IGN_ENCAP_LIMIT, IP6_TNL_F_IGN_ENCAP_LIMIT);
+        assert_eq!(find_nla(&data, IFLA_IPTUN_PROTO), Some(&[IPPROTO_IPIP][..]));
     }
 
     #[test]

@@ -115,7 +115,13 @@ pub async fn update(
             let tunnel_ifindex = state
                 .tunnel_ifindex
                 .expect("tunnel_ifindex should be set when params is Some");
-            tunnel::update_tunnel_remote(rtnetlink, tunnel_ifindex, new_params.br_ipv6_addr)
+            tunnel::update_tunnel_remote(
+                rtnetlink,
+                tunnel_ifindex,
+                new_params.ce_ipv6_addr,
+                new_params.br_ipv6_addr,
+                state.wan_ifindex,
+            )
                 .await?;
             state.params = Some(new_params);
             info!("MAP-E BR address updated");
