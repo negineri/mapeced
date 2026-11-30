@@ -94,8 +94,8 @@ tunnel_interface = "mape0"
 ログレベルは設定ファイルではなく CLI の `--log-level` オプションで指定する。
 
 ```bash
-mapeced --log-level debug start
-mapeced --log-level "mapeced=debug,warn" start
+mapeced --log-level debug
+mapeced --log-level "mapeced=debug,warn"
 ```
 
 デフォルトは `"info"`。tracing の directive 構文（`クレート=レベル` 形式）も使用できる。

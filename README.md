@@ -47,6 +47,39 @@ sudo chmod 755 /usr/local/sbin/mapeced
 sudo mkdir -p /etc/mapeced /run/mapeced
 ```
 
+### WAN 側 systemd-networkd の設定
+
+mapeced は IA_PD の取得を systemd-networkd に任せ、D-Bus（`org.freedesktop.network1`）経由で委任プレフィックスを参照する。
+NTT 西日本 フレッツ光クロス + v6プラスで動作を確認した設定例:
+
+`/etc/systemd/network/10-wan.network`:
+
+```ini
+[Match]
+Name=eth0
+
+[Network]
+DHCP=ipv6
+IPv6AcceptRA=yes
+LinkLocalAddressing=ipv6
+KeepConfiguration=dhcp-on-stop
+
+[DHCPv6]
+WithoutRA=solicit
+PrefixDelegationHint=::/56
+UseDelegatedPrefix=yes
+UseAddress=no          # IA_NA を要求しない（NGN は IA_PD のみ応答）
+SendHostname=no
+RapidCommit=no
+DUIDType=link-layer    # NGN は systemd 既定の DUID-EN では応答しなかった
+
+[IPv6AcceptRA]
+DHCPv6Client=always
+
+[Link]
+RequiredForOnline=no   # WAN にグローバルアドレスが付かないため
+```
+
 ### systemd サービスの設定
 
 ```bash
@@ -70,8 +103,7 @@ After=systemd-networkd.service
 
 [Service]
 Type=simple
-ExecStart=/usr/local/sbin/mapeced start
-ExecStop=/bin/kill -TERM $MAINPID
+ExecStart=/usr/local/sbin/mapeced
 Restart=on-failure
 RestartSec=5s
 
@@ -93,11 +125,14 @@ WantedBy=multi-user.target
 ## 使い方
 
 ```bash
-# デーモンとして起動（SIGTERM or SIGINIT で終了）
-mapeced start
+# フォアグラウンドで起動（SIGTERM / SIGINT で終了し、設定をクリーンアップする）
+sudo mapeced
 
-# 現在の MAP-E 設定を表示
-mapeced status
+# systemd 経由での起動・停止・状態確認
+sudo systemctl start mapeced
+sudo systemctl stop mapeced
+systemctl status mapeced
+journalctl -u mapeced
 ```
 
 ### グローバルオプション
@@ -181,8 +216,8 @@ Cargo のビルドキャッシュは Docker ボリュームに保持されるた
 `--log-level` オプションでログレベルを指定します。tracing の directive 構文も使用できます。
 
 ```bash
-mapeced --log-level debug start
-mapeced --log-level "mapeced=debug,warn" start
+mapeced --log-level debug
+mapeced --log-level "mapeced=debug,warn"
 ```
 
 ## v6プラス対応
