@@ -52,7 +52,6 @@ tracing-journald = "0.3"
 nix = { version = "0.29", features = ["socket", "net"] }
 zbus = { version = "5", default-features = false, features = ["tokio"] }
 netlink-sys = "0.8"
-netlink-packet-core = "0.7"
 libc = "0.2"
 rtnetlink = "0.14"
 netlink-packet-route = "0.19"

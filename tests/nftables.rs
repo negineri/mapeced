@@ -95,7 +95,9 @@ async fn nft_01_apply_creates_table_and_chains() {
 
     let params = nft_params();
     let nft = NftManager::new();
-    nft.apply(&params, TNL_NAME).await.expect("nft.apply failed");
+    nft.apply(&params, TNL_NAME)
+        .await
+        .expect("nft.apply failed");
 
     let output = nft_list_table();
     assert!(
@@ -126,7 +128,9 @@ async fn nft_02_apply_contains_port_range() {
     let ipv4 = params.ipv4_addr;
 
     let nft = NftManager::new();
-    nft.apply(&params, TNL_NAME).await.expect("nft.apply failed");
+    nft.apply(&params, TNL_NAME)
+        .await
+        .expect("nft.apply failed");
 
     let output = nft_list_table();
     let expected_snat = format!("snat to {ipv4}:{port_start}-{port_end}");
@@ -146,7 +150,9 @@ async fn nft_03_delete_table_removes_rules() {
 
     let params = nft_params();
     let nft = NftManager::new();
-    nft.apply(&params, TNL_NAME).await.expect("nft.apply failed");
+    nft.apply(&params, TNL_NAME)
+        .await
+        .expect("nft.apply failed");
 
     // テーブルが存在することを確認
     assert!(
@@ -178,13 +184,20 @@ async fn nft_04_apply_is_idempotent() {
     let params = nft_params();
     let nft = NftManager::new();
 
-    nft.apply(&params, TNL_NAME).await.expect("first apply failed");
-    nft.apply(&params, TNL_NAME).await.expect("second apply failed (idempotency)");
+    nft.apply(&params, TNL_NAME)
+        .await
+        .expect("first apply failed");
+    nft.apply(&params, TNL_NAME)
+        .await
+        .expect("second apply failed (idempotency)");
 
     // テーブルが 1 つだけ存在することを確認（重複なし）
     let output = nft_list_table();
     let snat_count = output.matches("mapeced-snat").count();
-    assert_eq!(snat_count, 1, "snat chain should appear exactly once: {output}");
+    assert_eq!(
+        snat_count, 1,
+        "snat chain should appear exactly once: {output}"
+    );
 }
 
 /// nft_05: apply() → apply()（パラメータ更新）— 古いルールが置き換えられる。
@@ -226,8 +239,12 @@ async fn nft_05_second_apply_replaces_old_rules() {
     assert_ne!(old_port_start, new_port_start, "params should differ");
 
     let nft = NftManager::new();
-    nft.apply(&params1, TNL_NAME).await.expect("first apply failed");
-    nft.apply(&params2, TNL_NAME).await.expect("second apply failed");
+    nft.apply(&params1, TNL_NAME)
+        .await
+        .expect("first apply failed");
+    nft.apply(&params2, TNL_NAME)
+        .await
+        .expect("second apply failed");
 
     let output = nft_list_table();
     let old_pattern = format!(":{old_port_start}-");
@@ -312,7 +329,7 @@ async fn tc_03_cleanup_removes_qdisc() {
         "clsact should exist before cleanup"
     );
 
-    tc.cleanup(TNL_NAME).await.expect("tc.cleanup failed");
+    tc.cleanup(TNL_NAME).await;
 
     assert!(
         !tc_qdisc_show(TNL_NAME).contains("clsact"),
@@ -335,8 +352,12 @@ async fn tc_04_apply_is_idempotent() {
     let params = nft_params();
     let tc = TcManager;
 
-    tc.apply(&params, TNL_NAME).await.expect("first tc.apply failed");
-    tc.apply(&params, TNL_NAME).await.expect("second tc.apply failed (idempotency)");
+    tc.apply(&params, TNL_NAME)
+        .await
+        .expect("first tc.apply failed");
+    tc.apply(&params, TNL_NAME)
+        .await
+        .expect("second tc.apply failed (idempotency)");
 
     // 2 回 apply 後も clsact が存在する
     assert!(

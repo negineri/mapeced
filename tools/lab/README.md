@@ -27,16 +27,17 @@ Raspberry Pi（Debian trixie, arm64, Docker 26.1）で動作を確認してい�
 cargo build --release
 cd tools/lab
 ./lab.sh up          # ビルド・起動・配線し、mapeced を v6plus モードで起動
-./lab.sh test-all    # v6plus と固定 IP の両方を検査
+./lab.sh test-all    # v6plus・固定 IP・DHCPv6 配布をすべて検査
 ./lab.sh down
 ```
 
 | コマンド | 内容 |
 |---|---|
 | `./lab.sh up` | イメージをビルドして起動し、veth で配線する。mapeced を v6plus モードで起動する |
-| `./lab.sh mode <v6plus\|fixed>` | mapeced の設定を切り替えて再起動する |
+| `./lab.sh mode <v6plus\|fixed\|dhcp>` | mapeced の設定を切り替えて再起動する |
 | `./lab.sh test` | 現在のモードを検査する |
-| `./lab.sh test-all` | v6plus と固定 IP の両方を検査する |
+| `./lab.sh test-dhcp` | DHCPv6 で MAP ルールを受け取るモード（dhcp）を検査する（下記） |
+| `./lab.sh test-all` | v6plus・固定 IP・dhcp をすべて検査する |
 | `./lab.sh logs [ce\|isp\|inet]` | ログを表示する（ce は mapeced と networkd の journal） |
 | `./lab.sh shell <ce\|isp\|inet>` | コンテナに入る |
 | `./lab.sh down` | 停止して削除する |
@@ -54,6 +55,18 @@ mapeced を作り直したときは、`./lab.sh mode v6plus`（または `fixed`
 4. inet への HTTP が 5 回とも成功し、接続元の IPv4 が期待値と一致すること。v6plus モードでは、接続元ポートが PSID のポート集合に入っていること
 
 期待値は `lab.env` にあり、v6プラスの仕様（`docs/v6plus-spec.md`）から mapeced とは独立に計算した値。
+
+### dhcp モード
+
+v6プラス自体は MAP ルールを DHCPv6 で配らないが、RFC 7598 で配る ISP 向けの経路を検査するため、
+isp の Kea が `OPTION_S46_CONT_MAPE`（`lab.env` の `MAPE_RULE` / `MAPE_PORTPARAMS` / `BR_MAPE`）を常に配る。
+ルールは組み込みの静的ルールと同じなので、期待値は v6plus モードと同じ。
+
+`./lab.sh test-dhcp` は次を確認する。
+
+1. キャッシュを消して起動すると、networkd が保持している委任プレフィックスが先に届き、ルールがないため適用されないこと
+2. networkd の Renew（Kea の T1 を 20 秒にしてある）に対する Reply で、委任プレフィックスは変わらないまま MAP ルールが届き、それを受け取って適用し、上記 1〜4 の検査に通ること
+3. 受け取ったルールが `/var/lib/mapeced/rules.cache` に保存され、再起動後はキャッシュから適用されること
 
 ## 疑似 BR の検査
 

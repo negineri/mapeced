@@ -11,8 +11,8 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 use mapeced::netlink::{addr, route, tunnel};
 
 use common::{
-    TestNetns, default_route_exists, fmr_route_exists, get_ifindex, get_link_mtu,
-    ipv4_addr_exists, ipv6_addr_exists, link_exists,
+    TestNetns, default_route_exists, fmr_route_exists, get_ifindex, get_link_mtu, ipv4_addr_exists,
+    ipv6_addr_exists, link_exists,
 };
 
 // ── テスト定数 ────────────────────────────────────────────────────────────────
@@ -126,7 +126,10 @@ async fn tnl_05_delete_tunnel_removes_interface() {
     tunnel::ensure_tunnel(&handle, TNL_NAME, local(), remote(), LO_IFINDEX, None)
         .await
         .expect("ensure_tunnel failed");
-    assert!(link_exists(&handle, TNL_NAME).await, "should exist before delete");
+    assert!(
+        link_exists(&handle, TNL_NAME).await,
+        "should exist before delete"
+    );
 
     tunnel::delete_tunnel(&handle, TNL_NAME)
         .await
@@ -229,7 +232,10 @@ async fn addr_04_del_addr_removes_address() {
     addr::add_ipv6_addr(&handle, LO_IFINDEX, ipv6)
         .await
         .expect("add_ipv6_addr failed");
-    assert!(ipv6_addr_exists(&handle, LO_IFINDEX, ipv6).await, "should exist before delete");
+    assert!(
+        ipv6_addr_exists(&handle, LO_IFINDEX, ipv6).await,
+        "should exist before delete"
+    );
 
     addr::del_ipv6_addr(&handle, LO_IFINDEX, ipv6)
         .await
@@ -304,12 +310,17 @@ async fn rt_03_del_routes() {
     // ルート追加
     let fmr_prefix = Ipv4Addr::new(106, 72, 0, 0);
     let fmr_len = 15u8;
-    route::add_default_route(&handle, tnl_ifindex).await.expect("add_default_route failed");
+    route::add_default_route(&handle, tnl_ifindex)
+        .await
+        .expect("add_default_route failed");
     route::add_fmr_route(&handle, fmr_prefix, fmr_len, tnl_ifindex)
         .await
         .expect("add_fmr_route failed");
 
-    assert!(default_route_exists(&handle, tnl_ifindex).await, "default route should exist");
+    assert!(
+        default_route_exists(&handle, tnl_ifindex).await,
+        "default route should exist"
+    );
     assert!(
         fmr_route_exists(&handle, fmr_prefix, fmr_len, tnl_ifindex).await,
         "fmr route should exist"
@@ -359,5 +370,9 @@ async fn rt_04_duplicate_add_route_is_idempotent() {
 
     // get_ifindex を使った追加検証：トンネルインターフェースの ifindex が返る
     let queried_idx = get_ifindex(&handle, TNL_NAME).await;
-    assert_eq!(queried_idx, Some(tnl_ifindex), "get_ifindex should return tunnel's ifindex");
+    assert_eq!(
+        queried_idx,
+        Some(tnl_ifindex),
+        "get_ifindex should return tunnel's ifindex"
+    );
 }

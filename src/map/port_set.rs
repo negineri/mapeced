@@ -69,12 +69,7 @@ pub fn calc_port_ranges(psid_offset: u8, psid_len: u8, psid: u16, a_min: u16) ->
 ///   `PORT_END   = PORT_START + (1 << M) - 1`
 ///
 /// 特殊ケース: `psid_offset == 0 && psid_len == 0` は `(0, u16::MAX)`
-pub fn calc_continuous_range(
-    psid_offset: u8,
-    psid_len: u8,
-    psid: u16,
-    a_min: u16,
-) -> (u16, u16) {
+pub fn calc_continuous_range(psid_offset: u8, psid_len: u8, psid: u16, a_min: u16) -> (u16, u16) {
     // psid_offset=0 && psid_len=0: M=16 となり通常のシフトが u16 範囲を超えるため特別処理
     if psid_offset == 0 && psid_len == 0 {
         return (0, u16::MAX);

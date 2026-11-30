@@ -493,7 +493,6 @@ dependencies = [
  "clap",
  "futures",
  "libc",
- "netlink-packet-core",
  "netlink-packet-route",
  "netlink-sys",
  "nix 0.29.0",

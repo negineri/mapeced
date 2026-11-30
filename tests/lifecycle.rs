@@ -146,10 +146,7 @@ async fn assert_fully_applied(
 }
 
 /// cleanup() 後のシステム全体の整合性を検証する。
-async fn assert_fully_cleaned(
-    handle: &rtnetlink::Handle,
-    params: &mapeced::map::rule::MapeParams,
-) {
+async fn assert_fully_cleaned(handle: &rtnetlink::Handle, params: &mapeced::map::rule::MapeParams) {
     assert!(
         !link_exists(handle, TNL_NAME).await,
         "tunnel interface should not exist after cleanup"
@@ -288,7 +285,10 @@ async fn lc_04_update_br_change() {
         .expect("update (BR change) failed");
 
     // トンネルが依然として存在する（BrChanged: update_tunnel_remote を使用）
-    assert!(link_exists(&handle, TNL_NAME).await, "tunnel should still exist after BR update");
+    assert!(
+        link_exists(&handle, TNL_NAME).await,
+        "tunnel should still exist after BR update"
+    );
 }
 
 /// lc_05: update() — IA_PD プレフィックス変更（CE IPv6 変化）で全設定が再設定される。
@@ -335,7 +335,10 @@ async fn lc_05_update_ce_ipv6_change() {
     .expect("params2: try_compute failed");
 
     let new_ce_ipv6 = params2.ce_ipv6_addr;
-    assert_ne!(old_ce_ipv6, new_ce_ipv6, "CE IPv6 should differ between params");
+    assert_ne!(
+        old_ce_ipv6, new_ce_ipv6,
+        "CE IPv6 should differ between params"
+    );
 
     update(&mut state, params2.clone(), &config, &handle, &nft, &tc)
         .await
@@ -593,7 +596,9 @@ async fn lc_11_apply_cleanup_apply() {
         .await
         .expect("second apply failed");
 
-    let tnl_idx = state.tunnel_ifindex.expect("tunnel_ifindex after 2nd apply");
+    let tnl_idx = state
+        .tunnel_ifindex
+        .expect("tunnel_ifindex after 2nd apply");
     assert_fully_applied(&handle, &params, tnl_idx).await;
 }
 
@@ -627,7 +632,7 @@ async fn lc_12_startup_cleanup_removes_stale_config() {
     );
 
     // startup_cleanup() → 残存設定を除去
-    startup_cleanup(&config, &handle)
+    startup_cleanup(&config, &handle, &nft, &tc)
         .await
         .expect("startup_cleanup failed");
 

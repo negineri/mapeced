@@ -23,16 +23,66 @@ use super::parser::parse_mape_option;
 // Index 8: ret #65535            accept
 // Index 9: ret #0                reject
 static BPF_FILTER: [libc::sock_filter; 10] = [
-    libc::sock_filter { code: 0x28, jt: 0, jf: 0, k: 12 },       // ldh [12]
-    libc::sock_filter { code: 0x15, jt: 0, jf: 7, k: 0x86dd },   // jeq #0x86dd jt=0 jf=7
-    libc::sock_filter { code: 0x30, jt: 0, jf: 0, k: 20 },       // ldb [20]
-    libc::sock_filter { code: 0x15, jt: 0, jf: 5, k: 0x11 },     // jeq #0x11 jt=0 jf=5
-    libc::sock_filter { code: 0x28, jt: 0, jf: 0, k: 56 },       // ldh [56]
-    libc::sock_filter { code: 0x15, jt: 2, jf: 0, k: 0x222 },    // jeq #0x222 jt=2 jf=0
-    libc::sock_filter { code: 0x28, jt: 0, jf: 0, k: 54 },       // ldh [54]
-    libc::sock_filter { code: 0x15, jt: 0, jf: 1, k: 0x223 },    // jeq #0x223 jt=0 jf=1
-    libc::sock_filter { code: 0x06, jt: 0, jf: 0, k: 65535 },    // ret #65535
-    libc::sock_filter { code: 0x06, jt: 0, jf: 0, k: 0 },        // ret #0
+    libc::sock_filter {
+        code: 0x28,
+        jt: 0,
+        jf: 0,
+        k: 12,
+    }, // ldh [12]
+    libc::sock_filter {
+        code: 0x15,
+        jt: 0,
+        jf: 7,
+        k: 0x86dd,
+    }, // jeq #0x86dd jt=0 jf=7
+    libc::sock_filter {
+        code: 0x30,
+        jt: 0,
+        jf: 0,
+        k: 20,
+    }, // ldb [20]
+    libc::sock_filter {
+        code: 0x15,
+        jt: 0,
+        jf: 5,
+        k: 0x11,
+    }, // jeq #0x11 jt=0 jf=5
+    libc::sock_filter {
+        code: 0x28,
+        jt: 0,
+        jf: 0,
+        k: 56,
+    }, // ldh [56]
+    libc::sock_filter {
+        code: 0x15,
+        jt: 2,
+        jf: 0,
+        k: 0x222,
+    }, // jeq #0x222 jt=2 jf=0
+    libc::sock_filter {
+        code: 0x28,
+        jt: 0,
+        jf: 0,
+        k: 54,
+    }, // ldh [54]
+    libc::sock_filter {
+        code: 0x15,
+        jt: 0,
+        jf: 1,
+        k: 0x223,
+    }, // jeq #0x223 jt=0 jf=1
+    libc::sock_filter {
+        code: 0x06,
+        jt: 0,
+        jf: 0,
+        k: 65535,
+    }, // ret #65535
+    libc::sock_filter {
+        code: 0x06,
+        jt: 0,
+        jf: 0,
+        k: 0,
+    }, // ret #0
 ];
 
 /// Create a raw AF_PACKET socket bound to the given interface with a BPF filter
@@ -92,9 +142,7 @@ fn create_packet_socket(ifindex: u32) -> Result<OwnedFd, MapEError> {
     if ret < 0 {
         let err = std::io::Error::last_os_error();
         unsafe { libc::close(fd) };
-        return Err(MapEError::NetlinkError(format!(
-            "bind() failed: {err}"
-        )));
+        return Err(MapEError::NetlinkError(format!("bind() failed: {err}")));
     }
 
     Ok(unsafe { OwnedFd::from_raw_fd(fd) })
@@ -139,25 +187,21 @@ fn extract_dhcpv6_payload(frame: &[u8]) -> Option<&[u8]> {
 }
 
 /// Capture DHCPv6 packets on the given interface and send parsed MAP rules via `tx`.
-pub async fn run_capture(
-    ifname: &str,
-    tx: mpsc::Sender<Vec<MapRule>>,
-) -> Result<(), MapEError> {
-    let ifindex = if_nametoindex(ifname).map_err(|e| {
-        MapEError::NetlinkError(format!("if_nametoindex({ifname}): {e}"))
-    })?;
+pub async fn run_capture(ifname: &str, tx: mpsc::Sender<Vec<MapRule>>) -> Result<(), MapEError> {
+    let ifindex = if_nametoindex(ifname)
+        .map_err(|e| MapEError::NetlinkError(format!("if_nametoindex({ifname}): {e}")))?;
 
     let owned_fd = create_packet_socket(ifindex)?;
-    let async_fd = AsyncFd::new(owned_fd).map_err(|e| {
-        MapEError::NetlinkError(format!("AsyncFd::new failed: {e}"))
-    })?;
+    let async_fd = AsyncFd::new(owned_fd)
+        .map_err(|e| MapEError::NetlinkError(format!("AsyncFd::new failed: {e}")))?;
 
     let mut buf = vec![0u8; 65535];
 
     loop {
-        let mut guard = async_fd.readable().await.map_err(|e| {
-            MapEError::NetlinkError(format!("readable() failed: {e}"))
-        })?;
+        let mut guard = async_fd
+            .readable()
+            .await
+            .map_err(|e| MapEError::NetlinkError(format!("readable() failed: {e}")))?;
 
         let result = guard.try_io(|fd| {
             let n = unsafe {

@@ -100,26 +100,23 @@ async fn query_prefix(
     parse_describe_link(&json)
 }
 
-/// netlink のルート / アドレス / リンク変化を購読する受信チャネルを作る。
-fn subscribe_netlink() -> Result<
-    futures::channel::mpsc::UnboundedReceiver<(
-        netlink_packet_core::NetlinkMessage<netlink_packet_route::RouteNetlinkMessage>,
-        netlink_sys::SocketAddr,
-    )>,
-    MapEError,
-> {
+/// netlink のルート / アドレス / リンク変化を購読するソケットを作る。
+///
+/// イベントは再取得のきっかけにしか使わないため、メッセージは解析しない。
+/// （rtnetlink の接続で受けると全メッセージが解析され、新しいカーネルのリンク属性で
+/// netlink-packet-route が警告を出す）
+fn subscribe_netlink() -> Result<netlink_sys::TokioSocket, MapEError> {
+    use netlink_sys::{AsyncSocket, SocketAddr, TokioSocket, protocols::NETLINK_ROUTE};
     use rtnetlink::constants::{RTMGRP_IPV6_IFADDR, RTMGRP_IPV6_ROUTE, RTMGRP_LINK};
-    use netlink_sys::{AsyncSocket, SocketAddr};
 
-    let (mut conn, _handle, messages) =
-        rtnetlink::new_connection().map_err(|e| MapEError::NetlinkError(e.to_string()))?;
+    let mut socket = TokioSocket::new(NETLINK_ROUTE)
+        .map_err(|e| MapEError::NetlinkError(format!("netlink socket failed: {e}")))?;
     let groups = RTMGRP_IPV6_ROUTE | RTMGRP_IPV6_IFADDR | RTMGRP_LINK;
-    conn.socket_mut()
+    socket
         .socket_mut()
         .bind(&SocketAddr::new(0, groups))
         .map_err(|e| MapEError::NetlinkError(format!("netlink bind failed: {e}")))?;
-    tokio::spawn(conn);
-    Ok(messages)
+    Ok(socket)
 }
 
 /// 指定インターフェースの IA_PD プレフィックスを監視し、変化があれば `tx` に送る。
@@ -130,7 +127,7 @@ pub async fn run_lease_watcher(
     ifname: &str,
     tx: watch::Sender<Option<(Ipv6Addr, u8)>>,
 ) -> Result<(), MapEError> {
-    use futures::StreamExt;
+    use netlink_sys::{AsyncSocket, AsyncSocketExt};
     use nix::net::if_::if_nametoindex;
     use tracing::{debug, info, warn};
 
@@ -141,7 +138,7 @@ pub async fn run_lease_watcher(
         .await
         .map_err(|e| MapEError::NetlinkError(format!("D-Bus system bus connect failed: {e}")))?;
 
-    let mut events = subscribe_netlink()?;
+    let events = subscribe_netlink()?;
     let mut ticker = tokio::time::interval(POLL_INTERVAL);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
@@ -165,14 +162,14 @@ pub async fn run_lease_watcher(
 
         tokio::select! {
             _ = ticker.tick() => {}
-            msg = events.next() => {
-                if msg.is_none() {
-                    return Err(MapEError::NetlinkError("netlink event stream closed".into()));
+            received = events.recv_from_full() => {
+                if let Err(e) = received {
+                    return Err(MapEError::NetlinkError(format!("netlink receive failed: {e}")));
                 }
-                // 連続するイベントをまとめる
+                // 連続するイベントをまとめる（ソケットは非ブロッキングなので、空になるまで読み捨てる）
                 tokio::time::sleep(DEBOUNCE).await;
                 let mut drained = 0usize;
-                while events.try_recv().is_ok() {
+                while events.socket_ref().recv_from_full().is_ok() {
                     drained += 1;
                 }
                 debug!("netlink change detected ({} more queued)", drained);

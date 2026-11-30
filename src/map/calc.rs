@@ -158,36 +158,21 @@ mod tests {
     #[test]
     fn test_derive_ipv4_addr() {
         // ea_bits=0x01AB, psid_len=8 → suffix=1 → 203.0.113.1
-        let result = derive_ipv4_addr(
-            0x01AB,
-            Ipv4Addr::new(203, 0, 113, 0),
-            24,
-            8,
-        );
+        let result = derive_ipv4_addr(0x01AB, Ipv4Addr::new(203, 0, 113, 0), 24, 8);
         assert_eq!(result, Ipv4Addr::new(203, 0, 113, 1));
     }
 
     #[test]
     fn test_derive_ipv4_addr_psid_zero() {
         // ea_bits=0x0500, psid_len=8 → suffix=5 → 203.0.113.5
-        let result = derive_ipv4_addr(
-            0x0500,
-            Ipv4Addr::new(203, 0, 113, 0),
-            24,
-            8,
-        );
+        let result = derive_ipv4_addr(0x0500, Ipv4Addr::new(203, 0, 113, 0), 24, 8);
         assert_eq!(result, Ipv4Addr::new(203, 0, 113, 5));
     }
 
     #[test]
     fn test_derive_ipv4_addr_psid_max() {
         // ea_bits=0x00FF, psid_len=8 → suffix=0 → 203.0.113.0
-        let result = derive_ipv4_addr(
-            0x00FF,
-            Ipv4Addr::new(203, 0, 113, 0),
-            24,
-            8,
-        );
+        let result = derive_ipv4_addr(0x00FF, Ipv4Addr::new(203, 0, 113, 0), 24, 8);
         assert_eq!(result, Ipv4Addr::new(203, 0, 113, 0));
     }
 
@@ -228,7 +213,9 @@ mod tests {
             0xAB,
             8,
         );
-        let expected = Ipv6Addr::new(0x2001, 0x0db8, 0x01ab, 0x0000, 0x0000, 0xcb00, 0x7101, 0x00ab);
+        let expected = Ipv6Addr::new(
+            0x2001, 0x0db8, 0x01ab, 0x0000, 0x0000, 0xcb00, 0x7101, 0x00ab,
+        );
         assert_eq!(result, expected);
     }
 
@@ -248,7 +235,9 @@ mod tests {
             0,
             8,
         );
-        let expected = Ipv6Addr::new(0x2001, 0x0db8, 0x0500, 0x0000, 0x0000, 0xcb00, 0x7105, 0x0000);
+        let expected = Ipv6Addr::new(
+            0x2001, 0x0db8, 0x0500, 0x0000, 0x0000, 0xcb00, 0x7105, 0x0000,
+        );
         assert_eq!(result, expected);
     }
 
@@ -268,7 +257,9 @@ mod tests {
             255,
             8,
         );
-        let expected = Ipv6Addr::new(0x2001, 0x0db8, 0x00ff, 0x0000, 0x0000, 0xcb00, 0x7100, 0x00ff);
+        let expected = Ipv6Addr::new(
+            0x2001, 0x0db8, 0x00ff, 0x0000, 0x0000, 0xcb00, 0x7100, 0x00ff,
+        );
         assert_eq!(result, expected);
     }
 
@@ -293,7 +284,9 @@ mod tests {
             0xAB,
             8,
         );
-        let expected = Ipv6Addr::new(0x2001, 0x0db8, 0x01ab, 0x0000, 0x00cb, 0x0071, 0x0100, 0xab00);
+        let expected = Ipv6Addr::new(
+            0x2001, 0x0db8, 0x01ab, 0x0000, 0x00cb, 0x0071, 0x0100, 0xab00,
+        );
         assert_eq!(result, expected);
     }
 
@@ -314,7 +307,9 @@ mod tests {
             0,
             8,
         );
-        let expected = Ipv6Addr::new(0x2001, 0x0db8, 0x0500, 0x0000, 0x00cb, 0x0071, 0x0500, 0x0000);
+        let expected = Ipv6Addr::new(
+            0x2001, 0x0db8, 0x0500, 0x0000, 0x00cb, 0x0071, 0x0500, 0x0000,
+        );
         assert_eq!(result, expected);
     }
 
@@ -337,7 +332,9 @@ mod tests {
             255,
             8,
         );
-        let expected = Ipv6Addr::new(0x2001, 0x0db8, 0x00ff, 0x0000, 0x00cb, 0x0071, 0x0000, 0xff00);
+        let expected = Ipv6Addr::new(
+            0x2001, 0x0db8, 0x00ff, 0x0000, 0x00cb, 0x0071, 0x0000, 0xff00,
+        );
         assert_eq!(result, expected);
     }
 
@@ -345,14 +342,29 @@ mod tests {
     fn test_build_ce_ipv6_from_iid() {
         let prefix = u128::from_be_bytes("2001:db8:1:2300::".parse::<Ipv6Addr>().unwrap().octets());
         let result = build_ce_ipv6_from_iid(prefix, 0x0012_3456_789a_bc00);
-        assert_eq!(result, "2001:db8:1:2300:12:3456:789a:bc00".parse::<Ipv6Addr>().unwrap());
+        assert_eq!(
+            result,
+            "2001:db8:1:2300:12:3456:789a:bc00"
+                .parse::<Ipv6Addr>()
+                .unwrap()
+        );
     }
 
     #[test]
     fn test_build_ce_ipv6_from_iid_ignores_lower_prefix_bits() {
         // /64 より下位のビットが立っていてもインターフェース ID で上書きされる
-        let prefix = u128::from_be_bytes("2001:db8:1:2300:ffff::1".parse::<Ipv6Addr>().unwrap().octets());
+        let prefix = u128::from_be_bytes(
+            "2001:db8:1:2300:ffff::1"
+                .parse::<Ipv6Addr>()
+                .unwrap()
+                .octets(),
+        );
         let result = build_ce_ipv6_from_iid(prefix, 0x0012_3456_789a_bc00);
-        assert_eq!(result, "2001:db8:1:2300:12:3456:789a:bc00".parse::<Ipv6Addr>().unwrap());
+        assert_eq!(
+            result,
+            "2001:db8:1:2300:12:3456:789a:bc00"
+                .parse::<Ipv6Addr>()
+                .unwrap()
+        );
     }
 }

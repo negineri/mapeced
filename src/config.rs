@@ -1,6 +1,6 @@
+use serde::Deserialize;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
-use serde::Deserialize;
 
 use crate::error::MapEError;
 use crate::map::static_rules::CeCalcMethod;
@@ -70,6 +70,17 @@ pub struct Config {
     pub fixed_ip: Option<FixedIpConfig>,
 }
 
+/// MAP-E パラメータの取得元
+#[derive(Debug, PartialEq)]
+pub enum RuleSource<'a> {
+    /// v6プラス 固定 IP サービス（MAP ルールを使わない）
+    FixedIp(&'a FixedIpConfig),
+    /// 埋め込みの静的 MAP ルール
+    StaticRules,
+    /// DHCPv6 キャプチャで MAP ルールを取得する（任意でキャッシュから初期化）
+    Dhcpv6 { cache_file: Option<&'a Path> },
+}
+
 fn validate_interface_name(name: &str, field: &str) -> Result<(), MapEError> {
     if name.is_empty() {
         return Err(MapEError::InvalidConfig(format!(
@@ -94,6 +105,20 @@ fn validate_interface_name(name: &str, field: &str) -> Result<(), MapEError> {
 }
 
 impl Config {
+    /// 設定から MAP-E パラメータの取得元を決める。
+    /// `fixed_ip` と `static_rule` の併用は [`Config::validate`] で弾かれる。
+    pub fn rule_source(&self) -> RuleSource<'_> {
+        if let Some(ref fixed) = self.fixed_ip {
+            RuleSource::FixedIp(fixed)
+        } else if self.static_rule {
+            RuleSource::StaticRules
+        } else {
+            RuleSource::Dhcpv6 {
+                cache_file: self.map_rules_cache_file.as_deref(),
+            }
+        }
+    }
+
     pub fn validate(&self) -> Result<(), MapEError> {
         validate_interface_name(&self.upstream_interface, "upstream_interface")?;
         validate_interface_name(&self.tunnel_interface, "tunnel_interface")?;
@@ -193,6 +218,34 @@ mod tests {
         .unwrap();
         assert!(cfg.static_rule);
         assert_eq!(cfg.ce_calc, CeCalcMethod::Draft);
+        assert_eq!(cfg.rule_source(), RuleSource::StaticRules);
+    }
+
+    #[test]
+    fn test_rule_source_dhcpv6() {
+        let cfg = parse(
+            r#"
+            upstream_interface = "eth0"
+            tunnel_interface = "ip6tnl0"
+            "#,
+        )
+        .unwrap();
+        assert_eq!(cfg.rule_source(), RuleSource::Dhcpv6 { cache_file: None });
+
+        let cfg = parse(
+            r#"
+            upstream_interface = "eth0"
+            tunnel_interface = "ip6tnl0"
+            map_rules_cache_file = "/var/cache/mapeced/rules.json"
+            "#,
+        )
+        .unwrap();
+        assert_eq!(
+            cfg.rule_source(),
+            RuleSource::Dhcpv6 {
+                cache_file: Some(Path::new("/var/cache/mapeced/rules.json"))
+            }
+        );
     }
 
     #[test]
@@ -499,9 +552,16 @@ mod tests {
             "#,
         )
         .unwrap();
+        assert!(matches!(cfg.rule_source(), RuleSource::FixedIp(_)));
         let fixed = cfg.fixed_ip.unwrap();
-        assert_eq!(fixed.ipv4_addr, "203.0.113.10".parse::<std::net::Ipv4Addr>().unwrap());
-        assert_eq!(fixed.br_addr, "2001:db8:ffff::65".parse::<std::net::Ipv6Addr>().unwrap());
+        assert_eq!(
+            fixed.ipv4_addr,
+            "203.0.113.10".parse::<std::net::Ipv4Addr>().unwrap()
+        );
+        assert_eq!(
+            fixed.br_addr,
+            "2001:db8:ffff::65".parse::<std::net::Ipv6Addr>().unwrap()
+        );
         assert_eq!(fixed.interface_id_bits(), 0x0012_3456_789a_bc00);
     }
 

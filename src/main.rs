@@ -1,18 +1,11 @@
 mod cli;
-mod config;
-mod daemon;
-mod dhcpv6;
-mod error;
-mod map;
-mod netlink;
-mod nftables;
 
 use clap::Parser;
 use tracing::error;
 use tracing_subscriber::EnvFilter;
 
 use cli::Cli;
-use config::load_config;
+use mapeced::config::load_config;
 
 #[tokio::main]
 async fn main() {
@@ -30,7 +23,7 @@ async fn main() {
 
     #[cfg(target_os = "linux")]
     {
-        if let Err(e) = daemon::runner::run(config).await {
+        if let Err(e) = mapeced::daemon::runner::run(config).await {
             error!("{e}");
             std::process::exit(1);
         }
@@ -45,8 +38,7 @@ async fn main() {
 }
 
 fn init_tracing(log_level: &str) {
-    let filter = EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| EnvFilter::new(log_level));
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(log_level));
 
     // systemd が stderr を journal に接続している場合のみ journald へ送る。
     // 端末から直接起動した場合は stderr に出力し、起動エラー等をその場で確認できるようにする。

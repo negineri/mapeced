@@ -17,10 +17,7 @@ pub async fn apply(
     nft: &NftManager,
     tc: &TcManager,
 ) -> Result<(), MapEError> {
-    // ポートレンジ空チェック（EmptyPortRanges ガード）
-    if new_params.port_ranges.is_empty() {
-        return Err(MapEError::EmptyPortRanges);
-    }
+    ensure_port_ranges(&new_params)?;
 
     // トンネル作成（既存があれば削除して再作成）
     let tunnel_ifindex = tunnel::ensure_tunnel(
@@ -34,30 +31,16 @@ pub async fn apply(
     .await?;
     state.tunnel_ifindex = Some(tunnel_ifindex);
 
-    // CE IPv6 を WAN インターフェースに付与
+    // CE IPv6 を WAN、CE IPv4 をトンネルに付与
     addr::add_ipv6_addr(rtnetlink, state.wan_ifindex, new_params.ce_ipv6_addr).await?;
-
-    // CE IPv4 をトンネルインターフェースに付与
     addr::add_ipv4_addr(rtnetlink, tunnel_ifindex, new_params.ipv4_addr).await?;
 
-    // デフォルトルート追加
+    // デフォルトルート + FMR ルート
     route::add_default_route(rtnetlink, tunnel_ifindex).await?;
+    add_fmr_route(rtnetlink, &new_params, tunnel_ifindex).await?;
 
-    // FMR ルート追加（is_fmr の場合のみ）
-    if new_params.is_fmr {
-        route::add_fmr_route(
-            rtnetlink,
-            new_params.fmr_ipv4_prefix,
-            new_params.fmr_prefix4_len,
-            tunnel_ifindex,
-        )
-        .await?;
-    }
-
-    // nftables 適用
+    // nftables + tc
     nft.apply(&new_params, &config.tunnel_interface).await?;
-
-    // tc 適用
     tc.apply(&new_params, &config.tunnel_interface).await?;
 
     state.params = Some(new_params);
@@ -66,6 +49,8 @@ pub async fn apply(
 }
 
 /// 差分更新: 変化した項目のみ更新する
+///
+/// 未適用（`state.params` が `None`）の場合は [`apply`] と同じ動作になる。
 pub async fn update(
     state: &mut DaemonState,
     new_params: MapeParams,
@@ -74,47 +59,22 @@ pub async fn update(
     nft: &NftManager,
     tc: &TcManager,
 ) -> Result<(), MapEError> {
-    let old_params = state
-        .params
-        .as_ref()
-        .expect("update called without existing params");
+    let (Some(old_params), Some(tunnel_ifindex)) = (state.params.as_ref(), state.tunnel_ifindex)
+    else {
+        return apply(state, new_params, config, rtnetlink, nft, tc).await;
+    };
 
     match params_diff(old_params, &new_params) {
         ParamsDiff::NoChange => {
             info!("MAP-E params unchanged, skipping update");
         }
         ParamsDiff::FmrChanged => {
-            let tunnel_ifindex = state
-                .tunnel_ifindex
-                .expect("tunnel_ifindex should be set when params is Some");
-            let old_params = state.params.as_ref().unwrap();
-            // 古い FMR ルートを削除
-            if old_params.is_fmr {
-                let _ = route::del_fmr_route(
-                    rtnetlink,
-                    old_params.fmr_ipv4_prefix,
-                    old_params.fmr_prefix4_len,
-                    tunnel_ifindex,
-                )
-                .await;
-            }
-            // 新しい FMR ルートを追加
-            if new_params.is_fmr {
-                route::add_fmr_route(
-                    rtnetlink,
-                    new_params.fmr_ipv4_prefix,
-                    new_params.fmr_prefix4_len,
-                    tunnel_ifindex,
-                )
-                .await?;
-            }
+            del_fmr_route(rtnetlink, old_params, tunnel_ifindex).await;
+            add_fmr_route(rtnetlink, &new_params, tunnel_ifindex).await?;
             state.params = Some(new_params);
             info!("MAP-E FMR route updated");
         }
         ParamsDiff::BrChanged => {
-            let tunnel_ifindex = state
-                .tunnel_ifindex
-                .expect("tunnel_ifindex should be set when params is Some");
             tunnel::update_tunnel_remote(
                 rtnetlink,
                 tunnel_ifindex,
@@ -122,67 +82,16 @@ pub async fn update(
                 new_params.br_ipv6_addr,
                 state.wan_ifindex,
             )
-                .await?;
+            .await?;
             state.params = Some(new_params);
             info!("MAP-E BR address updated");
         }
         ParamsDiff::CeIpv6Changed => {
-            let old_params = state.params.take().unwrap();
-            let old_tunnel_ifindex = state.tunnel_ifindex.take().unwrap_or(0);
-
-            // 旧 IPv6 アドレス削除
-            let _ =
-                addr::del_ipv6_addr(rtnetlink, state.wan_ifindex, old_params.ce_ipv6_addr).await;
-
-            // 旧ルート削除（tunnel_ifindex が変わりうるため先に削除）
-            let _ = route::del_default_route(rtnetlink, old_tunnel_ifindex).await;
-            if old_params.is_fmr {
-                let _ = route::del_fmr_route(
-                    rtnetlink,
-                    old_params.fmr_ipv4_prefix,
-                    old_params.fmr_prefix4_len,
-                    old_tunnel_ifindex,
-                )
-                .await;
-            }
-
-            // トンネル再作成
-            let new_tunnel_ifindex = tunnel::ensure_tunnel(
-                rtnetlink,
-                &config.tunnel_interface,
-                new_params.ce_ipv6_addr,
-                new_params.br_ipv6_addr,
-                state.wan_ifindex,
-                config.tunnel_mtu,
-            )
-            .await?;
-            state.tunnel_ifindex = Some(new_tunnel_ifindex);
-
-            // 新 IPv6 アドレスを WAN に付与
-            addr::add_ipv6_addr(rtnetlink, state.wan_ifindex, new_params.ce_ipv6_addr).await?;
-
-            // IPv4 アドレス差し替え
-            let _ =
-                addr::del_ipv4_addr(rtnetlink, new_tunnel_ifindex, old_params.ipv4_addr).await;
-            addr::add_ipv4_addr(rtnetlink, new_tunnel_ifindex, new_params.ipv4_addr).await?;
-
-            // ルート再追加
-            route::add_default_route(rtnetlink, new_tunnel_ifindex).await?;
-            if new_params.is_fmr {
-                route::add_fmr_route(
-                    rtnetlink,
-                    new_params.fmr_ipv4_prefix,
-                    new_params.fmr_prefix4_len,
-                    new_tunnel_ifindex,
-                )
-                .await?;
-            }
-
-            // nftables + tc 再適用
-            nft.apply(&new_params, &config.tunnel_interface).await?;
-            tc.apply(&new_params, &config.tunnel_interface).await?;
-
-            state.params = Some(new_params);
+            // IPv4・PSID・ポートセットも連動して変わるため、全撤去して再適用する。
+            // 撤去前に検証し、適用できないパラメータで既存設定を消さないようにする。
+            ensure_port_ranges(&new_params)?;
+            cleanup(state, config, rtnetlink, nft, tc).await?;
+            apply(state, new_params, config, rtnetlink, nft, tc).await?;
             info!("MAP-E configuration updated (CE IPv6 changed)");
         }
     }
@@ -198,44 +107,65 @@ pub async fn cleanup(
     nft: &NftManager,
     tc: &TcManager,
 ) -> Result<(), MapEError> {
-    let params = match state.params.take() {
-        Some(p) => p,
-        None => return Ok(()),
+    let Some(params) = state.params.take() else {
+        return Ok(());
     };
-
     let tunnel_ifindex = state.tunnel_ifindex.take();
 
-    // tc クリーンアップ
-    let _ = tc.cleanup(&config.tunnel_interface).await;
-
-    // nftables テーブル削除
+    tc.cleanup(&config.tunnel_interface).await;
     nft.delete_table().await?;
 
     if let Some(idx) = tunnel_ifindex {
-        // ルート削除
         let _ = route::del_default_route(rtnetlink, idx).await;
-        if params.is_fmr {
-            let _ = route::del_fmr_route(
-                rtnetlink,
-                params.fmr_ipv4_prefix,
-                params.fmr_prefix4_len,
-                idx,
-            )
-            .await;
-        }
-
-        // IPv4 アドレス削除（トンネルインターフェースから）
+        del_fmr_route(rtnetlink, &params, idx).await;
         let _ = addr::del_ipv4_addr(rtnetlink, idx, params.ipv4_addr).await;
     }
 
-    // CE IPv6 アドレス削除（WAN インターフェースから）
     let _ = addr::del_ipv6_addr(rtnetlink, state.wan_ifindex, params.ce_ipv6_addr).await;
-
-    // トンネル削除
     let _ = tunnel::delete_tunnel(rtnetlink, &config.tunnel_interface).await;
 
     info!("MAP-E configuration cleaned up");
     Ok(())
+}
+
+/// ポートレンジが空のパラメータは適用しない（EmptyPortRanges ガード）
+fn ensure_port_ranges(params: &MapeParams) -> Result<(), MapEError> {
+    if params.port_ranges.is_empty() {
+        return Err(MapEError::EmptyPortRanges);
+    }
+    Ok(())
+}
+
+/// FMR ルートを追加する（`is_fmr` でなければ何もしない）
+async fn add_fmr_route(
+    rtnetlink: &rtnetlink::Handle,
+    params: &MapeParams,
+    tunnel_ifindex: u32,
+) -> Result<(), MapEError> {
+    if !params.is_fmr {
+        return Ok(());
+    }
+    route::add_fmr_route(
+        rtnetlink,
+        params.fmr_ipv4_prefix,
+        params.fmr_prefix4_len,
+        tunnel_ifindex,
+    )
+    .await
+}
+
+/// FMR ルートを削除する（`is_fmr` でなければ何もしない。失敗は無視）
+async fn del_fmr_route(rtnetlink: &rtnetlink::Handle, params: &MapeParams, tunnel_ifindex: u32) {
+    if !params.is_fmr {
+        return;
+    }
+    let _ = route::del_fmr_route(
+        rtnetlink,
+        params.fmr_ipv4_prefix,
+        params.fmr_prefix4_len,
+        tunnel_ifindex,
+    )
+    .await;
 }
 
 /// 起動時クリーンアップ: 既存の MAP-E 由来設定を削除する
@@ -245,34 +175,16 @@ pub async fn cleanup(
 pub async fn startup_cleanup(
     config: &Config,
     rtnetlink: &rtnetlink::Handle,
+    nft: &NftManager,
+    tc: &TcManager,
 ) -> Result<(), MapEError> {
     use nix::net::if_::if_nametoindex;
 
-    // nft テーブル削除（存在しない場合は無視）
-    let output = std::process::Command::new("nft")
-        .args(["delete", "table", "ip", "mapeced"])
-        .output()
-        .map_err(|e| MapEError::NftError(format!("failed to run nft: {e}")))?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        if !stderr.contains("No such file or directory")
-            && !stderr.contains("Could not process rule")
-        {
-            return Err(MapEError::NftError(format!(
-                "nft delete table failed: {stderr}"
-            )));
-        }
-    }
+    nft.delete_table().await?;
 
     // 既存トンネルがあれば tc + トンネル削除
     if if_nametoindex(config.tunnel_interface.as_str()).is_ok() {
-        // tc qdisc 削除（エラーは無視）
-        let _ = std::process::Command::new("tc")
-            .args(["qdisc", "del", "dev", &config.tunnel_interface, "clsact"])
-            .output();
-
-        // トンネルインターフェース削除（エラーは無視）
+        tc.cleanup(&config.tunnel_interface).await;
         let _ = tunnel::delete_tunnel(rtnetlink, &config.tunnel_interface).await;
     }
 
@@ -311,7 +223,7 @@ mod tests {
 
     use crate::map::rule::{MapeParams, PortParams};
 
-    use super::{params_diff, ParamsDiff};
+    use super::{ParamsDiff, params_diff};
 
     fn make_params(ce_ipv6: Ipv6Addr, br_ipv6: Ipv6Addr) -> MapeParams {
         MapeParams {
