@@ -1,0 +1,20 @@
+# 本物の BR と同じ検査をして、CE 側の不具合を検出する
+table inet br {
+	chain input {
+		type filter hook input priority filter; policy accept;
+		# v6プラスの BR は Destination Options ヘッダー（Tunnel Encapsulation Limit）付きを破棄する
+		ip6 daddr { ${BR_MAPE}, ${BR_FIXED} } ip6 nexthdr 60 counter drop comment "encap-limit"
+	}
+
+	chain forward {
+		type filter hook forward priority filter; policy accept;
+
+		# MAP-E: 送信元 IPv4 と、ポートが PSID のポート集合に入っていること
+		iifname "br-mape" ip saddr != ${EXPECTED_MAPE_IPV4} counter drop comment "mape-bad-saddr"
+		iifname "br-mape" meta l4proto { tcp, udp } th sport < 4096 counter drop comment "mape-port-r0"
+		iifname "br-mape" meta l4proto { tcp, udp } th sport & 0x0ff0 != ${PSID_PORT_BITS} counter drop comment "mape-port-psid"
+
+		# 固定 IP: 送信元 IPv4 のみ検査（ポート制限なし）
+		iifname "br-fixed" ip saddr != ${FIXED_IPV4} counter drop comment "fixed-bad-saddr"
+	}
+}

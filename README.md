@@ -147,39 +147,45 @@ cargo test --lib
 
 ### 統合テスト
 
-Linux Network Namespace・nftables・Netlink を使用するため `CAP_NET_ADMIN`（または root）が必要です。
+Network Namespace・nftables・tc・Netlink を使用するため root（`CAP_NET_ADMIN`）が必要です。
 
 ```bash
-sudo -E cargo test --test '*_integration' -- --nocapture --test-threads=1
+sudo -E env PATH="$PATH:/usr/sbin:/sbin" \
+  cargo test --test lifecycle --test netlink --test nftables --test dhcpv6_e2e -- --test-threads=1
 ```
 
-| テストファイル               | 対象                                  | 必要な権限       |
-| ---------------------------- | ------------------------------------- | ---------------- |
-| `netlink_integration`        | ip6tnl トンネル・アドレス・ルート操作 | `CAP_NET_ADMIN`  |
-| `nftables_integration`       | nft ルールセット適用・構文検証        | `CAP_NET_ADMIN`  |
-| `inotify_integration`        | リースファイル監視（inotify）         | 一般ユーザーで可 |
-| `sysctl_integration`         | `/proc/sys/net/` 読み書き             | `CAP_NET_ADMIN`  |
-| `full_lifecycle_integration` | apply/update/cleanup E2E              | `CAP_NET_ADMIN`  |
+| テスト       | 対象                                         |
+| ------------ | -------------------------------------------- |
+| `netlink`    | ip6tnl トンネル・アドレス・ルート操作        |
+| `nftables`   | nft ルールセット・tc フィルタの適用          |
+| `lifecycle`  | apply / update / cleanup（MAP-E・固定 IP）   |
+| `dhcpv6_e2e` | DHCPv6 MAP-E オプションの解析（一般ユーザー可） |
 
-> **注意**: `sudo -E` で `CARGO_HOME` 等の環境変数を引き継ぐことで、既存のビルドキャッシュが再利用されます。`--test-threads=1` は Network Namespace の `setns` がスレッド単位で有効なため必須です。
+> **注意**: `sudo -E` で `CARGO_HOME` 等を引き継ぐとビルドキャッシュが再利用されます。一般ユーザーの `PATH` には `/usr/sbin` が含まれないことが多く、`nft` / `tc` が見つからずに失敗するため `PATH` を補っています。`--test-threads=1` は Network Namespace の `setns` がスレッド単位で有効なため必須です。
 
-### Docker を使ったテスト（root に Rust が不要）
-
-ホストに Rust をインストールせずに統合テストを実行できます。
+### Docker を使った統合テスト（root に Rust が不要）
 
 ```bash
-# ユニットテスト + 統合テストをまとめて実行
-docker compose -f docker-compose.test.yml run --rm test
-
-# ユニットテストのみ
-docker compose -f docker-compose.test.yml run --rm test cargo test --lib
-
-# 統合テストのみ
-docker compose -f docker-compose.test.yml run --rm test \
-  cargo test --test '*_integration' -- --nocapture --test-threads=1
+./tools/docker-test/run-tests.sh            # すべて
+./tools/docker-test/run-tests.sh lifecycle  # 種別を指定
 ```
 
-Cargo のビルドキャッシュは Docker ボリュームに保持されるため、2 回目以降は高速に実行されます。
+詳細は [tools/docker-test/README.md](tools/docker-test/README.md) を参照してください。
+
+### 疑似 ISP 環境での E2E テスト（ONU 不要）
+
+NGN（RA + DHCPv6-PD）と v6プラスの BR を Docker で再現し、systemd-networkd と組み合わせた mapeced を端から端まで動かします。
+疑似 BR は本物の BR と同じ検査（送信元ポートが PSID のポート集合に入っているか、Encapsulation Limit ヘッダーの有無など）を行います。
+
+```bash
+cargo build --release
+cd tools/lab
+./lab.sh up
+./lab.sh test-all   # v6plus と固定 IP の両方を検査
+./lab.sh down
+```
+
+詳細は [tools/lab/README.md](tools/lab/README.md) を参照してください。
 
 ## ログ
 

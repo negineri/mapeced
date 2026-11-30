@@ -1,0 +1,9 @@
+# NGN と同じく M / O フラグを立て、プレフィックス情報（PIO）は載せない
+interface wan0 {
+    AdvSendAdvert on;
+    AdvManagedFlag on;
+    AdvOtherConfigFlag on;
+    MinRtrAdvInterval 10;
+    MaxRtrAdvInterval 30;
+    AdvDefaultLifetime 1800;
+};
