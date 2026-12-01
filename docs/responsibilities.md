@@ -4,20 +4,23 @@
 
 本ドキュメントは、mapeced が担うべき責務と、systemd-networkd など外部コンポーネントとの境界を定義する。
 
+**基本方針**: mapeced は **「`systemd-networkd` 単体では実現できない IPv4 over IPv6 固有の処理だけを補う」** ためのデーモンとして位置づける。リンク管理・アドレス/プレフィックス取得・ルーティング（デフォルトルート・経路表・VRF・ポリシールーティング）など `systemd-networkd` で実現できる処理はすべて `systemd-networkd` 側へ委譲し、設定の二重管理を避ける。
+
 ---
 
 ## 責務の分担
 
 ### systemd-networkd が担う領域（mapeced は関与しない）
 
-| 処理                                         | 備考                                    |
-| -------------------------------------------- | --------------------------------------- |
-| WAN インターフェースの有効化・リンク管理     | `systemd.network` で設定                |
-| WAN 側 IPv6 アドレス・RA / DHCPv6-PD の取得  | DHCPv6 IA_PD（`/56` 等）および RA（`/64`） |
-| LAN インターフェースの IPv6 アドレス設定     | PD 環境は `systemd-networkd`、RA `/64` 環境は `odhcpd` リレーや `radvd` + `ndppd` 等の外部コンポーネントが担う |
-| LAN 側 DHCPv4 / DHCPv6 サーバー              | `systemd-networkd` + `systemd-resolved` |
-| DNS リゾルバ設定                             | `resolved` が担う                       |
-| LAN 側インターフェースの作成・管理           | `systemd.netdev` で設定                 |
+| 処理                                           | 備考                                    |
+| ---------------------------------------------- | --------------------------------------- |
+| WAN インターフェースの有効化・リンク管理       | `systemd.network` で設定                |
+| WAN 側 IPv6 アドレス・RA / DHCPv6-PD の取得    | DHCPv6 IA_PD（`/56` 等）および RA（`/64`） |
+| **トンネルの経路管理（デフォルトルート・経路表・VRF・`[RoutingPolicyRule]`）** | トンネル用 `.network` に `KeepConfiguration=yes`・`[Link] ActivationPolicy=manual` と `[Route]` を設定 |
+| LAN インターフェースの IPv6 アドレス設定       | PD 環境は `systemd-networkd`、RA `/64` 環境は `odhcpd` リレーや `radvd` + `ndppd` 等の外部コンポーネントが担う |
+| LAN 側 DHCPv4 / DHCPv6 サーバー                | `systemd-networkd` + `systemd-resolved` |
+| DNS リゾルバ設定                               | `resolved` が担う                       |
+| LAN 側インターフェースの作成・管理             | `systemd.netdev` で設定                 |
 
 ### mapeced が担う領域
 
@@ -55,29 +58,23 @@ WAN で取得した有効な IPv6 プレフィックス候補（DHCPv6-PD また
 **入力**: CE の IPv6 アドレス、WAN インターフェース名
 **出力**: インターフェースへの IPv6 アドレス付与
 
-#### 4. MAP-E トンネルインターフェースの作成・管理
+#### 4. トンネルインターフェースの作成・管理
 
-- `ip6tnl` タイプのトンネルインターフェースを Netlink 経由で作成する（`RTM_NEWLINK`）
+- `ip6tnl` タイプのトンネルインターフェースを Netlink 経由で **DOWN 状態**で作成する（`RTM_NEWLINK`）
 - トンネルのローカルエンドポイントとして CE の IPv6 アドレスを設定する
 - トンネルのリモートエンドポイントとして BR（Border Relay）の IPv6 アドレスを設定する
 - Tunnel Encapsulation Limit オプションは付けない（v6プラスの BR はこれが付いたパケットを破棄する）
 - CE の IPv4 アドレス（/32）をトンネルインターフェースに付与する
+- nftables・tc の適用完了後にトンネルを **UP** にする（`systemd-networkd` 側で `[Link] ActivationPolicy=manual` を指定し `ConfigureWithoutCarrier` を無効（既定）にしておく前提で、トンネルの UP によりキャリアが確立しルートが設定された瞬間から SNAT・ポート変換が有効であることを保証するため）
 - BR アドレスだけが変わった場合はトンネルのリモートエンドポイントのみ更新する
-- 終了時にトンネルインターフェースを削除する
+- 終了時・プレフィックス消失時にトンネルインターフェースを削除する（`RTM_DELLINK` によりカーネルが該当インターフェースのルートを全経路表から自動削除する）
+
+※ MAP-E は Hub-and-Spoke モード（BR 経由）に対応し、FMR による CE 間直接通信（Mesh モード）およびルーティングテーブルの操作は行わない。
 
 **入力**: CE IPv6 アドレス、BR IPv6 アドレス
-**出力**: トンネルインターフェースの作成
+**出力**: トンネルインターフェースの作成・UP
 
-#### 5. ルーティングの設定
-
-- デフォルトルート（`0.0.0.0/0`）をトンネルインターフェース経由に設定する（`RTM_NEWROUTE`）
-- MAP-E ルールに FMR が含まれる場合は対応するルートを追加する
-- FMR の有無やプレフィックスが変わった場合は FMR ルートだけを張り替える
-
-**入力**: トンネルインターフェース名、MAP Rule
-**出力**: ルーティングテーブルへのエントリ追加
-
-#### 6. SNAT ポート制限の設定
+#### 5. SNAT ポート制限の設定
 
 MAP-E では利用できるポート番号が PSID によって制限される。
 nftables は SNAT に非連続なポートレンジを指定できないため、複数のブロックに分かれた MAP-E のポート集合をそのままでは指定できない。
@@ -90,7 +87,7 @@ nftables では SNAT のほか、tc で使うパケットマークの付与と T
 **入力**: PSID offset、PSID length、PSID、`p_exclude_max`、トンネルインターフェース名、CE IPv4 アドレス
 **出力**: nftables ルールセット（`table ip mapeced`）と tc フィルタ（トンネルインターフェースの clsact qdisc）
 
-#### 7. WAN 側 IPv6 プレフィックスの監視（DHCPv6-PD / RA）
+#### 6. WAN 側 IPv6 プレフィックスの監視（DHCPv6-PD / RA）
 
 - systemd-networkd が取得した IPv6 プレフィックスを、D-Bus の `org.freedesktop.network1.Manager.DescribeLink` で問い合わせる
   - DHCPv6-PD: JSON の `DHCPv6Client.Prefixes`
@@ -102,12 +99,12 @@ nftables では SNAT のほか、tc で使うパケットマークの付与と T
 **入力**: networkd の D-Bus 応答
 **出力**: 再計算トリガー
 
-#### 8. 設定のライフサイクル管理
+#### 7. 設定のライフサイクル管理
 
 - 起動時: 前回の残りの nftables テーブル・tc・トンネルを削除してから設定する
 - プレフィックスや MAP Rule の変化時: 変化した項目だけを更新する（CE IPv6 アドレスが変わった場合は全体を作り直す）
 - 委任プレフィックスが失われた場合: 設定を削除する
-- 終了時（SIGTERM / SIGINT）: tc・nftables・ルート・アドレス・トンネルを削除してクリーンアップする
+- 終了時（SIGTERM / SIGINT）: tc・nftables・アドレス・トンネルを削除してクリーンアップする（トンネル削除に伴い、カーネルが該当 `oif` のルートを自動削除する）
 
 ---
 
@@ -122,14 +119,14 @@ WAN インターフェース (例: eth0)
  ├── systemd-networkd ─────────────────────────────────────────┐
  │    DHCPv6-PD / RA（NDisc）の受信                            │
  │    プレフィックス情報 → D-Bus (DescribeLink)                │
+ │    トンネルのデフォルトルート・経路表・VRF・ip rule         │
  │                                                             │
  └── mapeced ──────────────────────────────────────────────────┤
       OPTION_S46_CONT_MAPE の受信・解析（AF_PACKET）           │
       IPv6 プレフィックスの監視（D-Bus + netlink イベント）    │
       EA-bits / PSID / ポートレンジ計算                        │
-      CE IPv6 アドレス設定 (Netlink)                           │
+      CE IPv6 / IPv4 アドレス設定 (Netlink)                    │
       ip6tnl トンネル作成・管理 (Netlink)                      │
-      デフォルトルート・FMR ルート設定 (Netlink)               │
       nftables (SNAT / マーク / MSS) + tc (ポート変換)         │
                                                                │
  ▼                                                             │
@@ -147,6 +144,7 @@ Linux ネットワークスタック ◄─────────────�
 
 | 項目                                       | 理由                                                               |
 | ------------------------------------------ | ------------------------------------------------------------------ |
+| ルーティングテーブル・デフォルトルート・FMR ルート・`ip rule`・VRF | systemd-networkd の責務（設定の一元化・ポリシールーティング対応） |
 | LAN 側インターフェースの作成・設定         | systemd-networkd の責務                                            |
 | IPv4 アドレスの LAN 側への割り当て         | systemd-networkd の責務                                            |
 | DHCPv4 / DHCPv6 サーバー                   | systemd-networkd の責務                                            |

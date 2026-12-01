@@ -8,11 +8,11 @@ mod common;
 
 use std::net::{Ipv4Addr, Ipv6Addr};
 
-use mapeced::netlink::{addr, route, tunnel};
+use mapeced::netlink::{addr, tunnel};
 
 use common::{
-    TestNetns, default_route_exists, fmr_route_exists, get_ifindex, get_link_mtu, ipv4_addr_exists,
-    ipv6_addr_exists, link_exists,
+    TestNetns, get_ifindex, get_link_mtu, ipv4_addr_exists, ipv6_addr_exists, link_exists,
+    link_is_up,
 };
 
 // ── テスト定数 ────────────────────────────────────────────────────────────────
@@ -395,11 +395,9 @@ async fn addr_06_ce_128_local_route_wins_over_lan_64_route() {
     );
 }
 
-// ── ルート管理テスト ──────────────────────────────────────────────
-
-/// rt_01: add_default_route() — 0.0.0.0/0 ルートがトンネル経由で設定される。
+/// tnl_07: ensure_tunnel() は DOWN 状態で作成し、set_tunnel_up() で UP になる。
 #[tokio::test(flavor = "current_thread")]
-async fn rt_01_add_default_route() {
+async fn tnl_07_ensure_tunnel_starts_down_and_set_tunnel_up_brings_it_up() {
     require_cap_net_admin!();
     let _ns = TestNetns::new().expect("TestNetns::new failed");
     let (handle, conn) = _ns.rtnetlink_handle().expect("rtnetlink_handle failed");
@@ -409,120 +407,18 @@ async fn rt_01_add_default_route() {
         .await
         .expect("ensure_tunnel failed");
 
-    route::add_default_route(&handle, tnl_ifindex)
-        .await
-        .expect("add_default_route failed");
-
+    assert_eq!(get_ifindex(&handle, TNL_NAME).await, Some(tnl_ifindex));
     assert!(
-        default_route_exists(&handle, tnl_ifindex).await,
-        "default route should exist after add_default_route"
-    );
-}
-
-/// rt_02: add_fmr_route() — FMR プレフィックスのルートが追加される。
-#[tokio::test(flavor = "current_thread")]
-async fn rt_02_add_fmr_route() {
-    require_cap_net_admin!();
-    let _ns = TestNetns::new().expect("TestNetns::new failed");
-    let (handle, conn) = _ns.rtnetlink_handle().expect("rtnetlink_handle failed");
-    tokio::spawn(conn);
-
-    let tnl_ifindex = tunnel::ensure_tunnel(&handle, TNL_NAME, local(), remote(), LO_IFINDEX, None)
-        .await
-        .expect("ensure_tunnel failed");
-
-    let fmr_prefix = Ipv4Addr::new(106, 72, 0, 0);
-    let fmr_len = 15u8;
-    route::add_fmr_route(&handle, fmr_prefix, fmr_len, tnl_ifindex)
-        .await
-        .expect("add_fmr_route failed");
-
-    assert!(
-        fmr_route_exists(&handle, fmr_prefix, fmr_len, tnl_ifindex).await,
-        "FMR route should exist after add_fmr_route"
-    );
-}
-
-/// rt_03: del_default_route() / del_fmr_route() — 削除後にルートが消える。
-#[tokio::test(flavor = "current_thread")]
-async fn rt_03_del_routes() {
-    require_cap_net_admin!();
-    let _ns = TestNetns::new().expect("TestNetns::new failed");
-    let (handle, conn) = _ns.rtnetlink_handle().expect("rtnetlink_handle failed");
-    tokio::spawn(conn);
-
-    let tnl_ifindex = tunnel::ensure_tunnel(&handle, TNL_NAME, local(), remote(), LO_IFINDEX, None)
-        .await
-        .expect("ensure_tunnel failed");
-
-    // ルート追加
-    let fmr_prefix = Ipv4Addr::new(106, 72, 0, 0);
-    let fmr_len = 15u8;
-    route::add_default_route(&handle, tnl_ifindex)
-        .await
-        .expect("add_default_route failed");
-    route::add_fmr_route(&handle, fmr_prefix, fmr_len, tnl_ifindex)
-        .await
-        .expect("add_fmr_route failed");
-
-    assert!(
-        default_route_exists(&handle, tnl_ifindex).await,
-        "default route should exist"
-    );
-    assert!(
-        fmr_route_exists(&handle, fmr_prefix, fmr_len, tnl_ifindex).await,
-        "fmr route should exist"
+        !link_is_up(&handle, TNL_NAME).await,
+        "ensure_tunnel should create tunnel in DOWN state"
     );
 
-    // ルート削除
-    route::del_default_route(&handle, tnl_ifindex)
+    tunnel::set_tunnel_up(&handle, tnl_ifindex)
         .await
-        .expect("del_default_route failed");
-    route::del_fmr_route(&handle, fmr_prefix, fmr_len, tnl_ifindex)
-        .await
-        .expect("del_fmr_route failed");
+        .expect("set_tunnel_up failed");
 
     assert!(
-        !default_route_exists(&handle, tnl_ifindex).await,
-        "default route should not exist after del_default_route"
-    );
-    assert!(
-        !fmr_route_exists(&handle, fmr_prefix, fmr_len, tnl_ifindex).await,
-        "FMR route should not exist after del_fmr_route"
-    );
-}
-
-/// rt_04: 同一ルートの重複追加でエラーにならず、ルートが存在する（冪等）。
-#[tokio::test(flavor = "current_thread")]
-async fn rt_04_duplicate_add_route_is_idempotent() {
-    require_cap_net_admin!();
-    let _ns = TestNetns::new().expect("TestNetns::new failed");
-    let (handle, conn) = _ns.rtnetlink_handle().expect("rtnetlink_handle failed");
-    tokio::spawn(conn);
-
-    let tnl_ifindex = tunnel::ensure_tunnel(&handle, TNL_NAME, local(), remote(), LO_IFINDEX, None)
-        .await
-        .expect("ensure_tunnel failed");
-
-    route::add_default_route(&handle, tnl_ifindex)
-        .await
-        .expect("first add_default_route failed");
-
-    // 重複追加（replace により EEXIST にならず成功すること）
-    route::add_default_route(&handle, tnl_ifindex)
-        .await
-        .expect("duplicate add_default_route should be idempotent");
-
-    assert!(
-        default_route_exists(&handle, tnl_ifindex).await,
-        "default route should still exist after duplicate add"
-    );
-
-    // get_ifindex を使った追加検証：トンネルインターフェースの ifindex が返る
-    let queried_idx = get_ifindex(&handle, TNL_NAME).await;
-    assert_eq!(
-        queried_idx,
-        Some(tnl_ifindex),
-        "get_ifindex should return tunnel's ifindex"
+        link_is_up(&handle, TNL_NAME).await,
+        "set_tunnel_up should bring tunnel UP"
     );
 }

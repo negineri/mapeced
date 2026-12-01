@@ -14,7 +14,8 @@ mapeced is a MAP-E (RFC 7597) CE daemon for Linux.
 It receives MAP rules via DHCPv6 (RFC 7598 OPTION_S46_CONT_MAPE) or uses
 built-in static rules, takes the delegated prefix from systemd-networkd,
 calculates EA-bits, PSID and port sets, and configures the Linux kernel
-with IPv6/IPv4 addresses, ip6tnl tunnels, routes, nftables rules and tc filters.
+with IPv6/IPv4 addresses, ip6tnl tunnels, nftables rules and tc filters
+(routing is delegated to systemd-networkd).
 Supports v6plus and OCN Virtual Connect static rule tables (690 built-in rules)
 and the v6plus fixed IP service."""
 section = "net"

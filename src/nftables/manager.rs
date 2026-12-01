@@ -615,7 +615,6 @@ mod tests {
             psid,
             port_start,
             port_end,
-            fmr: None,
         }
     }
 
@@ -629,7 +628,6 @@ mod tests {
             psid: 5,
             port_start: 1280,
             port_end: 1535,
-            fmr: None,
         }
     }
 
@@ -1168,7 +1166,6 @@ mod tests {
                 psid,
                 port_start: 0,
                 port_end: 0,
-                fmr: None,
             };
             let l = PortLayout::new(&params);
             for r in 1u16..(1u16 << a) {

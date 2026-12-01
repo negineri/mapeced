@@ -15,8 +15,7 @@ use mapeced::map::rule::{MapRule, MapeParams, PortParams};
 use mapeced::map::static_rules::CeCalcMethod;
 
 use common::{
-    TestNetns, default_route_exists, fmr_route_exists, ipv4_addr_exists, ipv6_addr_exists,
-    link_exists,
+    TestNetns, default_route_exists, ipv4_addr_exists, ipv6_addr_exists, link_exists, link_is_up,
 };
 
 // ── テスト定数 ────────────────────────────────────────────────────────────────
@@ -111,10 +110,14 @@ async fn assert_fully_applied(
     params: &mapeced::map::rule::MapeParams,
     tunnel_ifindex: u32,
 ) {
-    // トンネルインターフェースが存在する
+    // トンネルインターフェースが存在し、UP になっている
     assert!(
         link_exists(handle, TNL_NAME).await,
         "tunnel interface should exist"
+    );
+    assert!(
+        link_is_up(handle, TNL_NAME).await,
+        "tunnel interface should be UP after apply"
     );
     // CE IPv6 が WAN (lo) に付与されている
     assert!(
@@ -126,18 +129,11 @@ async fn assert_fully_applied(
         ipv4_addr_exists(handle, tunnel_ifindex, params.ipv4_addr).await,
         "CE IPv4 should be on tunnel interface"
     );
-    // デフォルトルートが存在する
+    // 経路管理は systemd-networkd の責務のため、mapeced はデフォルトルートを追加しない
     assert!(
-        default_route_exists(handle, tunnel_ifindex).await,
-        "default route should exist via tunnel"
+        !default_route_exists(handle, tunnel_ifindex).await,
+        "mapeced must not add default route (delegated to systemd-networkd)"
     );
-    // FMR ルート（FMR の場合のみ）
-    if let Some(fmr) = params.fmr {
-        assert!(
-            fmr_route_exists(handle, fmr.addr, fmr.len, tunnel_ifindex).await,
-            "FMR route should exist"
-        );
-    }
 }
 
 /// cleanup() 後のシステム全体の整合性を検証する。
@@ -348,115 +344,6 @@ async fn lc_05_update_ce_ipv6_change() {
         "old CE IPv6 should be removed after update"
     );
     assert_fully_applied(&handle, &params2, new_tnl_idx).await;
-}
-
-/// lc_06: update() — FMR なし → あり で FMR ルートが追加される。
-#[tokio::test(flavor = "current_thread")]
-async fn lc_06_update_fmr_none_to_some() {
-    require_cap_net_admin!();
-    let _ns = TestNetns::new().expect("TestNetns::new failed");
-    let (handle, conn) = _ns.rtnetlink_handle().expect("rtnetlink_handle failed");
-    tokio::spawn(conn);
-
-    let config = test_config();
-
-    let params_no_fmr = rfc_params(); // is_fmr=false
-    let mut state = DaemonState {
-        applied: None,
-        pending_map_rules: vec![],
-        wan_ifindex: LO_IFINDEX,
-    };
-
-    apply(&mut state, params_no_fmr, &config, &handle)
-        .await
-        .expect("apply (no FMR) failed");
-
-    // FMR ありのパラメータで update
-    let params_with_fmr = fmr_params(); // is_fmr=true, same CE IPv6 (PSID=5)
-    let fmr = params_with_fmr.fmr.expect("fmr_params should have FMR");
-    let (fmr_prefix, fmr_len) = (fmr.addr, fmr.len);
-
-    update(&mut state, params_with_fmr, &config, &handle)
-        .await
-        .expect("update (add FMR) failed");
-
-    let tnl_idx = state
-        .applied
-        .as_ref()
-        .expect("applied state should be set")
-        .tunnel_ifindex;
-    assert!(
-        fmr_route_exists(&handle, fmr_prefix, fmr_len, tnl_idx).await,
-        "FMR route should be added after update"
-    );
-}
-
-/// lc_07: update() — FMR あり → なし で FMR ルートが削除される。
-#[tokio::test(flavor = "current_thread")]
-async fn lc_07_update_fmr_some_to_none() {
-    require_cap_net_admin!();
-    let _ns = TestNetns::new().expect("TestNetns::new failed");
-    let (handle, conn) = _ns.rtnetlink_handle().expect("rtnetlink_handle failed");
-    tokio::spawn(conn);
-
-    let config = test_config();
-
-    let params_with_fmr = fmr_params(); // is_fmr=true
-    let fmr = params_with_fmr.fmr.expect("fmr_params should have FMR");
-    let (fmr_prefix, fmr_len) = (fmr.addr, fmr.len);
-
-    let mut state = DaemonState {
-        applied: None,
-        pending_map_rules: vec![],
-        wan_ifindex: LO_IFINDEX,
-    };
-
-    apply(&mut state, params_with_fmr, &config, &handle)
-        .await
-        .expect("apply (with FMR) failed");
-
-    let tnl_idx_before = state
-        .applied
-        .as_ref()
-        .expect("applied state should be set")
-        .tunnel_ifindex;
-    assert!(
-        fmr_route_exists(&handle, fmr_prefix, fmr_len, tnl_idx_before).await,
-        "FMR route should exist before update"
-    );
-
-    // rfc_params と fmr_params は PSID が同じ → CE IPv6 が同じ → NoChange になる
-    // そのため CE IPv6 が変わる PSID=20 を使って CeIpv6Changed パスを通す（FMR なし）
-    let params_no_fmr = MapRule {
-        ipv4_prefix: Ipv4Addr::new(106, 72, 0, 0),
-        prefix4_len: 15,
-        ipv6_prefix: "2404:9200:225::".parse::<Ipv6Addr>().unwrap(),
-        prefix6_len: 48,
-        ea_len: 16,
-        port_params: PortParams {
-            psid_offset: 4,
-            psid_len: 8,
-            psid: Some(20), // PSID 変更 → CE IPv6 変化 → CeIpv6Changed
-        },
-        br_addr: "2404:9200:225:100::64".parse::<Ipv6Addr>().unwrap(),
-        is_fmr: false,
-    }
-    .try_compute("2404:9200:225:100::".parse().unwrap(), 64, 1023, false)
-    .expect("params_no_fmr: try_compute failed");
-
-    update(&mut state, params_no_fmr, &config, &handle)
-        .await
-        .expect("update (remove FMR) failed");
-
-    let new_tnl_idx = state
-        .applied
-        .as_ref()
-        .expect("applied state after update")
-        .tunnel_ifindex;
-    assert!(
-        !fmr_route_exists(&handle, fmr_prefix, fmr_len, new_tnl_idx).await,
-        "FMR route should be removed after update to no-FMR params"
-    );
 }
 
 /// lc_08: update() — パラメータ変化なし → Netlink/nft 呼び出しがスキップされる。

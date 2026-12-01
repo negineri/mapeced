@@ -87,8 +87,8 @@ mod linux {
 
     use futures::TryStreamExt;
     use netlink_packet_route::address::AddressAttribute;
-    use netlink_packet_route::link::LinkAttribute;
-    use netlink_packet_route::route::{RouteAddress, RouteAttribute};
+    use netlink_packet_route::link::{LinkAttribute, LinkFlags};
+    use netlink_packet_route::route::RouteAttribute;
     use nix::sched::CloneFlags;
     use rtnetlink::{Handle, RouteMessageBuilder};
 
@@ -272,6 +272,20 @@ mod linux {
         false
     }
 
+    /// 指定した名前のリンクが UP（IFF_UP）かどうかを返す。
+    #[allow(dead_code)]
+    pub async fn link_is_up(handle: &Handle, name: &str) -> bool {
+        handle
+            .link()
+            .get()
+            .match_name(name.to_string())
+            .execute()
+            .try_next()
+            .await
+            .unwrap_or(None)
+            .is_some_and(|msg| msg.header.flags.contains(LinkFlags::Up))
+    }
+
     /// デフォルトルート（0.0.0.0/0）が指定 ifindex 経由で存在するか確認する。
     #[allow(dead_code)]
     pub async fn default_route_exists(handle: &Handle, tunnel_ifindex: u32) -> bool {
@@ -288,36 +302,6 @@ mod linux {
                 .iter()
                 .any(|a| matches!(a, RouteAttribute::Oif(oif) if *oif == tunnel_ifindex))
             {
-                return true;
-            }
-        }
-        false
-    }
-
-    /// FMR ルートが指定 ifindex 経由で存在するか確認する。
-    #[allow(dead_code)]
-    pub async fn fmr_route_exists(
-        handle: &Handle,
-        prefix: Ipv4Addr,
-        prefix_len: u8,
-        tunnel_ifindex: u32,
-    ) -> bool {
-        let mut routes = handle
-            .route()
-            .get(RouteMessageBuilder::<Ipv4Addr>::new().build())
-            .execute();
-        while let Ok(Some(route)) = routes.try_next().await {
-            if route.header.destination_prefix_length != prefix_len {
-                continue;
-            }
-            let has_dest = route.attributes.iter().any(
-                |a| matches!(a, RouteAttribute::Destination(RouteAddress::Inet(d)) if *d == prefix),
-            );
-            let has_oif = route
-                .attributes
-                .iter()
-                .any(|a| matches!(a, RouteAttribute::Oif(oif) if *oif == tunnel_ifindex));
-            if has_dest && has_oif {
                 return true;
             }
         }
