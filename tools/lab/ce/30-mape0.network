@@ -1,0 +1,15 @@
+# mapeced が作成するトンネルインターフェースの経路管理（systemd-networkd 委譲）
+# mapeced が付与した IPv4 /32 アドレスを消さないよう KeepConfiguration=yes を指定する
+[Match]
+Name=mape0
+
+[Network]
+KeepConfiguration=yes
+LinkLocalAddressing=no
+ConfigureWithoutCarrier=yes
+
+[Route]
+Destination=0.0.0.0/0
+
+[Link]
+RequiredForOnline=no

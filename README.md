@@ -9,12 +9,14 @@ RFC 7597 に準拠した MAP-E 設定を DHCPv6 経由で取得し、Linux ネ�
 
 ## 概要
 
-mapeced は、ISP が提供する MAP-E サービスに接続するためのデーモンです。以下の処理を自動化します。
+mapeced は、Linux のネットワーク管理を **`systemd-networkd` に委ねたうえで、`systemd-networkd` 単体では実現できない IPv4 over IPv6 固有の処理だけを補う**ためのデーモンです。
 
-1. DHCPv6 (RFC 7598 OPTION_S46_CONT_MAPE) で MAP-E ルールを受信（または v6プラス向け静的ルールを使用）
-2. EA-bits・PSID・ポートセットを計算
-3. Linux Netlink を通じて CE IPv6/IPv4 アドレス・ip6tnl トンネル・デフォルトルートを設定
-4. nftables（SNAT）と tc（ポート変換）で、PSID に従ったポート制限付きの NAPT を設定
+リンク管理・DHCPv6-PD / RA 取得・**ルーティング（デフォルトルート・経路表・VRF・ポリシールーティング）** はすべて `systemd-networkd` が担い、mapeced は以下の処理に専念します。
+
+1. DHCPv6（RFC 7598 `OPTION_S46_CONT_MAPE`）または組み込み静的ルールから MAP ルールを取得
+2. 委任プレフィックス（DHCPv6-PD / RA）から EA-bits・PSID・ポートセット・CE IPv6/IPv4 アドレスを計算
+3. Linux Netlink を通じて CE IPv6/IPv4 アドレスと `ip6tnl` トンネルを作成・更新・削除（経路テーブルには一切関与しない）
+4. nftables（SNAT・MSS クランプ）と tc（非連続ポート集合の変換）を設定したうえでトンネルを UP にする
 
 詳細な責務分担は [docs/responsibilities.md](docs/responsibilities.md) を参照してください。
 
@@ -126,6 +128,31 @@ RA で `/64` が 1 つしか配布されない環境では、DHCPv6-PD のよう
 
 mapeced 自体は [docs/responsibilities.md](docs/responsibilities.md) のとおり WAN 側のプレフィックス監視と IPv4 over IPv6 トンネル管理に専念し、LAN 側の RA リレーや NDP Proxy には関与しない。
 
+### トンネル側の systemd-networkd 設定（経路管理）
+
+mapeced はルーティングテーブルに一切関与しないため、トンネルインターフェース（例: `mape0`）のデフォルトルートは `systemd-networkd` 側で設定する。
+mapeced が付与した IPv4 `/32` アドレスを `systemd-networkd` が消さないよう、`KeepConfiguration=yes` を必ず指定すること。
+
+`/etc/systemd/network/30-mape0.network`:
+
+```ini
+[Match]
+Name=mape0
+
+[Network]
+KeepConfiguration=yes
+LinkLocalAddressing=no
+ConfigureWithoutCarrier=yes
+
+[Route]
+Destination=0.0.0.0/0
+
+[Link]
+RequiredForOnline=no
+```
+
+ポリシールーティングや VRF を使う場合も、`Table=` や `[RoutingPolicyRule]` を `systemd-networkd` 側だけで完結して設定できる。
+
 ### systemd サービスの設定
 
 `contrib/mapeced.service` は deb パッケージ用で、`ExecStart=/usr/sbin/mapeced` になっています。
@@ -216,7 +243,7 @@ sudo -E env PATH="$PATH:/usr/sbin:/sbin" \
 
 | テスト       | 対象                                         |
 | ------------ | -------------------------------------------- |
-| `netlink`    | ip6tnl トンネル・アドレス・ルート操作        |
+| `netlink`    | ip6tnl トンネル・アドレス操作                |
 | `nftables`   | nft ルールセット・tc フィルタの適用          |
 | `lifecycle`  | apply / update / cleanup（MAP-E・固定 IP）   |
 | `dhcpv6_e2e` | DHCPv6 MAP-E オプションの解析（一般ユーザー可） |

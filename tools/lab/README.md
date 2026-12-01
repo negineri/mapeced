@@ -81,7 +81,7 @@ CE アドレスの形式は v6プラスと同じ Draft 方式とみなして期�
 v6プラス自体は MAP ルールを DHCPv6 で配らないが、RFC 7598 で配る ISP 向けの経路を検査するため、
 isp の Kea が `OPTION_S46_CONT_MAPE`（`lab.env` の `MAPE_RULE` / `MAPE_PORTPARAMS` / `BR_MAPE`）を常に配る。
 ルールは組み込みの静的ルールと同じなので、期待値は v6plus モードと同じ。
-ただし FMR フラグを立てて配るため、dhcp モードでは `lab.env` の `FMR_PREFIX` への FMR ルートが mape0 に張られていることも確認する。
+なお、経路（`default dev mape0`）は `ce/30-mape0.network` により `systemd-networkd` が管理し、`mapeced` は Hub-and-Spoke モード専用のため FMR ルートは投入しない。
 
 `./lab.sh test-dhcp` は次を確認する。
 

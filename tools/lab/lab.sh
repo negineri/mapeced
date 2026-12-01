@@ -236,14 +236,9 @@ cmd_test() {
         sh -c "${COMPOSE[*]} exec -T ce ip -6 addr show dev eth0 | grep -q ' ${expect_v6}/128'"
     wait_for "CE IPv4 ${expect_v4} on mape0" 30 \
         sh -c "${COMPOSE[*]} exec -T ce ip -4 addr show dev mape0 | grep -q ' ${expect_v4}/32'"
-    log "[$mode] CE IPv6 ${expect_v6} / IPv4 ${expect_v4}: ok"
-
-    # dhcp モードでは MAP ルールを FMR として配っているため、FMR ルートが張られていること
-    if [ "$mode" = dhcp ]; then
-        ce ip -4 route show "$FMR_PREFIX" dev mape0 | grep -q . \
-            || fail "[$mode] FMR route ${FMR_PREFIX} dev mape0 not found"
-        log "[$mode] FMR route ${FMR_PREFIX} dev mape0: ok"
-    fi
+    wait_for "default route via mape0 (systemd-networkd)" 30 \
+        sh -c "${COMPOSE[*]} exec -T ce ip -4 route show default dev mape0 | grep -q ."
+    log "[$mode] CE IPv6 ${expect_v6} / IPv4 ${expect_v4} / default route: ok"
 
     ce ping -4 -c 2 -W 2 "$CORE_INET" >/dev/null || fail "[$mode] ping ${CORE_INET}"
     log "[$mode] ping ${CORE_INET}: ok"

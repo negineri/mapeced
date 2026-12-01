@@ -3,13 +3,15 @@ use tracing::{error, info, warn};
 use crate::config::Config;
 use crate::error::MapEError;
 use crate::map::rule::MapeParams;
-use crate::netlink::{addr, route, tunnel};
+use crate::netlink::{addr, tunnel};
 use crate::nftables::manager as nftables;
 
 use super::state::{AppliedState, DaemonState};
 
-/// 初回適用: トンネル作成 → アドレス付与 → ルート設定 → nftables + tc 適用
+/// 初回適用: トンネル作成（DOWN） → アドレス付与 → nftables + tc 適用 → トンネル UP
 ///
+/// 経路管理（デフォルトルート等）は `systemd-networkd` の責務であり、トンネルを最後に UP にすることで、
+/// `systemd-networkd` がルートを張った瞬間から SNAT・tc が確実に有効になっている状態を保証する。
 /// 途中で失敗した場合は作成済みリソースをロールバックし、`state.applied` を `None` のまま保つ。
 pub async fn apply(
     state: &mut DaemonState,
@@ -17,7 +19,7 @@ pub async fn apply(
     config: &Config,
     rtnetlink: &rtnetlink::Handle,
 ) -> Result<(), MapEError> {
-    // トンネル作成（既存があれば削除して再作成）
+    // トンネル作成（DOWN 状態。既存があれば削除して再作成）
     let tunnel_ifindex = tunnel::ensure_tunnel(
         rtnetlink,
         &config.tunnel_interface,
@@ -58,7 +60,7 @@ pub async fn apply(
     Ok(())
 }
 
-/// トンネル作成後のアドレス・ルート・nftables・tc の適用
+/// トンネル作成後のアドレス・nftables・tc の適用およびトンネル UP
 async fn apply_after_tunnel(
     wan_ifindex: u32,
     tunnel_ifindex: u32,
@@ -70,13 +72,11 @@ async fn apply_after_tunnel(
     addr::add_ipv6_addr(rtnetlink, wan_ifindex, params.ce_ipv6_addr).await?;
     addr::add_ipv4_addr(rtnetlink, tunnel_ifindex, params.ipv4_addr).await?;
 
-    // デフォルトルート + FMR ルート
-    route::add_default_route(rtnetlink, tunnel_ifindex).await?;
-    add_fmr_route(rtnetlink, params, tunnel_ifindex).await?;
-
-    // nftables + tc
+    // nftables + tc を適用してからトンネルを UP にする
     nftables::apply_ruleset(params, &config.tunnel_interface).await?;
     nftables::apply_tc(params, &config.tunnel_interface).await?;
+
+    tunnel::set_tunnel_up(rtnetlink, tunnel_ifindex).await?;
 
     Ok(())
 }
@@ -126,19 +126,6 @@ pub async fn update(
         info!("MAP-E BR address updated");
     }
 
-    if diff.fmr_changed {
-        del_fmr_route(rtnetlink, &old_params, tunnel_ifindex).await;
-        if let Err(err) = add_fmr_route(rtnetlink, &new_params, tunnel_ifindex).await {
-            // 新 FMR ルート追加に失敗した場合は旧 FMR の再設定を試みる
-            let _ = add_fmr_route(rtnetlink, &old_params, tunnel_ifindex).await;
-            return Err(err);
-        }
-        if let Some(a) = state.applied.as_mut() {
-            a.params.fmr = new_params.fmr;
-        }
-        info!("MAP-E FMR route updated");
-    }
-
     if diff.ports_changed {
         nftables::apply_ruleset(&new_params, &config.tunnel_interface).await?;
         if let Err(err) = nftables::apply_tc(&new_params, &config.tunnel_interface).await {
@@ -160,8 +147,9 @@ pub async fn update(
     Ok(())
 }
 
-/// クリーンアップ: tc → nftables → ルート → アドレス → トンネル の順に全リソースの削除を試みる。
+/// クリーンアップ: tc → nftables → アドレス → トンネル の順に全リソースの削除を試みる。
 ///
+/// トンネル削除（`RTM_DELLINK`）により、カーネルが該当インターフェースのルートを全経路表から自動削除する。
 /// 途中のステップが失敗しても中断せず残りのリソース削除を継続し、最後に最初のエラーを返す。
 pub async fn cleanup(
     state: &mut DaemonState,
@@ -207,16 +195,6 @@ async fn teardown_resources(
     record("nftables::delete_table", nftables::delete_table().await);
 
     record(
-        "route::del_default_route",
-        route::del_default_route(rtnetlink, tunnel_ifindex).await,
-    );
-    if let Some(fmr) = params.fmr {
-        record(
-            "route::del_fmr_route",
-            route::del_fmr_route(rtnetlink, fmr.addr, fmr.len, tunnel_ifindex).await,
-        );
-    }
-    record(
         "addr::del_ipv4_addr",
         addr::del_ipv4_addr(rtnetlink, tunnel_ifindex, params.ipv4_addr).await,
     );
@@ -233,26 +211,6 @@ async fn teardown_resources(
         Some(e) => Err(e),
         None => Ok(()),
     }
-}
-
-/// FMR ルートを追加する（FMR でなければ何もしない）
-async fn add_fmr_route(
-    rtnetlink: &rtnetlink::Handle,
-    params: &MapeParams,
-    tunnel_ifindex: u32,
-) -> Result<(), MapEError> {
-    let Some(fmr) = params.fmr else {
-        return Ok(());
-    };
-    route::add_fmr_route(rtnetlink, fmr.addr, fmr.len, tunnel_ifindex).await
-}
-
-/// FMR ルートを削除する（FMR でなければ何もしない。失敗は無視）
-async fn del_fmr_route(rtnetlink: &rtnetlink::Handle, params: &MapeParams, tunnel_ifindex: u32) {
-    let Some(fmr) = params.fmr else {
-        return;
-    };
-    let _ = route::del_fmr_route(rtnetlink, fmr.addr, fmr.len, tunnel_ifindex).await;
 }
 
 /// 起動時クリーンアップ: 既存の MAP-E 由来設定を削除する
@@ -281,8 +239,6 @@ pub struct ParamsDiff {
     pub recreate_all: bool,
     /// BR アドレスが変化（トンネルの remote を in-place 更新）
     pub br_changed: bool,
-    /// FMR ルート（有無またはプレフィックス）が変化
-    pub fmr_changed: bool,
     /// ポート設定（psid_offset / psid_len / psid / port_start / port_end）が変化
     pub ports_changed: bool,
 }
@@ -290,7 +246,7 @@ pub struct ParamsDiff {
 impl ParamsDiff {
     /// すべての項目に差分がないか
     pub fn is_empty(&self) -> bool {
-        !self.recreate_all && !self.br_changed && !self.fmr_changed && !self.ports_changed
+        !self.recreate_all && !self.br_changed && !self.ports_changed
     }
 }
 
@@ -312,7 +268,6 @@ pub fn params_diff(old: &MapeParams, new: &MapeParams) -> ParamsDiff {
     ParamsDiff {
         recreate_all: false,
         br_changed: old.br_ipv6_addr != new.br_ipv6_addr,
-        fmr_changed: old.fmr != new.fmr,
         ports_changed,
     }
 }
@@ -321,7 +276,7 @@ pub fn params_diff(old: &MapeParams, new: &MapeParams) -> ParamsDiff {
 mod tests {
     use std::net::{Ipv4Addr, Ipv6Addr};
 
-    use crate::map::rule::{Ipv4Prefix, MapeParams};
+    use crate::map::rule::MapeParams;
 
     use super::{ParamsDiff, params_diff};
 
@@ -335,7 +290,6 @@ mod tests {
             psid: 5,
             port_start: 32784,
             port_end: 33023,
-            fmr: None,
         }
     }
 
@@ -399,70 +353,17 @@ mod tests {
     }
 
     #[test]
-    fn test_params_diff_ce_ipv6_changed_takes_priority_over_br_and_fmr() {
+    fn test_params_diff_ce_ipv6_changed_takes_priority_over_br() {
         let ce_old = "2001:db8::1".parse::<Ipv6Addr>().unwrap();
         let ce_new = "2001:db8::9".parse::<Ipv6Addr>().unwrap();
         let br_old = "2001:db8::2".parse::<Ipv6Addr>().unwrap();
         let br_new = "2001:db8::3".parse::<Ipv6Addr>().unwrap();
         let old = make_params(ce_old, br_old);
-        let mut new = make_params(ce_new, br_new);
-        new.fmr = Some(Ipv4Prefix::new(Ipv4Addr::new(106, 72, 0, 0), 15));
+        let new = make_params(ce_new, br_new);
         assert_eq!(
             params_diff(&old, &new),
             ParamsDiff {
                 recreate_all: true,
-                ..Default::default()
-            }
-        );
-    }
-
-    #[test]
-    fn test_params_diff_fmr_changed() {
-        let ce = "2001:db8::1".parse::<Ipv6Addr>().unwrap();
-        let br = "2001:db8::2".parse::<Ipv6Addr>().unwrap();
-        let old = make_params(ce, br);
-        let mut new = make_params(ce, br);
-        new.fmr = Some(Ipv4Prefix::new(Ipv4Addr::new(106, 72, 0, 0), 15));
-        assert_eq!(
-            params_diff(&old, &new),
-            ParamsDiff {
-                fmr_changed: true,
-                ..Default::default()
-            }
-        );
-    }
-
-    #[test]
-    fn test_params_diff_fmr_prefix_changed() {
-        // FMR のままでもプレフィックスが変わればルートを張り替える
-        let ce = "2001:db8::1".parse::<Ipv6Addr>().unwrap();
-        let br = "2001:db8::2".parse::<Ipv6Addr>().unwrap();
-        let mut old = make_params(ce, br);
-        old.fmr = Some(Ipv4Prefix::new(Ipv4Addr::new(106, 72, 0, 0), 15));
-        let mut new = make_params(ce, br);
-        new.fmr = Some(Ipv4Prefix::new(Ipv4Addr::new(14, 8, 0, 0), 15));
-        assert_eq!(
-            params_diff(&old, &new),
-            ParamsDiff {
-                fmr_changed: true,
-                ..Default::default()
-            }
-        );
-    }
-
-    #[test]
-    fn test_params_diff_br_and_fmr_simultaneous_change() {
-        let ce = "2001:db8::1".parse::<Ipv6Addr>().unwrap();
-        let br_old = "2001:db8::2".parse::<Ipv6Addr>().unwrap();
-        let br_new = "2001:db8::3".parse::<Ipv6Addr>().unwrap();
-        let old = make_params(ce, br_old);
-        let mut new = make_params(ce, br_new);
-        new.fmr = Some(Ipv4Prefix::new(Ipv4Addr::new(106, 72, 0, 0), 15));
-        assert_eq!(
-            params_diff(&old, &new),
-            ParamsDiff {
-                br_changed: true,
-                fmr_changed: true,
                 ..Default::default()
             }
         );

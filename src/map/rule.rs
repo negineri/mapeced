@@ -140,9 +140,6 @@ impl MapRule {
             psid,
             port_start,
             port_end,
-            fmr: self
-                .is_fmr
-                .then(|| Ipv4Prefix::new(self.ipv4_prefix, self.prefix4_len)),
         })
     }
 }
@@ -157,25 +154,6 @@ pub struct PortParams {
     /// 静的ルールでは `None` を設定する。
     #[serde(default)]
     pub psid: Option<u16>,
-}
-
-/// IPv4 プレフィックス（ホストビットは常に 0）
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Ipv4Prefix {
-    pub addr: Ipv4Addr,
-    pub len: u8,
-}
-
-impl Ipv4Prefix {
-    /// ホストビットをクリアしてプレフィックスを作る（`len` は 32 で頭打ち）
-    pub fn new(addr: Ipv4Addr, len: u8) -> Self {
-        let len = len.min(32);
-        let mask = u32::MAX.checked_shl(32 - len as u32).unwrap_or(0);
-        Self {
-            addr: Ipv4Addr::from(u32::from(addr) & mask),
-            len,
-        }
-    }
 }
 
 /// CE（Customer Edge）に対して計算された MAP-E パラメータ一式。
@@ -197,8 +175,6 @@ pub struct MapeParams {
     pub port_start: u16,
     /// nftables SNAT 用連続レンジ終了（ポート集合 C の末尾）
     pub port_end: u16,
-    /// FMR のとき、トンネルへ向ける IPv4 プレフィックス（マッチした MAP Rule のもの）
-    pub fmr: Option<Ipv4Prefix>,
 }
 
 impl MapeParams {
@@ -228,7 +204,6 @@ impl MapeParams {
             psid: 0,
             port_start: 0,
             port_end: u16::MAX,
-            fmr: None,
         })
     }
 
@@ -267,7 +242,6 @@ mod tests {
         assert_eq!(p.psid_offset, 0);
         assert!(p.is_unrestricted());
         assert_eq!((p.port_start, p.port_end), (0, u16::MAX));
-        assert!(p.fmr.is_none());
     }
 
     fn v6plus_rule(is_fmr: bool) -> MapRule {
@@ -298,21 +272,6 @@ mod tests {
             .unwrap();
         assert_eq!((p.psid_offset, p.psid_len), (4, 8));
         assert_eq!((p.port_start, p.port_end), (32784, 33023));
-        assert!(p.fmr.is_none());
-    }
-
-    #[test]
-    fn test_try_compute_fmr_prefix_is_normalized() {
-        let mut rule = v6plus_rule(true);
-        rule.ipv4_prefix = Ipv4Addr::new(106, 73, 12, 34);
-        let p = rule.try_compute(ce_prefix(), 64, 1023, false).unwrap();
-        assert_eq!(
-            p.fmr,
-            Some(Ipv4Prefix {
-                addr: Ipv4Addr::new(106, 72, 0, 0),
-                len: 15
-            })
-        );
     }
 
     #[test]
@@ -388,17 +347,6 @@ mod tests {
         let params = rule.try_compute(ce, 56, 1023, false).unwrap();
         assert_eq!(params.ipv4_addr, Ipv4Addr::new(203, 0, 113, 42));
         assert_eq!(params.psid, 0x5c);
-    }
-
-    #[test]
-    fn test_ipv4_prefix_new() {
-        let p = Ipv4Prefix::new(Ipv4Addr::new(192, 0, 2, 255), 24);
-        assert_eq!(p.addr, Ipv4Addr::new(192, 0, 2, 0));
-        assert_eq!(
-            Ipv4Prefix::new(Ipv4Addr::new(1, 2, 3, 4), 0).addr,
-            Ipv4Addr::UNSPECIFIED
-        );
-        assert_eq!(Ipv4Prefix::new(Ipv4Addr::new(1, 2, 3, 4), 40).len, 32);
     }
 
     #[test]

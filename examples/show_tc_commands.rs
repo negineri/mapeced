@@ -33,7 +33,6 @@ fn main() {
         psid: psid as u16,
         port_start: (1u16 << 15) + (a_min as u16) * 16,
         port_end: 0xffff,
-        fmr: None,
     };
 
     let cmds = generate_tc_commands(&params, &iface);

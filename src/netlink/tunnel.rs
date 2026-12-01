@@ -65,10 +65,12 @@ async fn delete_link_if_exists(handle: &Handle, name: &str) -> Result<(), MapEEr
         .map_err(|e| MapEError::NetlinkError(e.to_string()))
 }
 
-/// ip6tnl トンネルインターフェースを作成する
+/// ip6tnl トンネルインターフェースを DOWN 状態で作成する
 ///
-/// MTU は作成時属性に含め、作成後の ifindex 取得または UP 設定に失敗した場合は
+/// MTU は作成時属性に含め、作成後の ifindex 取得に失敗した場合は
 /// 作成したトンネルを削除してロールバックする。
+/// `systemd-networkd` がトンネルの UP を契機にルートを設定するため、
+/// アドレス・nftables・tc の適用が完了した後に [`set_tunnel_up`] で UP にする。
 /// 戻り値: 作成したインターフェースの ifindex
 pub async fn create_tunnel(
     handle: &Handle,
@@ -98,18 +100,17 @@ pub async fn create_tunnel(
         }
     };
 
-    // トンネルインターフェースを UP にする（アドレス付与・ルート設定に必要）
-    if let Err(e) = handle
+    Ok(ifindex)
+}
+
+/// トンネルインターフェースを UP にする（アドレス・nftables・tc 適用後に呼ぶ）
+pub async fn set_tunnel_up(handle: &Handle, ifindex: u32) -> Result<(), MapEError> {
+    handle
         .link()
         .set(LinkUnspec::new_with_index(ifindex).up().build())
         .execute()
         .await
-    {
-        let _ = handle.link().del(ifindex).execute().await;
-        return Err(MapEError::NetlinkError(e.to_string()));
-    }
-
-    Ok(ifindex)
+        .map_err(|e| MapEError::NetlinkError(e.to_string()))
 }
 
 /// ip6tnl トンネルインターフェースを削除する（存在しない場合は成功を返す）
