@@ -5,43 +5,82 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 /// `ce_prefix` は IPv6 アドレスを big-endian で u128 に格納した値（MSB = IPv6 先頭ビット = bit127）。
 /// `u128::from_be_bytes(addr.octets())` で変換する。
 /// ce_prefix の bit[rule_prefix_len .. rule_prefix_len+ea_len] を取り出す。
-/// シフト量は `128 - rule_prefix_len - ea_len`（ce_prefix_len は引数に不要）。
+/// RFC 7597 では EA-bits 長は最大 48 bit（IPv4 サフィックス最大 32 bit + PSID 最大 16 bit）のため
+/// `u64` で返す。
 #[inline]
-pub fn extract_ea_bits(ce_prefix: u128, rule_prefix_len: u8, ea_len: u8) -> u32 {
-    let shift = 128 - rule_prefix_len - ea_len;
-    let mask = if ea_len == 0 {
-        0u128
+pub fn extract_ea_bits(ce_prefix: u128, rule_prefix_len: u8, ea_len: u8) -> u64 {
+    if ea_len == 0 {
+        return 0;
+    }
+    let total = u32::from(rule_prefix_len) + u32::from(ea_len);
+    debug_assert!(total <= 128, "rule_prefix_len + ea_len must be <= 128");
+    debug_assert!(ea_len <= 64, "ea_len must be <= 64");
+    let shift = 128u32.saturating_sub(total);
+    let mask = if ea_len >= 64 {
+        u64::MAX
     } else {
-        (1u128 << ea_len) - 1
+        (1u64 << ea_len) - 1
     };
-    ((ce_prefix >> shift) & mask) as u32
+    ((ce_prefix >> shift) as u64) & mask
 }
 
-/// EA-bits から IPv4 アドレスを導出する。
+/// EA-bits から IPv4 アドレスを導出する（RFC 7597 Section 5.1 / 5.2）。
 ///
-/// `ipv4_suffix = ea_bits >> psid_len`
-/// `ipv4_addr   = ipv4_prefix | ipv4_suffix`
+/// `ipv4_prefix` のホストビットは `prefix4_len` でマスクして正規化する。
+/// - `ea_len >= 32 - prefix4_len`: EA-bits の上位 `32 - prefix4_len` bit が IPv4 サフィックス
+/// - `ea_len < 32 - prefix4_len`: IPv4 プレフィックス委任として EA-bits を左詰め配置
 #[inline]
 pub fn derive_ipv4_addr(
-    ea_bits: u32,
+    ea_bits: u64,
     ipv4_prefix: Ipv4Addr,
-    _prefix4_len: u8,
-    psid_len: u8,
+    prefix4_len: u8,
+    ea_len: u8,
 ) -> Ipv4Addr {
-    let ipv4_suffix = ea_bits >> psid_len;
-    let prefix = u32::from(ipv4_prefix);
-    Ipv4Addr::from(prefix | ipv4_suffix)
+    let prefix4_len = prefix4_len.min(32);
+    let ipv4_suffix_len = 32 - prefix4_len;
+    let prefix_mask = if prefix4_len == 0 {
+        0u32
+    } else {
+        !0u32 << ipv4_suffix_len
+    };
+    let base_prefix = u32::from(ipv4_prefix) & prefix_mask;
+
+    let ipv4_suffix = if ipv4_suffix_len == 0 {
+        0u32
+    } else if ea_len >= ipv4_suffix_len {
+        let shift = ea_len - ipv4_suffix_len;
+        let suffix_mask = if ipv4_suffix_len == 32 {
+            u32::MAX
+        } else {
+            (1u32 << ipv4_suffix_len) - 1
+        };
+        ((ea_bits >> shift) as u32) & suffix_mask
+    } else {
+        let shift = ipv4_suffix_len - ea_len;
+        let ea_mask = if ea_len == 0 {
+            0u64
+        } else {
+            (1u64 << ea_len) - 1
+        };
+        (((ea_bits & ea_mask) as u32) << shift) & !prefix_mask
+    };
+
+    Ipv4Addr::from(base_prefix | ipv4_suffix)
 }
 
 /// EA-bits から PSID を導出する。
 ///
 /// `psid = ea_bits & ((1 << psid_len) - 1)`
 #[inline]
-pub fn derive_psid(ea_bits: u32, psid_len: u8) -> u16 {
+pub fn derive_psid(ea_bits: u64, psid_len: u8) -> u16 {
     if psid_len == 0 {
         return 0;
     }
-    let mask = (1u32 << psid_len) - 1;
+    let mask = if psid_len >= 16 {
+        u64::from(u16::MAX)
+    } else {
+        (1u64 << psid_len) - 1
+    };
     (ea_bits & mask) as u16
 }
 
@@ -57,14 +96,19 @@ pub fn derive_psid(ea_bits: u32, psid_len: u8) -> u16 {
 pub fn build_ce_ipv6_rfc(
     rule_ipv6_prefix: u128,
     rule_prefix_len: u8,
-    ea_bits: u32,
+    ea_bits: u64,
     ea_len: u8,
     ipv4_addr: Ipv4Addr,
     psid: u16,
     _psid_len: u8,
 ) -> Ipv6Addr {
-    let ea_shift = 128 - rule_prefix_len - ea_len;
-    let base = rule_ipv6_prefix | ((ea_bits as u128) << ea_shift);
+    let prefix_mask = if rule_prefix_len == 0 {
+        0u128
+    } else {
+        !0u128 << (128u32.saturating_sub(u32::from(rule_prefix_len)))
+    };
+    let ea_shift = 128u32.saturating_sub(u32::from(rule_prefix_len) + u32::from(ea_len));
+    let base = (rule_ipv6_prefix & prefix_mask) | ((ea_bits as u128) << ea_shift);
 
     // IID: [0x0000(16)] [IPv4(32)] [PSID(16)]
     // bits 47..16: IPv4（<< 16）, bits 15..0: PSID
@@ -87,19 +131,26 @@ pub fn build_ce_ipv6_rfc(
 pub fn build_ce_ipv6_v6plus(
     rule_ipv6_prefix: u128,
     rule_prefix_len: u8,
-    ea_bits: u32,
+    ea_bits: u64,
     ea_len: u8,
     ipv4_addr: Ipv4Addr,
     psid: u16,
     psid_len: u8,
 ) -> Ipv6Addr {
-    let ea_shift = 128 - rule_prefix_len - ea_len;
-    let base = rule_ipv6_prefix | ((ea_bits as u128) << ea_shift);
+    let prefix_mask = if rule_prefix_len == 0 {
+        0u128
+    } else {
+        !0u128 << (128u32.saturating_sub(u32::from(rule_prefix_len)))
+    };
+    let ea_shift = 128u32.saturating_sub(u32::from(rule_prefix_len) + u32::from(ea_len));
+    let base = (rule_ipv6_prefix & prefix_mask) | ((ea_bits as u128) << ea_shift);
 
     // IID: [0x00(8)] [IPv4(32)] [PSID right-aligned(16)] [0x00(8)]
     // bits 55..24: IPv4（<< 24）, bits 23..8: PSID 右詰め（<< 8）
     let psid_field: u128 = if psid_len == 0 {
         0
+    } else if psid_len >= 16 {
+        psid as u128
     } else {
         (psid as u128) & ((1u128 << psid_len) - 1)
     };
@@ -157,23 +208,50 @@ mod tests {
 
     #[test]
     fn test_derive_ipv4_addr() {
-        // ea_bits=0x01AB, psid_len=8 → suffix=1 → 203.0.113.1
-        let result = derive_ipv4_addr(0x01AB, Ipv4Addr::new(203, 0, 113, 0), 24, 8);
+        // ea_bits=0x01AB, prefix4_len=24, ea_len=16 (ipv4_suffix=8bit, psid=8bit) → suffix=1 → 203.0.113.1
+        let result = derive_ipv4_addr(0x01AB, Ipv4Addr::new(203, 0, 113, 0), 24, 16);
         assert_eq!(result, Ipv4Addr::new(203, 0, 113, 1));
     }
 
     #[test]
     fn test_derive_ipv4_addr_psid_zero() {
-        // ea_bits=0x0500, psid_len=8 → suffix=5 → 203.0.113.5
-        let result = derive_ipv4_addr(0x0500, Ipv4Addr::new(203, 0, 113, 0), 24, 8);
+        // ea_bits=0x0500, prefix4_len=24, ea_len=16 → suffix=5 → 203.0.113.5
+        let result = derive_ipv4_addr(0x0500, Ipv4Addr::new(203, 0, 113, 0), 24, 16);
         assert_eq!(result, Ipv4Addr::new(203, 0, 113, 5));
     }
 
     #[test]
     fn test_derive_ipv4_addr_psid_max() {
-        // ea_bits=0x00FF, psid_len=8 → suffix=0 → 203.0.113.0
-        let result = derive_ipv4_addr(0x00FF, Ipv4Addr::new(203, 0, 113, 0), 24, 8);
+        // ea_bits=0x00FF, prefix4_len=24, ea_len=16 → suffix=0 → 203.0.113.0
+        let result = derive_ipv4_addr(0x00FF, Ipv4Addr::new(203, 0, 113, 0), 24, 16);
         assert_eq!(result, Ipv4Addr::new(203, 0, 113, 0));
+    }
+
+    #[test]
+    fn test_extract_and_derive_ea_len_over_32() {
+        // RFC 7597: ea_len=40 (IPv4 32bit + PSID 8bit), rule_prefix_len=16
+        // IPv4 = 203.0.113.42 (0xcb00712a), PSID = 0x5c → ea_bits = 0xcb00712a5c
+        let rule: u128 = 0x2001_0000_0000_0000_0000_0000_0000_0000;
+        let expected_ea: u64 = 0x00cb_0071_2a5c;
+        let ce = rule | ((expected_ea as u128) << (128 - 16 - 40));
+        let ea = extract_ea_bits(ce, 16, 40);
+        assert_eq!(ea, expected_ea);
+        assert_eq!(
+            derive_ipv4_addr(ea, Ipv4Addr::UNSPECIFIED, 0, 40),
+            Ipv4Addr::new(203, 0, 113, 42)
+        );
+        assert_eq!(derive_psid(ea, 8), 0x5c);
+    }
+
+    #[test]
+    fn test_derive_ipv4_addr_masks_dirty_host_bits_and_handles_prefix_delegation() {
+        // ホストビットが立っている ipv4_prefix は prefix4_len で正規化される
+        let result = derive_ipv4_addr(0x01AB, Ipv4Addr::new(203, 0, 113, 99), 24, 16);
+        assert_eq!(result, Ipv4Addr::new(203, 0, 113, 1));
+
+        // ea_len < 32 - prefix4_len（IPv4 プレフィックス委任: /16 + 8bit → /24）
+        let delegated = derive_ipv4_addr(0x02, Ipv4Addr::new(192, 0, 0, 0), 16, 8);
+        assert_eq!(delegated, Ipv4Addr::new(192, 0, 2, 0));
     }
 
     #[test]

@@ -1,19 +1,33 @@
+use crate::error::MapEError;
+
+/// `M = 16 - psid_offset - psid_len` を計算する。
+///
+/// `psid_offset + psid_len >= 16` の場合はパニックせず `MapEError::InvalidMapRule` を返す。
+#[inline]
+fn calc_m_bits(psid_offset: u8, psid_len: u8) -> Result<u8, MapEError> {
+    let sum = u16::from(psid_offset) + u16::from(psid_len);
+    if sum >= 16 {
+        return Err(MapEError::InvalidMapRule(format!(
+            "psid_offset + psid_len must be < 16 (got {psid_offset} + {psid_len})"
+        )));
+    }
+    Ok((16 - sum) as u8)
+}
+
 /// a_min を算出する。
 ///
 /// `a_min = max(1, ceil((p_exclude_max + 1) / 2^(psid_len + M)))`
 /// ただし `M = 16 - psid_offset - psid_len`
 ///
-/// 前提: `psid_offset + psid_len < 16`
+/// `psid_offset + psid_len >= 16` の場合は `MapEError::InvalidMapRule` を返す。
 #[inline]
-pub fn calc_a_min(psid_offset: u8, psid_len: u8, p_exclude_max: u16) -> u16 {
-    let m_bits = 16u8
-        .checked_sub(psid_offset + psid_len)
-        .expect("psid_offset + psid_len must be < 16");
-    let divisor = 1u32 << (psid_len + m_bits); // 2^(psid_len + M)
-    let numerator = p_exclude_max as u32 + 1;
+pub fn calc_a_min(psid_offset: u8, psid_len: u8, p_exclude_max: u16) -> Result<u16, MapEError> {
+    let m_bits = calc_m_bits(psid_offset, psid_len)?;
+    let divisor = 1u32 << (u32::from(psid_len) + u32::from(m_bits)); // 2^(psid_len + M)
+    let numerator = u32::from(p_exclude_max) + 1;
     // ceil(numerator / divisor) = (numerator + divisor - 1) / divisor
     let a_min = numerator.div_ceil(divisor);
-    a_min.max(1) as u16
+    Ok(a_min.max(1) as u16)
 }
 
 /// 利用可能なポートレンジ一覧を返す。
@@ -28,33 +42,38 @@ pub fn calc_a_min(psid_offset: u8, psid_len: u8, p_exclude_max: u16) -> u16 {
 ///   ただし `M = 16 - psid_len`（a_min は使用しない）
 ///
 /// 特殊ケース: `psid_offset == 0 && psid_len == 0` は全ポート `(0, u16::MAX)`
-pub fn calc_port_ranges(psid_offset: u8, psid_len: u8, psid: u16, a_min: u16) -> Vec<(u16, u16)> {
+pub fn calc_port_ranges(
+    psid_offset: u8,
+    psid_len: u8,
+    psid: u16,
+    a_min: u16,
+) -> Result<Vec<(u16, u16)>, MapEError> {
     // psid_offset=0 && psid_len=0: M=16 となり通常のシフトが u16 範囲を超えるため特別処理
     if psid_offset == 0 && psid_len == 0 {
-        return vec![(0, u16::MAX)];
+        return Ok(vec![(0, u16::MAX)]);
     }
+
+    let m_bits = calc_m_bits(psid_offset, psid_len)?;
 
     if psid_offset == 0 {
         // M = 16 - psid_len（psid_len > 0 が保証される）
-        let m_bits = 16 - psid_len;
-        let start = (psid as u32) << m_bits;
+        let psid_masked = u32::from(psid) & ((1u32 << psid_len) - 1);
+        let start = psid_masked << m_bits;
         let end = start + (1u32 << m_bits) - 1;
-        return vec![(start as u16, end as u16)];
+        return Ok(vec![(start as u16, end as u16)]);
     }
 
     // psid_offset > 0: 非連続ポートセット
-    let m_bits = 16u8
-        .checked_sub(psid_offset + psid_len)
-        .expect("psid_offset + psid_len must be < 16");
     let r_max = (1u16 << psid_offset) - 1;
+    let psid_masked = u32::from(psid) & ((1u32 << psid_len) - 1);
 
     let mut ranges = Vec::new();
     for r in a_min..=r_max {
-        let start = ((r as u32) << (psid_len + m_bits)) | ((psid as u32) << m_bits);
+        let start = (u32::from(r) << (psid_len + m_bits)) | (psid_masked << m_bits);
         let end = start + (1u32 << m_bits) - 1;
         ranges.push((start as u16, end as u16));
     }
-    ranges
+    Ok(ranges)
 }
 
 /// nftables SNAT 用連続レンジを返す。
@@ -63,40 +82,49 @@ pub fn calc_port_ranges(psid_offset: u8, psid_len: u8, psid: u16, a_min: u16) ->
 ///   `PORT_START = (1 << 15) + (a_min << M)`
 ///   `PORT_END   = PORT_START + (2^psid_offset - a_min) * 2^M - 1`
 ///   PORT_END が u16::MAX を超える場合は u16::MAX に飽和させる。
+///   `a_min >= 2^psid_offset`（利用可能な R ブロックが空）の場合は `MapEError::EmptyPortRanges` を返す。
 ///
 /// `psid_offset == 0` の場合:
 ///   `PORT_START = psid << M`（`M = 16 - psid_len`）
 ///   `PORT_END   = PORT_START + (1 << M) - 1`
 ///
 /// 特殊ケース: `psid_offset == 0 && psid_len == 0` は `(0, u16::MAX)`
-pub fn calc_continuous_range(psid_offset: u8, psid_len: u8, psid: u16, a_min: u16) -> (u16, u16) {
+pub fn calc_continuous_range(
+    psid_offset: u8,
+    psid_len: u8,
+    psid: u16,
+    a_min: u16,
+) -> Result<(u16, u16), MapEError> {
     // psid_offset=0 && psid_len=0: M=16 となり通常のシフトが u16 範囲を超えるため特別処理
     if psid_offset == 0 && psid_len == 0 {
-        return (0, u16::MAX);
+        return Ok((0, u16::MAX));
     }
+
+    let m_bits = calc_m_bits(psid_offset, psid_len)?;
 
     if psid_offset == 0 {
-        let m_bits = 16 - psid_len;
-        let start = (psid as u32) << m_bits;
+        let psid_masked = u32::from(psid) & ((1u32 << psid_len) - 1);
+        let start = psid_masked << m_bits;
         let end = start + (1u32 << m_bits) - 1;
-        return (start as u16, end as u16);
+        return Ok((start as u16, end as u16));
     }
 
-    // psid_offset > 0
-    let m_bits = 16u8
-        .checked_sub(psid_offset + psid_len)
-        .expect("psid_offset + psid_len must be < 16");
+    // psid_offset > 0: R = a_min..2^psid_offset-1 が空ならエラー
+    let r_count = 1u32 << psid_offset;
+    if u32::from(a_min) >= r_count {
+        return Err(MapEError::EmptyPortRanges);
+    }
 
     // PORT_START = (1 << 15) + (a_min << M)
-    let port_start = (1u32 << 15) + ((a_min as u32) << m_bits);
+    let port_start = (1u32 << 15) + (u32::from(a_min) << m_bits);
     // PORT_END = PORT_START + (2^psid_offset - a_min) * 2^M - 1
-    let num_blocks = (1u32 << psid_offset) - a_min as u32;
+    let num_blocks = r_count - u32::from(a_min);
     let total_ports = num_blocks * (1u32 << m_bits);
     let port_end = port_start
         .saturating_add(total_ports - 1)
-        .min(u16::MAX as u32);
+        .min(u32::from(u16::MAX));
 
-    (port_start as u16, port_end as u16)
+    Ok((port_start as u16, port_end as u16))
 }
 
 #[cfg(test)]
@@ -110,19 +138,19 @@ mod tests {
     fn test_calc_a_min_v6plus() {
         // v6plus: a=4, k=8, M=4
         // a_min = max(1, ceil(1024 / 4096)) = max(1, 1) = 1
-        assert_eq!(calc_a_min(4, 8, 1023), 1);
+        assert_eq!(calc_a_min(4, 8, 1023).unwrap(), 1);
     }
 
     #[test]
     fn test_calc_a_min_larger_p_exclude() {
         // p_exclude_max=4095: ceil(4096 / 4096) = 1
-        assert_eq!(calc_a_min(4, 8, 4095), 1);
+        assert_eq!(calc_a_min(4, 8, 4095).unwrap(), 1);
     }
 
     #[test]
     fn test_calc_a_min_p_exclude_forces_a_min_2() {
         // p_exclude_max=4096: ceil(4097 / 4096) = 2
-        assert_eq!(calc_a_min(4, 8, 4096), 2);
+        assert_eq!(calc_a_min(4, 8, 4096).unwrap(), 2);
     }
 
     // calc_port_ranges のテスト
@@ -131,7 +159,7 @@ mod tests {
     fn test_calc_port_ranges_v6plus_psid5() {
         // v6plus: a=4, k=8, M=4, PSID=5, a_min=1
         // R∈[1,15]: Port(R,m) = (R<<12) | (5<<4) | m
-        let ranges = calc_port_ranges(4, 8, 5, 1);
+        let ranges = calc_port_ranges(4, 8, 5, 1).unwrap();
         assert_eq!(ranges.len(), 15);
         // R=1: (1<<12)|(5<<4) = 4096|80 = 4176, end = 4191
         assert_eq!(ranges[0], (4176, 4191));
@@ -144,7 +172,7 @@ mod tests {
     #[test]
     fn test_calc_port_ranges_v6plus_psid_zero() {
         // PSID=0（最小）
-        let ranges = calc_port_ranges(4, 8, 0, 1);
+        let ranges = calc_port_ranges(4, 8, 0, 1).unwrap();
         assert_eq!(ranges.len(), 15);
         // R=1: (1<<12)|(0<<4) = 4096, end = 4111
         assert_eq!(ranges[0], (4096, 4111));
@@ -155,7 +183,7 @@ mod tests {
     #[test]
     fn test_calc_port_ranges_v6plus_psid_max() {
         // PSID=255（最大）
-        let ranges = calc_port_ranges(4, 8, 255, 1);
+        let ranges = calc_port_ranges(4, 8, 255, 1).unwrap();
         assert_eq!(ranges.len(), 15);
         // R=1: (1<<12)|(255<<4) = 4096|4080 = 8176, end = 8191
         assert_eq!(ranges[0], (8176, 8191));
@@ -168,7 +196,7 @@ mod tests {
         // psid_offset=0: 単一連続ブロック（a_min は使用しない）
         // M = 16 - 8 = 8, PSID=5
         // start = 5<<8 = 1280, end = 1280 + 255 = 1535
-        let ranges = calc_port_ranges(0, 8, 5, 0);
+        let ranges = calc_port_ranges(0, 8, 5, 0).unwrap();
         assert_eq!(ranges.len(), 1);
         assert_eq!(ranges[0], (1280, 1535));
     }
@@ -176,7 +204,7 @@ mod tests {
     #[test]
     fn test_calc_port_ranges_psid_offset_zero_psid_len_zero() {
         // 全ポート
-        let ranges = calc_port_ranges(0, 0, 0, 0);
+        let ranges = calc_port_ranges(0, 0, 0, 0).unwrap();
         assert_eq!(ranges, vec![(0, u16::MAX)]);
     }
 
@@ -187,7 +215,7 @@ mod tests {
         // v6plus: a=4, k=8, M=4, a_min=1
         // PORT_START = (1<<15) + (1<<4) = 32768 + 16 = 32784
         // PORT_END = 32784 + (16-1)*16 - 1 = 32784 + 239 = 33023
-        let (start, end) = calc_continuous_range(4, 8, 5, 1);
+        let (start, end) = calc_continuous_range(4, 8, 5, 1).unwrap();
         assert_eq!(start, 32784);
         assert_eq!(end, 33023);
     }
@@ -197,7 +225,7 @@ mod tests {
         // a_min=2 のケース
         // PORT_START = (1<<15) + (2<<4) = 32768 + 32 = 32800
         // PORT_END = 32800 + (16-2)*16 - 1 = 32800 + 223 = 33023
-        let (start, end) = calc_continuous_range(4, 8, 5, 2);
+        let (start, end) = calc_continuous_range(4, 8, 5, 2).unwrap();
         assert_eq!(start, 32800);
         assert_eq!(end, 33023);
     }
@@ -206,14 +234,43 @@ mod tests {
     fn test_calc_continuous_range_psid_offset_zero() {
         // psid_offset=0: MAP-E ポートレンジと一致
         // M=8, PSID=5: start=1280, end=1535
-        let (start, end) = calc_continuous_range(0, 8, 5, 0);
+        let (start, end) = calc_continuous_range(0, 8, 5, 0).unwrap();
         assert_eq!(start, 1280);
         assert_eq!(end, 1535);
     }
 
     #[test]
     fn test_calc_continuous_range_psid_offset_zero_psid_len_zero() {
-        let (start, end) = calc_continuous_range(0, 0, 0, 0);
+        let (start, end) = calc_continuous_range(0, 0, 0, 0).unwrap();
         assert_eq!((start, end), (0, u16::MAX));
+    }
+
+    #[test]
+    fn test_port_set_rejects_invalid_psid_bits_without_panic() {
+        // psid_offset + psid_len == 16 (M == 0) およびオーバーフロー境界
+        for (a, k) in [(8, 8), (10, 8), (200, 200), (0, 16)] {
+            assert!(matches!(
+                calc_a_min(a, k, 1023),
+                Err(MapEError::InvalidMapRule(_))
+            ));
+            assert!(matches!(
+                calc_port_ranges(a, k, 0, 1),
+                Err(MapEError::InvalidMapRule(_))
+            ));
+            assert!(matches!(
+                calc_continuous_range(a, k, 0, 1),
+                Err(MapEError::InvalidMapRule(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn test_calc_continuous_range_returns_empty_when_a_min_exceeds_r_max() {
+        // a=4 → R ∈ [1, 15]。a_min=16 は範囲が空なのでパニックせず EmptyPortRanges
+        assert!(matches!(
+            calc_continuous_range(4, 8, 5, 16),
+            Err(MapEError::EmptyPortRanges)
+        ));
+        assert!(calc_port_ranges(4, 8, 5, 16).unwrap().is_empty());
     }
 }

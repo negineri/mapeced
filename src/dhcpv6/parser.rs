@@ -73,6 +73,10 @@ pub fn parse_mape_option(payload: &[u8]) -> Result<Option<Vec<MapRule>>, MapEErr
 
     let br_addr = br_addr.ok_or(MapEError::MissingBrAddress)?;
 
+    if rules.is_empty() {
+        return Ok(None);
+    }
+
     for rule in &mut rules {
         rule.br_addr = br_addr;
     }
@@ -121,9 +125,31 @@ fn parse_s46_rule(data: &[u8]) -> Result<MapRule, MapEError> {
     let ea_len = data[1];
     let prefix4_len = data[2];
 
+    if prefix4_len > 32 {
+        return Err(MapEError::InvalidMapRule(format!(
+            "S46_RULE prefix4_len out of range: {prefix4_len}"
+        )));
+    }
+    if ea_len > 48 {
+        return Err(MapEError::InvalidMapRule(format!(
+            "S46_RULE ea_len out of range: {ea_len}"
+        )));
+    }
+
     let ipv4_prefix = Ipv4Addr::new(data[3], data[4], data[5], data[6]);
 
     let ipv6_prefix_len = data[7];
+    if ipv6_prefix_len > 128 {
+        return Err(MapEError::InvalidMapRule(format!(
+            "S46_RULE ipv6_prefix_len out of range: {ipv6_prefix_len}"
+        )));
+    }
+    if u16::from(ipv6_prefix_len) + u16::from(ea_len) > 128 {
+        return Err(MapEError::InvalidMapRule(format!(
+            "S46_RULE ipv6_prefix_len + ea_len > 128: {ipv6_prefix_len} + {ea_len}"
+        )));
+    }
+
     let ipv6_bytes_needed = (ipv6_prefix_len as usize).div_ceil(8);
 
     if data.len() < 8 + ipv6_bytes_needed {
@@ -134,18 +160,35 @@ fn parse_s46_rule(data: &[u8]) -> Result<MapRule, MapEError> {
 
     let mut ipv6_octets = [0u8; 16];
     ipv6_octets[..ipv6_bytes_needed].copy_from_slice(&data[8..8 + ipv6_bytes_needed]);
+    // プレフィックス長が 8 の倍数でない場合、最終バイトの余剰下位ビットをゼロマスクする
+    let rem = ipv6_prefix_len % 8;
+    if rem != 0 && ipv6_bytes_needed > 0 {
+        ipv6_octets[ipv6_bytes_needed - 1] &= !0u8 << (8 - rem);
+    }
     let ipv6_prefix = Ipv6Addr::from(ipv6_octets);
 
     // Parse sub-options after the fixed prefix fields
     let sub_options_start = 8 + ipv6_bytes_needed;
     let sub_options = &data[sub_options_start..];
 
+    let ipv4_suffix_len = 32 - prefix4_len;
+    let ea_psid_len = ea_len.saturating_sub(ipv4_suffix_len);
+
     let port_params = if let Some(pp_data) = find_option(sub_options, OPTION_S46_PORTPARAMS) {
-        parse_portparams(pp_data)?
+        parse_portparams(pp_data, ea_psid_len)?
     } else {
+        // RFC 7597 Section 5.1 / RFC 7598 Section 4.4:
+        // OPTION_S46_PORTPARAMS 省略時は EA-bits から psid_len を導出し、
+        // ポート共有あり（psid_len > 0）ならデフォルト offset = 6、共有なしなら offset = 0。
+        let psid_offset = if ea_psid_len > 0 { 6 } else { 0 };
+        if u16::from(psid_offset) + u16::from(ea_psid_len) >= 16 {
+            return Err(MapEError::InvalidMapRule(format!(
+                "derived psid_offset + psid_len >= 16 ({psid_offset} + {ea_psid_len})"
+            )));
+        }
         PortParams {
-            psid_offset: 0,
-            psid_len: 0,
+            psid_offset,
+            psid_len: ea_psid_len,
             psid: None,
         }
     };
@@ -165,35 +208,41 @@ fn parse_s46_rule(data: &[u8]) -> Result<MapRule, MapEError> {
 
 /// Parse OPTION_S46_PORTPARAMS data (4 bytes, RFC 7598 Section 4.5).
 /// Byte 0: offset (a-bits)
-/// Byte 1: PSID-len (k)
-/// Bytes 2-3: PSID left-aligned (>> (16 - psid_len) to right-align; if psid_len == 0, psid = 0)
-fn parse_portparams(data: &[u8]) -> Result<PortParams, MapEError> {
-    if data.len() < 4 {
-        return Err(MapEError::InvalidMapRule(
-            "PORTPARAMS too short".to_string(),
-        ));
+/// Byte 1: PSID-len (k). 0 の場合は PSID 欄を無視し EA-bits から導出する（RFC 7598 Section 4.5）。
+/// Bytes 2-3: PSID left-aligned (>> (16 - psid_len) to right-align)
+fn parse_portparams(data: &[u8], ea_psid_len: u8) -> Result<PortParams, MapEError> {
+    if data.len() != 4 {
+        return Err(MapEError::InvalidMapRule(format!(
+            "PORTPARAMS must be 4 bytes, got {}",
+            data.len()
+        )));
     }
 
     let psid_offset = data[0];
-    let psid_len = data[1];
+    let raw_psid_len = data[1];
 
-    if psid_offset as u16 + psid_len as u16 >= 16 {
+    let (psid_len, psid) = if raw_psid_len == 0 {
+        (ea_psid_len, None)
+    } else {
+        if raw_psid_len > 16 {
+            return Err(MapEError::InvalidMapRule(format!(
+                "PORTPARAMS psid_len out of range: {raw_psid_len}"
+            )));
+        }
+        let raw_psid = u16::from_be_bytes([data[2], data[3]]);
+        (raw_psid_len, Some(raw_psid >> (16 - raw_psid_len)))
+    };
+
+    if u16::from(psid_offset) + u16::from(psid_len) >= 16 {
         return Err(MapEError::InvalidMapRule(
             "psid_offset + psid_len >= 16".to_string(),
         ));
     }
 
-    let raw_psid = u16::from_be_bytes([data[2], data[3]]);
-    let psid = if psid_len == 0 {
-        0
-    } else {
-        raw_psid >> (16 - psid_len)
-    };
-
     Ok(PortParams {
         psid_offset,
         psid_len,
-        psid: Some(psid),
+        psid,
     })
 }
 
@@ -367,5 +416,106 @@ mod tests {
         assert_eq!(rule.port_params.psid_offset, 0);
         assert_eq!(rule.port_params.psid_len, 0);
         assert_eq!(rule.port_params.psid, None);
+    }
+
+    fn build_reply(rule_data: &[u8]) -> Vec<u8> {
+        let br_data: &[u8] = &[
+            0x24, 0x04, 0x92, 0x00, 0x02, 0x25, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x64,
+        ];
+        let rule_len = rule_data.len() as u16;
+        let br_len = br_data.len() as u16;
+        let cont_mape_len = 4 + rule_len + 4 + br_len;
+
+        let mut packet = Vec::new();
+        packet.extend_from_slice(&[0x07, 0x11, 0x22, 0x33]);
+        packet.extend_from_slice(&[0x00, 0x5e]);
+        packet.extend_from_slice(&cont_mape_len.to_be_bytes());
+        packet.extend_from_slice(&[0x00, 0x59]);
+        packet.extend_from_slice(&rule_len.to_be_bytes());
+        packet.extend_from_slice(rule_data);
+        packet.extend_from_slice(&[0x00, 0x5a]);
+        packet.extend_from_slice(&br_len.to_be_bytes());
+        packet.extend_from_slice(br_data);
+        packet
+    }
+
+    #[test]
+    fn test_no_portparams_derives_psid_len_and_default_offset_6() {
+        // OCN VC 相当: ea_len=20, prefix4_len=18 → ipv4_suffix=14, psid_len=6, default offset=6
+        // ipv6_prefix_len=38 → 5 bytes
+        let rule_data: &[u8] = &[
+            0x00, 20, 18, 0xc0, 0x00, 0x02, 0x00, 38, 0x20, 0x01, 0x0d, 0xb8, 0x00,
+        ];
+        let packet = build_reply(rule_data);
+        let rules = parse_mape_option(&packet).unwrap().unwrap();
+        assert_eq!(rules.len(), 1);
+        assert_eq!(rules[0].port_params.psid_offset, 6);
+        assert_eq!(rules[0].port_params.psid_len, 6);
+        assert_eq!(rules[0].port_params.psid, None);
+    }
+
+    #[test]
+    fn test_portparams_psid_len_zero_derives_from_ea_bits() {
+        // RFC 7598 Section 4.5: offset=4, PSID-len=0 → PSID-len は EA-bits から導出し psid=None
+        // ea_len=25, prefix4_len=15 → ipv4_suffix=17, ea_psid_len=8
+        let mut rule_data = vec![
+            0x00, 25, 15, 0x0e, 0x0a, 0x00, 0x00, 31, 0x24, 0x0b, 0x02, 0x50,
+        ];
+        // OPTION_S46_PORTPARAMS (code=93, len=4): offset=4, psid_len=0, psid=0xffff (無視される)
+        rule_data.extend_from_slice(&[0x00, 0x5d, 0x00, 0x04, 0x04, 0x00, 0xff, 0xff]);
+        let packet = build_reply(&rule_data);
+        let rules = parse_mape_option(&packet).unwrap().unwrap();
+        assert_eq!(rules[0].port_params.psid_offset, 4);
+        assert_eq!(rules[0].port_params.psid_len, 8);
+        assert_eq!(rules[0].port_params.psid, None);
+    }
+
+    #[test]
+    fn test_invalid_ipv6_prefix_len_does_not_panic() {
+        for bad_len in [129u8, 255u8] {
+            let mut rule_data = vec![0x00, 0, 16, 192, 0, 2, 0, bad_len];
+            rule_data.extend_from_slice(&[0u8; 32]);
+            let packet = build_reply(&rule_data);
+            let result = parse_mape_option(&packet);
+            assert!(
+                matches!(result, Err(MapEError::InvalidMapRule(_))),
+                "expected InvalidMapRule for ipv6_prefix_len={bad_len}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_invalid_prefix4_len_rejected() {
+        let rule_data: &[u8] = &[0x00, 16, 33, 192, 0, 2, 0, 32, 0x20, 0x01, 0x0d, 0xb8];
+        let packet = build_reply(rule_data);
+        let result = parse_mape_option(&packet);
+        assert!(matches!(result, Err(MapEError::InvalidMapRule(_))));
+    }
+
+    #[test]
+    fn test_ipv6_prefix_trailing_bits_are_zero_masked() {
+        // ipv6_prefix_len=31 (4 bytes). 4バイト目の最下位ビット（bit0）は余剰ビットなのでマスクされる
+        let rule_data: &[u8] = &[0x00, 16, 16, 192, 0, 2, 0, 31, 0x24, 0x0b, 0x02, 0x51];
+        let packet = build_reply(rule_data);
+        let rules = parse_mape_option(&packet).unwrap().unwrap();
+        assert_eq!(
+            rules[0].ipv6_prefix,
+            "240b:250::".parse::<Ipv6Addr>().unwrap()
+        );
+    }
+
+    #[test]
+    fn test_cont_mape_without_rules_returns_none() {
+        let br_data: &[u8] = &[
+            0x24, 0x04, 0x92, 0x00, 0x02, 0x25, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x64,
+        ];
+        let cont_mape_len = (4 + br_data.len()) as u16;
+        let mut packet = vec![0x07, 0x11, 0x22, 0x33, 0x00, 0x5e];
+        packet.extend_from_slice(&cont_mape_len.to_be_bytes());
+        packet.extend_from_slice(&[0x00, 0x5a, 0x00, 0x10]);
+        packet.extend_from_slice(br_data);
+        assert_eq!(parse_mape_option(&packet).unwrap(), None);
     }
 }

@@ -44,10 +44,10 @@ fn test_config() -> Config {
 /// RFC 7597 形式の MapeParams を生成する（PSID=5, FMR なし）。
 fn rfc_params() -> mapeced::map::rule::MapeParams {
     MapRule {
-        ipv4_prefix: Ipv4Addr::new(106, 73, 0, 0),
+        ipv4_prefix: Ipv4Addr::new(106, 72, 0, 0),
         prefix4_len: 15,
-        ipv6_prefix: "2404:9200:225:100::".parse::<Ipv6Addr>().unwrap(),
-        prefix6_len: 64,
+        ipv6_prefix: "2404:9200:225::".parse::<Ipv6Addr>().unwrap(),
+        prefix6_len: 48,
         ea_len: 16,
         port_params: PortParams {
             psid_offset: 4,
@@ -57,17 +57,17 @@ fn rfc_params() -> mapeced::map::rule::MapeParams {
         br_addr: "2404:9200:225:100::64".parse::<Ipv6Addr>().unwrap(),
         is_fmr: false,
     }
-    .try_compute("2404:9200:225:100::".parse().unwrap(), 80, 1023, false)
+    .try_compute("2404:9200:225:100::".parse().unwrap(), 64, 1023, false)
     .expect("rfc_params: try_compute failed")
 }
 
 /// v6plus 形式の MapeParams を生成する（PSID=5, FMR なし）。
 fn v6plus_params() -> mapeced::map::rule::MapeParams {
     MapRule {
-        ipv4_prefix: Ipv4Addr::new(106, 73, 0, 0),
+        ipv4_prefix: Ipv4Addr::new(106, 72, 0, 0),
         prefix4_len: 15,
-        ipv6_prefix: "2404:9200:225:100::".parse::<Ipv6Addr>().unwrap(),
-        prefix6_len: 64,
+        ipv6_prefix: "2404:9200:225::".parse::<Ipv6Addr>().unwrap(),
+        prefix6_len: 48,
         ea_len: 16,
         port_params: PortParams {
             psid_offset: 4,
@@ -77,17 +77,17 @@ fn v6plus_params() -> mapeced::map::rule::MapeParams {
         br_addr: "2404:9200:225:100::64".parse::<Ipv6Addr>().unwrap(),
         is_fmr: false,
     }
-    .try_compute("2404:9200:225:100::".parse().unwrap(), 80, 1023, true)
+    .try_compute("2404:9200:225:100::".parse().unwrap(), 64, 1023, true)
     .expect("v6plus_params: try_compute failed")
 }
 
 /// FMR あり の MapeParams を生成する（PSID=5, is_fmr=true）。
 fn fmr_params() -> mapeced::map::rule::MapeParams {
     MapRule {
-        ipv4_prefix: Ipv4Addr::new(106, 73, 0, 0),
+        ipv4_prefix: Ipv4Addr::new(106, 72, 0, 0),
         prefix4_len: 15,
-        ipv6_prefix: "2404:9200:225:100::".parse::<Ipv6Addr>().unwrap(),
-        prefix6_len: 64,
+        ipv6_prefix: "2404:9200:225::".parse::<Ipv6Addr>().unwrap(),
+        prefix6_len: 48,
         ea_len: 16,
         port_params: PortParams {
             psid_offset: 4,
@@ -97,7 +97,7 @@ fn fmr_params() -> mapeced::map::rule::MapeParams {
         br_addr: "2404:9200:225:100::64".parse::<Ipv6Addr>().unwrap(),
         is_fmr: true,
     }
-    .try_compute("2404:9200:225:100::".parse().unwrap(), 80, 1023, false)
+    .try_compute("2404:9200:225:100::".parse().unwrap(), 64, 1023, false)
     .expect("fmr_params: try_compute failed")
 }
 
@@ -301,10 +301,10 @@ async fn lc_05_update_ce_ipv6_change() {
 
     // CE IPv6 が変わるパラメータ（PSID=10 → CE IPv6 変化）
     let params2 = MapRule {
-        ipv4_prefix: Ipv4Addr::new(106, 73, 0, 0),
+        ipv4_prefix: Ipv4Addr::new(106, 72, 0, 0),
         prefix4_len: 15,
-        ipv6_prefix: "2404:9200:225:100::".parse::<Ipv6Addr>().unwrap(),
-        prefix6_len: 64,
+        ipv6_prefix: "2404:9200:225::".parse::<Ipv6Addr>().unwrap(),
+        prefix6_len: 48,
         ea_len: 16,
         port_params: PortParams {
             psid_offset: 4,
@@ -314,7 +314,7 @@ async fn lc_05_update_ce_ipv6_change() {
         br_addr: "2404:9200:225:100::64".parse::<Ipv6Addr>().unwrap(),
         is_fmr: false,
     }
-    .try_compute("2404:9200:225:100::".parse().unwrap(), 80, 1023, false)
+    .try_compute("2404:9200:225:100::".parse().unwrap(), 64, 1023, false)
     .expect("params2: try_compute failed");
 
     let new_ce_ipv6 = params2.ce_ipv6_addr;
@@ -413,10 +413,10 @@ async fn lc_07_update_fmr_some_to_none() {
     // rfc_params と fmr_params は PSID が同じ → CE IPv6 が同じ → NoChange になる
     // そのため CE IPv6 が変わる PSID=20 を使って CeIpv6Changed パスを通す（FMR なし）
     let params_no_fmr = MapRule {
-        ipv4_prefix: Ipv4Addr::new(106, 73, 0, 0),
+        ipv4_prefix: Ipv4Addr::new(106, 72, 0, 0),
         prefix4_len: 15,
-        ipv6_prefix: "2404:9200:225:100::".parse::<Ipv6Addr>().unwrap(),
-        prefix6_len: 64,
+        ipv6_prefix: "2404:9200:225::".parse::<Ipv6Addr>().unwrap(),
+        prefix6_len: 48,
         ea_len: 16,
         port_params: PortParams {
             psid_offset: 4,
@@ -426,7 +426,7 @@ async fn lc_07_update_fmr_some_to_none() {
         br_addr: "2404:9200:225:100::64".parse::<Ipv6Addr>().unwrap(),
         is_fmr: false,
     }
-    .try_compute("2404:9200:225:100::".parse().unwrap(), 80, 1023, false)
+    .try_compute("2404:9200:225:100::".parse().unwrap(), 64, 1023, false)
     .expect("params_no_fmr: try_compute failed");
 
     update(&mut state, params_no_fmr, &config, &handle)
