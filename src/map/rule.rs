@@ -23,7 +23,8 @@ pub struct MapRule {
 impl MapRule {
     /// CE プレフィックスから MAP-E パラメータ一式を計算する。
     ///
-    /// `ce_prefix_len < rule.prefix6_len + rule.ea_len` の場合は `MapEError::InvalidCePrefix` を返す。
+    /// `ce_prefix_len < rule.prefix6_len + rule.ea_len` の場合は `MapEError::InvalidCePrefix`、
+    /// `p_exclude_max` を除くと使えるポートが残らない場合は `MapEError::EmptyPortRanges` を返す。
     /// `p_exclude_max` は `Config::p_exclude_max`（デフォルト 1023）を渡す。
     /// `use_v6plus` は `Config::use_v6plus_static_rules` と同値とする。
     pub fn try_compute(
@@ -33,8 +34,19 @@ impl MapRule {
         p_exclude_max: u16,
         use_v6plus: bool,
     ) -> Result<MapeParams, MapEError> {
-        if ce_prefix_len < self.prefix6_len + self.ea_len {
+        if (ce_prefix_len as u16) < self.prefix6_len as u16 + self.ea_len as u16 {
             return Err(MapEError::InvalidCePrefix);
+        }
+        let PortParams {
+            psid_offset,
+            psid_len,
+            psid: assigned_psid,
+        } = self.port_params;
+        // キャッシュファイル由来のルールはパーサーの検証を経ていないため、ここでも確認する
+        if u16::from(psid_offset) + u16::from(psid_len) >= 16 {
+            return Err(MapEError::InvalidConfig(format!(
+                "psid_offset + psid_len must be < 16 (got {psid_offset} + {psid_len})"
+            )));
         }
 
         let ce_prefix_bits = u128::from_be_bytes(ce_prefix.octets());
@@ -42,22 +54,18 @@ impl MapRule {
 
         let ea_bits = calc::extract_ea_bits(ce_prefix_bits, self.prefix6_len, self.ea_len);
 
-        let ipv4_addr = calc::derive_ipv4_addr(
-            ea_bits,
-            self.ipv4_prefix,
-            self.prefix4_len,
-            self.port_params.psid_len,
-        );
+        let ipv4_addr =
+            calc::derive_ipv4_addr(ea_bits, self.ipv4_prefix, self.prefix4_len, psid_len);
 
         // EA-bits が PSID を含む（ea_len が IPv4 サフィックス長より長い）場合は EA-bits から導出する。
         // PORTPARAMS の PSID 欄は、EA-bits に PSID が含まれない場合にだけ使う。
         // DHCPv6 では EA-bits から導出させる場合も PSID 欄は 0 で届くため、優先すると PSID が 0 になる。
-        let derived_psid = calc::derive_psid(ea_bits, self.port_params.psid_len);
+        let derived_psid = calc::derive_psid(ea_bits, psid_len);
         let ipv4_suffix_len = 32 - self.prefix4_len.min(32);
         let psid = if self.ea_len > ipv4_suffix_len {
             derived_psid
         } else {
-            self.port_params.psid.unwrap_or(derived_psid)
+            assigned_psid.unwrap_or(derived_psid)
         };
 
         let ce_ipv6_addr = if use_v6plus {
@@ -68,7 +76,7 @@ impl MapRule {
                 self.ea_len,
                 ipv4_addr,
                 psid,
-                self.port_params.psid_len,
+                psid_len,
             )
         } else {
             calc::build_ce_ipv6_rfc(
@@ -78,52 +86,30 @@ impl MapRule {
                 self.ea_len,
                 ipv4_addr,
                 psid,
-                self.port_params.psid_len,
+                psid_len,
             )
         };
 
-        let a_min = port_set::calc_a_min(
-            self.port_params.psid_offset,
-            self.port_params.psid_len,
-            p_exclude_max,
-        );
-        let port_ranges = port_set::calc_port_ranges(
-            self.port_params.psid_offset,
-            self.port_params.psid_len,
-            psid,
-            a_min,
-        );
-        let (port_start, port_end) = port_set::calc_continuous_range(
-            self.port_params.psid_offset,
-            self.port_params.psid_len,
-            psid,
-            a_min,
-        );
-
-        let mut port_params = self.port_params.clone();
-        port_params.psid = Some(psid);
+        let a_min = port_set::calc_a_min(psid_offset, psid_len, p_exclude_max);
+        // R = a_min..2^psid_offset-1 が空なら使えるポートがない
+        if psid_offset > 0 && u32::from(a_min) >= 1u32 << psid_offset {
+            return Err(MapEError::EmptyPortRanges);
+        }
+        let (port_start, port_end) =
+            port_set::calc_continuous_range(psid_offset, psid_len, psid, a_min);
 
         Ok(MapeParams {
             ipv4_addr,
             ce_ipv6_addr,
             br_ipv6_addr: self.br_addr,
+            psid_offset,
+            psid_len,
             psid,
-            port_params,
-            port_ranges,
             port_start,
             port_end,
-            is_fmr: self.is_fmr,
-            fmr_ipv4_prefix: {
-                // ホストビットをクリアして正規化されたネットワークアドレスを生成する
-                let addr_u32 = u32::from(self.ipv4_prefix);
-                let mask = if self.prefix4_len == 0 {
-                    0u32
-                } else {
-                    !0u32 << (32 - self.prefix4_len as u32)
-                };
-                Ipv4Addr::from(addr_u32 & mask)
-            },
-            fmr_prefix4_len: self.prefix4_len,
+            fmr: self
+                .is_fmr
+                .then(|| Ipv4Prefix::new(self.ipv4_prefix, self.prefix4_len)),
         })
     }
 }
@@ -141,26 +127,46 @@ pub struct PortParams {
     pub psid: Option<u16>,
 }
 
+/// IPv4 プレフィックス（ホストビットは常に 0）
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Ipv4Prefix {
+    pub addr: Ipv4Addr,
+    pub len: u8,
+}
+
+impl Ipv4Prefix {
+    /// ホストビットをクリアしてプレフィックスを作る（`len` は 32 で頭打ち）
+    pub fn new(addr: Ipv4Addr, len: u8) -> Self {
+        let len = len.min(32);
+        let mask = u32::MAX.checked_shl(32 - len as u32).unwrap_or(0);
+        Self {
+            addr: Ipv4Addr::from(u32::from(addr) & mask),
+            len,
+        }
+    }
+}
+
 /// CE（Customer Edge）に対して計算された MAP-E パラメータ一式。
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct MapeParams {
-    pub ipv4_addr: Ipv4Addr,    // CE の IPv4 アドレス
-    pub ce_ipv6_addr: Ipv6Addr, // CE の IPv6 アドレス（トンネル local）
-    pub br_ipv6_addr: Ipv6Addr, // BR の IPv6 アドレス（トンネル remote）
-    /// PSID 値。`try_compute` が設定する解決済みの値。
-    /// `port_params.psid` が `Some` の場合はその値をそのまま使用し、
-    /// `None` の場合は EA-bits から算出した値が格納される。
+    /// CE の IPv4 アドレス
+    pub ipv4_addr: Ipv4Addr,
+    /// CE の IPv6 アドレス（トンネル local）
+    pub ce_ipv6_addr: Ipv6Addr,
+    /// BR の IPv6 アドレス（トンネル remote）
+    pub br_ipv6_addr: Ipv6Addr,
+    /// a: PSID offset
+    pub psid_offset: u8,
+    /// k: PSID length
+    pub psid_len: u8,
+    /// この CE の PSID（EA-bits または OPTION_S46_PORTPARAMS から解決済みの値）
     pub psid: u16,
-    pub port_params: PortParams,
-    pub port_ranges: Vec<(u16, u16)>, // 利用可能ポートレンジ一覧（MAP-E ポート集合 S）
-    pub port_start: u16,              // nftables SNAT 用連続レンジ開始（ポート集合 C の先頭）
-    pub port_end: u16,                // nftables SNAT 用連続レンジ終了（ポート集合 C の末尾）
-    /// マッチした `MapRule::is_fmr` の値。`try_compute` が `self.is_fmr` をそのままコピーする。
-    pub is_fmr: bool,
-    /// マッチした `MapRule::ipv4_prefix`。FMR ルート設定時（`is_fmr == true`）に使用する。
-    pub fmr_ipv4_prefix: Ipv4Addr,
-    /// マッチした `MapRule::prefix4_len`。FMR ルート設定時（`is_fmr == true`）に使用する。
-    pub fmr_prefix4_len: u8,
+    /// nftables SNAT 用連続レンジ開始（ポート集合 C の先頭）
+    pub port_start: u16,
+    /// nftables SNAT 用連続レンジ終了（ポート集合 C の末尾）
+    pub port_end: u16,
+    /// FMR のとき、トンネルへ向ける IPv4 プレフィックス（マッチした MAP Rule のもの）
+    pub fmr: Option<Ipv4Prefix>,
 }
 
 impl MapeParams {
@@ -185,24 +191,18 @@ impl MapeParams {
             ipv4_addr,
             ce_ipv6_addr: calc::build_ce_ipv6_from_iid(ce_prefix_bits, interface_id),
             br_ipv6_addr: br_addr,
+            psid_offset: 0,
+            psid_len: 0,
             psid: 0,
-            port_params: PortParams {
-                psid_offset: 0,
-                psid_len: 0,
-                psid: Some(0),
-            },
-            port_ranges: vec![(0, u16::MAX)],
             port_start: 0,
             port_end: u16::MAX,
-            is_fmr: false,
-            fmr_ipv4_prefix: Ipv4Addr::UNSPECIFIED,
-            fmr_prefix4_len: 0,
+            fmr: None,
         })
     }
 
     /// ポート制限がない（固定 IP）パラメータかどうか
     pub fn is_unrestricted(&self) -> bool {
-        self.port_params.psid_len == 0
+        self.psid_len == 0
     }
 }
 
@@ -232,10 +232,89 @@ mod tests {
             p.br_ipv6_addr,
             "2001:db8:ffff::65".parse::<Ipv6Addr>().unwrap()
         );
-        assert_eq!(p.port_params.psid_offset, 0);
+        assert_eq!(p.psid_offset, 0);
         assert!(p.is_unrestricted());
-        assert!(!p.port_ranges.is_empty());
-        assert!(!p.is_fmr);
+        assert_eq!((p.port_start, p.port_end), (0, u16::MAX));
+        assert!(p.fmr.is_none());
+    }
+
+    fn v6plus_rule(is_fmr: bool) -> MapRule {
+        MapRule {
+            ipv4_prefix: Ipv4Addr::new(106, 73, 0, 0),
+            prefix4_len: 15,
+            ipv6_prefix: "2404:9200:225:100::".parse().unwrap(),
+            prefix6_len: 64,
+            ea_len: 16,
+            port_params: PortParams {
+                psid_offset: 4,
+                psid_len: 8,
+                psid: None,
+            },
+            br_addr: "2404:9200:225:100::64".parse().unwrap(),
+            is_fmr,
+        }
+    }
+
+    fn ce_prefix() -> Ipv6Addr {
+        "2404:9200:225:105::".parse().unwrap()
+    }
+
+    #[test]
+    fn test_try_compute_resolves_psid_and_ports() {
+        let p = v6plus_rule(false)
+            .try_compute(ce_prefix(), 80, 1023, false)
+            .unwrap();
+        assert_eq!((p.psid_offset, p.psid_len), (4, 8));
+        assert_eq!((p.port_start, p.port_end), (32784, 33023));
+        assert!(p.fmr.is_none());
+    }
+
+    #[test]
+    fn test_try_compute_fmr_prefix_is_normalized() {
+        let mut rule = v6plus_rule(true);
+        rule.ipv4_prefix = Ipv4Addr::new(106, 73, 12, 34);
+        let p = rule.try_compute(ce_prefix(), 80, 1023, false).unwrap();
+        assert_eq!(
+            p.fmr,
+            Some(Ipv4Prefix {
+                addr: Ipv4Addr::new(106, 72, 0, 0),
+                len: 15
+            })
+        );
+    }
+
+    #[test]
+    fn test_try_compute_empty_port_ranges() {
+        // p_exclude_max=65535 → a_min=16 > R の最大値 15
+        let r = v6plus_rule(false).try_compute(ce_prefix(), 80, u16::MAX, false);
+        assert!(matches!(r, Err(MapEError::EmptyPortRanges)));
+    }
+
+    #[test]
+    fn test_try_compute_rejects_invalid_psid_params() {
+        let mut rule = v6plus_rule(false);
+        rule.port_params.psid_offset = 8;
+        let r = rule.try_compute(ce_prefix(), 80, 1023, false);
+        assert!(matches!(r, Err(MapEError::InvalidConfig(_))));
+    }
+
+    #[test]
+    fn test_try_compute_prefix_len_sum_does_not_overflow() {
+        let mut rule = v6plus_rule(false);
+        rule.ea_len = 200;
+        let r = rule.try_compute(ce_prefix(), 128, 1023, false);
+        assert!(matches!(r, Err(MapEError::InvalidCePrefix)));
+    }
+
+    #[test]
+    fn test_ipv4_prefix_new() {
+        let p = Ipv4Prefix::new(Ipv4Addr::new(192, 0, 2, 255), 24);
+        assert_eq!(p.addr, Ipv4Addr::new(192, 0, 2, 0));
+        assert_eq!(
+            Ipv4Prefix::new(Ipv4Addr::new(1, 2, 3, 4), 0).addr,
+            Ipv4Addr::UNSPECIFIED
+        );
+        assert_eq!(Ipv4Prefix::new(Ipv4Addr::new(1, 2, 3, 4), 40).len, 32);
     }
 
     #[test]

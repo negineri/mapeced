@@ -271,7 +271,7 @@ fn compute_params(
         config.ce_calc.use_v6plus(),
     );
     if params.is_none() {
-        warn!("no MAP rule matches the IA_PD prefix {ce_prefix}/{ce_prefix_len}");
+        warn!("no usable MAP rule for the IA_PD prefix {ce_prefix}/{ce_prefix_len}");
     }
     params
 }
@@ -301,8 +301,12 @@ fn select_and_compute(
     candidates.sort_by_key(|r| std::cmp::Reverse(r.prefix6_len));
 
     for rule in candidates {
-        if let Ok(params) = rule.try_compute(ce_prefix, ce_prefix_len, p_exclude_max, use_v6plus) {
-            return Some(params);
+        match rule.try_compute(ce_prefix, ce_prefix_len, p_exclude_max, use_v6plus) {
+            Ok(params) => return Some(params),
+            Err(e) => debug!(
+                "MAP rule {}/{} cannot be used: {e}",
+                rule.ipv6_prefix, rule.prefix6_len
+            ),
         }
     }
     None

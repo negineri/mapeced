@@ -148,8 +148,7 @@ fn dhcp_e2e_03_parse_to_try_compute() {
         params.ce_ipv6_addr,
         "2404:9200:225:100:0:6a49::".parse::<Ipv6Addr>().unwrap()
     );
-    // ポートレンジが空でないことを確認
-    assert!(!params.port_ranges.is_empty());
+    // SNAT 用ポートレンジが正しい順序であることを確認
     assert!(params.port_start <= params.port_end);
 }
 

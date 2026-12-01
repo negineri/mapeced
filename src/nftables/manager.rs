@@ -239,8 +239,8 @@ struct PortLayout {
 
 impl PortLayout {
     fn new(params: &MapeParams) -> Self {
-        let a = params.port_params.psid_offset as u32;
-        let k = params.port_params.psid_len as u32;
+        let a = params.psid_offset as u32;
+        let k = params.psid_len as u32;
         let m = 16 - a - k;
         Self {
             m,
@@ -284,7 +284,7 @@ impl TcManager {
     /// tc 設定全体を適用する（qdisc + filter + pedit）。
     /// `psid_offset == 0` の場合は何もしない。
     pub async fn apply(&self, params: &MapeParams, tunnel_iface: &str) -> Result<(), MapEError> {
-        if params.port_params.psid_offset == 0 {
+        if params.psid_offset == 0 {
             return Ok(());
         }
 
@@ -349,7 +349,7 @@ impl TcManager {
     /// | ICMP identifier | `offset 24` (= nexthdr+4) |
     /// | ICMP error inner src port | `offset 48` (= nexthdr+28) |
     pub fn generate_tc_commands(params: &MapeParams, tunnel_iface: &str) -> Vec<TcCommand> {
-        if params.port_params.psid_offset == 0 {
+        if params.psid_offset == 0 {
             return vec![];
         }
 
@@ -523,7 +523,7 @@ mod tests {
     use std::net::{Ipv4Addr, Ipv6Addr};
 
     use super::*;
-    use crate::map::rule::{MapeParams, PortParams};
+    use crate::map::rule::MapeParams;
 
     #[test]
     fn test_is_table_missing() {
@@ -545,25 +545,16 @@ mod tests {
         let num_blocks = 16u32 - a_min as u32;
         let port_end = (port_start as u32 + num_blocks * 16 - 1) as u16;
 
-        // port_ranges は省略（テストでは使用しない）
-        let port_ranges = vec![];
-
         MapeParams {
             ipv4_addr: Ipv4Addr::new(192, 0, 2, 1),
             ce_ipv6_addr: Ipv6Addr::UNSPECIFIED,
             br_ipv6_addr: Ipv6Addr::UNSPECIFIED,
+            psid_offset: 4,
+            psid_len: 8,
             psid,
-            port_params: PortParams {
-                psid_offset: 4,
-                psid_len: 8,
-                psid: Some(psid),
-            },
-            port_ranges,
             port_start,
             port_end,
-            is_fmr: false,
-            fmr_ipv4_prefix: Ipv4Addr::UNSPECIFIED,
-            fmr_prefix4_len: 0,
+            fmr: None,
         }
     }
 
@@ -572,18 +563,12 @@ mod tests {
             ipv4_addr: Ipv4Addr::new(192, 0, 2, 1),
             ce_ipv6_addr: Ipv6Addr::UNSPECIFIED,
             br_ipv6_addr: Ipv6Addr::UNSPECIFIED,
+            psid_offset: 0,
+            psid_len: 8,
             psid: 5,
-            port_params: PortParams {
-                psid_offset: 0,
-                psid_len: 8,
-                psid: Some(5),
-            },
-            port_ranges: vec![],
             port_start: 1280,
             port_end: 1535,
-            is_fmr: false,
-            fmr_ipv4_prefix: Ipv4Addr::UNSPECIFIED,
-            fmr_prefix4_len: 0,
+            fmr: None,
         }
     }
 

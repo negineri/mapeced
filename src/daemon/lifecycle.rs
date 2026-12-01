@@ -17,8 +17,6 @@ pub async fn apply(
     nft: &NftManager,
     tc: &TcManager,
 ) -> Result<(), MapEError> {
-    ensure_port_ranges(&new_params)?;
-
     // トンネル作成（既存があれば削除して再作成）
     let tunnel_ifindex = tunnel::ensure_tunnel(
         rtnetlink,
@@ -88,8 +86,6 @@ pub async fn update(
         }
         ParamsDiff::CeIpv6Changed => {
             // IPv4・PSID・ポートセットも連動して変わるため、全撤去して再適用する。
-            // 撤去前に検証し、適用できないパラメータで既存設定を消さないようにする。
-            ensure_port_ranges(&new_params)?;
             cleanup(state, config, rtnetlink, nft, tc).await?;
             apply(state, new_params, config, rtnetlink, nft, tc).await?;
             info!("MAP-E configuration updated (CE IPv6 changed)");
@@ -128,44 +124,24 @@ pub async fn cleanup(
     Ok(())
 }
 
-/// ポートレンジが空のパラメータは適用しない（EmptyPortRanges ガード）
-fn ensure_port_ranges(params: &MapeParams) -> Result<(), MapEError> {
-    if params.port_ranges.is_empty() {
-        return Err(MapEError::EmptyPortRanges);
-    }
-    Ok(())
-}
-
-/// FMR ルートを追加する（`is_fmr` でなければ何もしない）
+/// FMR ルートを追加する（FMR でなければ何もしない）
 async fn add_fmr_route(
     rtnetlink: &rtnetlink::Handle,
     params: &MapeParams,
     tunnel_ifindex: u32,
 ) -> Result<(), MapEError> {
-    if !params.is_fmr {
+    let Some(fmr) = params.fmr else {
         return Ok(());
-    }
-    route::add_fmr_route(
-        rtnetlink,
-        params.fmr_ipv4_prefix,
-        params.fmr_prefix4_len,
-        tunnel_ifindex,
-    )
-    .await
+    };
+    route::add_fmr_route(rtnetlink, fmr.addr, fmr.len, tunnel_ifindex).await
 }
 
-/// FMR ルートを削除する（`is_fmr` でなければ何もしない。失敗は無視）
+/// FMR ルートを削除する（FMR でなければ何もしない。失敗は無視）
 async fn del_fmr_route(rtnetlink: &rtnetlink::Handle, params: &MapeParams, tunnel_ifindex: u32) {
-    if !params.is_fmr {
+    let Some(fmr) = params.fmr else {
         return;
-    }
-    let _ = route::del_fmr_route(
-        rtnetlink,
-        params.fmr_ipv4_prefix,
-        params.fmr_prefix4_len,
-        tunnel_ifindex,
-    )
-    .await;
+    };
+    let _ = route::del_fmr_route(rtnetlink, fmr.addr, fmr.len, tunnel_ifindex).await;
 }
 
 /// 起動時クリーンアップ: 既存の MAP-E 由来設定を削除する
@@ -196,7 +172,7 @@ pub async fn startup_cleanup(
 pub enum ParamsDiff {
     /// 変化なし
     NoChange,
-    /// FMR フラグのみ変化（CE IPv6・BR は変化なし）
+    /// FMR ルートのみ変化（CE IPv6・BR は変化なし）
     FmrChanged,
     /// BR アドレスのみ変化（CE IPv6 は変化なし）
     BrChanged,
@@ -210,7 +186,7 @@ pub fn params_diff(old: &MapeParams, new: &MapeParams) -> ParamsDiff {
         ParamsDiff::CeIpv6Changed
     } else if old.br_ipv6_addr != new.br_ipv6_addr {
         ParamsDiff::BrChanged
-    } else if old.is_fmr != new.is_fmr {
+    } else if old.fmr != new.fmr {
         ParamsDiff::FmrChanged
     } else {
         ParamsDiff::NoChange
@@ -221,7 +197,7 @@ pub fn params_diff(old: &MapeParams, new: &MapeParams) -> ParamsDiff {
 mod tests {
     use std::net::{Ipv4Addr, Ipv6Addr};
 
-    use crate::map::rule::{MapeParams, PortParams};
+    use crate::map::rule::{Ipv4Prefix, MapeParams};
 
     use super::{ParamsDiff, params_diff};
 
@@ -230,18 +206,12 @@ mod tests {
             ipv4_addr: Ipv4Addr::new(192, 0, 2, 1),
             ce_ipv6_addr: ce_ipv6,
             br_ipv6_addr: br_ipv6,
+            psid_offset: 4,
+            psid_len: 8,
             psid: 5,
-            port_params: PortParams {
-                psid_offset: 4,
-                psid_len: 8,
-                psid: Some(5),
-            },
-            port_ranges: vec![(32784, 32799)],
             port_start: 32784,
             port_end: 33023,
-            is_fmr: false,
-            fmr_ipv4_prefix: Ipv4Addr::UNSPECIFIED,
-            fmr_prefix4_len: 0,
+            fmr: None,
         }
     }
 
@@ -292,7 +262,19 @@ mod tests {
         let br = "2001:db8::2".parse::<Ipv6Addr>().unwrap();
         let old = make_params(ce, br);
         let mut new = make_params(ce, br);
-        new.is_fmr = true;
+        new.fmr = Some(Ipv4Prefix::new(Ipv4Addr::new(106, 72, 0, 0), 15));
+        assert_eq!(params_diff(&old, &new), ParamsDiff::FmrChanged);
+    }
+
+    #[test]
+    fn test_params_diff_fmr_prefix_changed() {
+        // FMR のままでもプレフィックスが変わればルートを張り替える
+        let ce = "2001:db8::1".parse::<Ipv6Addr>().unwrap();
+        let br = "2001:db8::2".parse::<Ipv6Addr>().unwrap();
+        let mut old = make_params(ce, br);
+        old.fmr = Some(Ipv4Prefix::new(Ipv4Addr::new(106, 72, 0, 0), 15));
+        let mut new = make_params(ce, br);
+        new.fmr = Some(Ipv4Prefix::new(Ipv4Addr::new(14, 8, 0, 0), 15));
         assert_eq!(params_diff(&old, &new), ParamsDiff::FmrChanged);
     }
 
@@ -303,7 +285,7 @@ mod tests {
         let br = "2001:db8::2".parse::<Ipv6Addr>().unwrap();
         let old = make_params(ce_old, br);
         let mut new = make_params(ce_new, br);
-        new.is_fmr = true;
+        new.fmr = Some(Ipv4Prefix::new(Ipv4Addr::new(106, 72, 0, 0), 15));
         // CE IPv6 変化が最優先
         assert_eq!(params_diff(&old, &new), ParamsDiff::CeIpv6Changed);
     }

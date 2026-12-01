@@ -17,7 +17,7 @@ pub enum MapEError {
     #[error("OPTION_S46_BR is missing")]
     MissingBrAddress,
 
-    /// calc_port_ranges の結果が空（nftables 適用ガード）
+    /// p_exclude_max を除くと使えるポートが残らない
     #[error("port ranges are empty")]
     EmptyPortRanges,
 

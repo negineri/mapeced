@@ -130,16 +130,10 @@ async fn assert_fully_applied(
         default_route_exists(handle, tunnel_ifindex).await,
         "default route should exist via tunnel"
     );
-    // FMR ルート（is_fmr の場合のみ）
-    if params.is_fmr {
+    // FMR ルート（FMR の場合のみ）
+    if let Some(fmr) = params.fmr {
         assert!(
-            fmr_route_exists(
-                handle,
-                params.fmr_ipv4_prefix,
-                params.fmr_prefix4_len,
-                tunnel_ifindex
-            )
-            .await,
+            fmr_route_exists(handle, fmr.addr, fmr.len, tunnel_ifindex).await,
             "FMR route should exist"
         );
     }
@@ -384,8 +378,8 @@ async fn lc_06_update_fmr_none_to_some() {
 
     // FMR ありのパラメータで update
     let params_with_fmr = fmr_params(); // is_fmr=true, same CE IPv6 (PSID=5)
-    let fmr_prefix = params_with_fmr.fmr_ipv4_prefix;
-    let fmr_len = params_with_fmr.fmr_prefix4_len;
+    let fmr = params_with_fmr.fmr.expect("fmr_params should have FMR");
+    let (fmr_prefix, fmr_len) = (fmr.addr, fmr.len);
 
     update(&mut state, params_with_fmr, &config, &handle, &nft, &tc)
         .await
@@ -411,8 +405,8 @@ async fn lc_07_update_fmr_some_to_none() {
     let tc = TcManager;
 
     let params_with_fmr = fmr_params(); // is_fmr=true
-    let fmr_prefix = params_with_fmr.fmr_ipv4_prefix;
-    let fmr_len = params_with_fmr.fmr_prefix4_len;
+    let fmr = params_with_fmr.fmr.expect("fmr_params should have FMR");
+    let (fmr_prefix, fmr_len) = (fmr.addr, fmr.len);
 
     let mut state = DaemonState {
         params: None,
