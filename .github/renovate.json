@@ -36,6 +36,13 @@
   },
   "packageRules": [
     {
+      "description": "GitHub Actions はサプライチェーン対策としてリリース後 7 日間待機する",
+      "matchManagers": [
+        "github-actions"
+      ],
+      "minimumReleaseAge": "7 days"
+    },
+    {
       "description": "GitHub Actions の non-major / digest 更新をグループ化して自動マージ",
       "matchManagers": [
         "github-actions"

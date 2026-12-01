@@ -13,9 +13,13 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  tag-release:
+  detect:
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 5
+    outputs:
+      is_release_pr: ${{ steps.detect.outputs.is_release_pr }}
+      head_ref: ${{ steps.detect.outputs.head_ref }}
+      pr_author: ${{ steps.detect.outputs.pr_author }}
     steps:
       - name: Detect merged release PR
         id: detect
@@ -39,9 +43,15 @@ jobs:
             echo "pr_author=${PR_AUTHOR}"
           } >> "${GITHUB_OUTPUT}"
 
+  tag-release:
+    needs: detect
+    if: needs.detect.outputs.is_release_pr == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment: renovate
+    steps:
       - name: Generate GitHub App token
         id: app-token
-        if: steps.detect.outputs.is_release_pr == 'true'
         uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
           client-id: ${{ secrets.RENOVATE_APP_CLIENT_ID }}
@@ -51,9 +61,8 @@ jobs:
 
       - name: Verify release PR author
         id: verify
-        if: steps.detect.outputs.is_release_pr == 'true'
         env:
-          PR_AUTHOR: ${{ steps.detect.outputs.pr_author }}
+          PR_AUTHOR: ${{ needs.detect.outputs.pr_author }}
           APP_SLUG: ${{ steps.app-token.outputs.app-slug }}
         run: |
           EXPECTED_BOT="${APP_SLUG}[bot]"
@@ -80,7 +89,7 @@ jobs:
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
           APP_SLUG: ${{ steps.app-token.outputs.app-slug }}
-          HEAD_REF: ${{ steps.detect.outputs.head_ref }}
+          HEAD_REF: ${{ needs.detect.outputs.head_ref }}
         run: |
           if [[ ! "${HEAD_REF}" =~ ^release/(v[0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
             echo "::error::Invalid release branch name: ${HEAD_REF}"
