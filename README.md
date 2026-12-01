@@ -1,7 +1,7 @@
 # mapeced
 
 [![CI](https://github.com/negineri/mapeced/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/negineri/mapeced/actions/workflows/ci.yml)
-[![Release](https://github.com/negineri/mapeced/actions/workflows/release.yml/badge.svg)](https://github.com/negineri/mapeced/actions/workflows/release.yml)
+[![Release](https://github.com/negineri/mapeced/actions/workflows/release.yml/badge.svg?event=push)](https://github.com/negineri/mapeced/actions/workflows/release.yml)
 
 MAP-E (Mapping of Address and Port with Encapsulation) クライアントデーモン。
 
