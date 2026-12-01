@@ -11,17 +11,12 @@
         "id": 1,
         "subnet": "2001:db8:ffff:1::/64",
         "interface": "wan0",
-        "option-data": [
-          { "name": "s46-cont-mape", "always-send": true },
-          { "space": "s46-cont-mape-options", "name": "s46-rule", "data": "${MAPE_RULE}" },
-          { "space": "s46-rule-options", "name": "s46-portparams", "data": "${MAPE_PORTPARAMS}" },
-          { "space": "s46-cont-mape-options", "name": "s46-br", "data": "${BR_MAPE}" }
-        ],
+        "option-data": [ ${KEA_OPTION_DATA} ],
         "pd-pools": [
           {
-            "prefix": "${PD_PREFIX}",
-            "prefix-len": ${PD_LEN},
-            "delegated-len": ${PD_LEN}
+            "prefix": "${KEA_PD_PREFIX}",
+            "prefix-len": ${KEA_PD_LEN},
+            "delegated-len": ${KEA_PD_LEN}
           }
         ]
       }

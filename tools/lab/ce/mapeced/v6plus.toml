@@ -1,3 +1,4 @@
+# lab-mode: v6plus
 upstream_interface = "eth0"
 tunnel_interface   = "mape0"
 static_rule        = true
