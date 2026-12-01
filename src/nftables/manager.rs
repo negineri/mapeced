@@ -77,6 +77,11 @@ impl NftManager {
     pub fn generate_ruleset(&self, params: &MapeParams, tunnel_iface: &str) -> String {
         let ce_ipv4 = params.ipv4_addr;
         let table = TABLE_NAME;
+        let (tcp, udp, icmp) = (
+            mark::EGRESS_TCP,
+            mark::EGRESS_UDP,
+            mark::EGRESS_ICMP_ECHO_REQUEST,
+        );
         // 固定 IP（ポート制限なし）では送信元ポートをできるだけ保つためポート範囲を付けない
         let snat_to = if params.is_unrestricted() {
             format!("{ce_ipv4}")
@@ -93,9 +98,9 @@ impl NftManager {
             \t}}\n\
             \tchain {table}-mark {{\n\
             \t\ttype filter hook postrouting priority filter - 5; policy accept;\n\
-            \t\toifname \"{tunnel_iface}\" meta l4proto tcp mark set mark & 0xffffff00 | 0x54 counter\n\
-            \t\toifname \"{tunnel_iface}\" meta l4proto udp mark set mark & 0xffffff00 | 0x55 counter\n\
-            \t\toifname \"{tunnel_iface}\" ip protocol icmp icmp type {{ echo-request }} mark set mark & 0xffffff00 | 0x59 counter\n\
+            \t\toifname \"{tunnel_iface}\" meta l4proto tcp mark set mark & 0xffffff00 | {tcp:#04x} counter\n\
+            \t\toifname \"{tunnel_iface}\" meta l4proto udp mark set mark & 0xffffff00 | {udp:#04x} counter\n\
+            \t\toifname \"{tunnel_iface}\" ip protocol icmp icmp type {{ echo-request }} mark set mark & 0xffffff00 | {icmp:#04x} counter\n\
             \t}}\n\
             \tchain {table}-snat {{\n\
             \t\ttype nat hook postrouting priority srcnat - 5; policy accept;\n\
@@ -125,6 +130,154 @@ impl NftManager {
     }
 }
 
+/// nftables と tc で共有するパケットマーク（fwmark の下位 8 ビット）
+///
+/// egress は nftables の `mapeced-mark` チェインで、ingress は tc の `skbedit` で付与する。
+/// TCP と UDP は最下位ビットだけが異なるため、[`TCP_UDP_MASK`] で両方にマッチできる。
+pub mod mark {
+    /// egress TCP（C 空間 → S 空間変換対象）
+    pub const EGRESS_TCP: u32 = 0x54;
+    /// egress UDP（C 空間 → S 空間変換対象）
+    pub const EGRESS_UDP: u32 = 0x55;
+    /// egress ICMP echo request
+    pub const EGRESS_ICMP_ECHO_REQUEST: u32 = 0x59;
+    /// ingress TCP（S 空間 → C 空間変換対象）
+    pub const INGRESS_TCP: u32 = 0x64;
+    /// ingress UDP（S 空間 → C 空間変換対象）
+    pub const INGRESS_UDP: u32 = 0x65;
+    /// ingress ICMP echo reply
+    pub const INGRESS_ICMP_ECHO_REPLY: u32 = 0x69;
+    /// ingress ICMP destination unreachable（type 3）
+    pub const INGRESS_ICMP_DEST_UNREACH: u32 = 0x79;
+    /// ingress ICMP time exceeded（type 11）
+    pub const INGRESS_ICMP_TIME_EXCEEDED: u32 = 0x89;
+
+    /// TCP / UDP のマークを 1 つのフィルタでまとめてマッチするマスク
+    pub const TCP_UDP_MASK: u32 = 0xfe;
+    /// 1 種類のマークだけにマッチするマスク
+    pub const EXACT_MASK: u32 = 0xff;
+
+    const _: () = assert!(EGRESS_TCP & TCP_UDP_MASK == EGRESS_UDP & TCP_UDP_MASK);
+    const _: () = assert!(INGRESS_TCP & TCP_UDP_MASK == INGRESS_UDP & TCP_UDP_MASK);
+}
+
+/// tc フィルタの方向
+#[derive(Clone, Copy)]
+enum Direction {
+    Egress,
+    Ingress,
+}
+
+impl Direction {
+    fn as_str(self) -> &'static str {
+        match self {
+            Direction::Egress => "egress",
+            Direction::Ingress => "ingress",
+        }
+    }
+}
+
+/// 1 本の tc コマンド（`tc` に渡す引数リスト）
+///
+/// インターフェース名は 1 つの引数として保持するため、空白で分割して壊れることはない。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TcCommand {
+    args: Vec<String>,
+}
+
+impl TcCommand {
+    /// `tc qdisc add dev <iface> clsact`
+    fn add_clsact(iface: &str) -> Self {
+        Self {
+            args: ["qdisc", "add", "dev", iface, "clsact"]
+                .map(String::from)
+                .to_vec(),
+        }
+    }
+
+    /// `tc filter add dev <iface> <direction> <spec...>`
+    ///
+    /// `spec` は数値とキーワードだけからなるフィルタ定義で、空白区切りで引数に分割する。
+    fn filter(iface: &str, direction: Direction, spec: &str) -> Self {
+        let mut args: Vec<String> = ["filter", "add", "dev", iface, direction.as_str()]
+            .map(String::from)
+            .to_vec();
+        args.extend(spec.split_whitespace().map(String::from));
+        Self { args }
+    }
+
+    /// `tc` に渡す引数（プログラム名を含まない）
+    pub fn args(&self) -> &[String] {
+        &self.args
+    }
+}
+
+impl fmt::Display for TcCommand {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "tc {}", self.args.join(" "))
+    }
+}
+
+/// ポートフィールド 16 ビットのビット配置
+///
+/// MAP-E のポート（S 空間）は上位から `A`（R ビット, a 個）・PSID（k ビット）・`M`（m ビット）
+/// の順に並ぶ。nftables が SNAT に使う連続レンジ（C 空間）では、R ビットが PSID の位置
+/// （bits[m+a-1:m]）に寄せられ、bit15 が常に立つ。
+#[derive(Clone, Copy)]
+struct PortLayout {
+    /// m: suffix ビット数
+    m: u32,
+    /// a: R ビット数（= psid_offset）
+    a: u32,
+    /// k: PSID ビット数（= psid_len）
+    k: u32,
+    /// PSID をポートフィールドの位置に置いた値
+    psid_val: u32,
+    /// ポートフィールド上の PSID のマスク
+    psid_mask: u32,
+}
+
+impl PortLayout {
+    fn new(params: &MapeParams) -> Self {
+        let a = params.port_params.psid_offset as u32;
+        let k = params.port_params.psid_len as u32;
+        let m = 16 - a - k;
+        Self {
+            m,
+            a,
+            k,
+            psid_val: (params.psid as u32) << m,
+            psid_mask: ((1u32 << k) - 1) << m,
+        }
+    }
+
+    /// R ビット `j`（0 = 最下位）の C 空間・S 空間でのビット `(c_bit, s_bit)`
+    fn r_bit(&self, j: u32) -> (u32, u32) {
+        (1 << (self.m + j), 1 << (self.m + self.k + j))
+    }
+
+    /// C 空間における最上位 R ビット
+    fn top_c_bit(&self) -> u32 {
+        self.r_bit(self.a - 1).0
+    }
+
+    /// egress で C → S にコピーする R ビット（最上位を除く、下位から順）
+    fn egress_r_bits(&self) -> impl Iterator<Item = (u32, u32)> + '_ {
+        (0..self.a - 1).map(|j| self.r_bit(j))
+    }
+
+    /// ingress で S → C にコピーする R ビット（全ビット、上位から順）
+    fn ingress_r_bits(&self) -> impl Iterator<Item = (u32, u32)> + '_ {
+        (0..self.a).rev().map(|j| self.r_bit(j))
+    }
+}
+
+/// ingress で変換対象にする ICMP エラーメッセージ（type, mark）
+const ICMP_ERRORS: [(u8, u32); 2] = [
+    (3, mark::INGRESS_ICMP_DEST_UNREACH),
+    (11, mark::INGRESS_ICMP_TIME_EXCEEDED),
+];
+
 pub struct TcManager;
 
 impl TcManager {
@@ -139,12 +292,8 @@ impl TcManager {
         self.cleanup(tunnel_iface).await;
 
         for cmd in Self::generate_tc_commands(params, tunnel_iface) {
-            let mut parts = cmd.split_whitespace();
-            let Some(program) = parts.next() else {
-                continue;
-            };
-            let args: Vec<&str> = parts.collect();
-            run_cmd(program, &args, None)
+            let args: Vec<&str> = cmd.args().iter().map(String::as_str).collect();
+            run_cmd("tc", &args, None)
                 .await
                 .map_err(|e| MapEError::TcError(format!("[{cmd}]: {e}")))?;
         }
@@ -158,7 +307,7 @@ impl TcManager {
         let _ = run_cmd("tc", &["qdisc", "del", "dev", tunnel_iface, "clsact"], None).await;
     }
 
-    /// tc コマンド文字列列を生成する（副作用なし・テスト可能）。
+    /// tc コマンド列を生成する（副作用なし・テスト可能）。
     ///
     /// `psid_offset == 0` の場合は空ベクタを返す。
     ///
@@ -167,11 +316,14 @@ impl TcManager {
     /// nftables でマーク付け → tc fw handle / u32 フィルタでポート変換 → チェックサム更新
     /// の順で処理する。R ビット数 `a = psid_offset` に比例した固定ルール数（6a + 20）を生成する。
     ///
+    /// フィルタは優先度を指定せずに追加するため、カーネルは後から追加したものほど高い優先度を
+    /// 割り当てる。つまり**実行順は追加順の逆**になる。以下は実行順に記す。
+    ///
     /// ### egress (C 空間 → S 空間)
     ///
     /// ```text
-    /// u32 match mark 0x54/0xfe: R ビットを C 空間 bits[M+i] → S 空間 bits[M+psid_len+i] へコピー (a-1 個)
     /// u32 match mark 0x54/0xfe: 最上位 R ビット (top_c_bit) = 0 のとき bit15 をクリア
+    /// u32 match mark 0x54/0xfe: R ビットを C 空間 bits[M+i] → S 空間 bits[M+psid_len+i] へコピー (a-1 個)
     /// fw 0x54/0xfe: PSID をポートフィールドに挿入 (TCP + UDP 共通)
     /// fw 0x54/0xff: TCP チェックサム更新
     /// fw 0x55/0xff: UDP チェックサム更新
@@ -181,9 +333,9 @@ impl TcManager {
     ///
     /// ```text
     /// u32 match ip protocol + PSID: マーク付け (TCP=0x64, UDP=0x65, ICMP=0x69/0x79/0x89)
-    /// fw 0x64/0xfe: bit15 セット (C 空間ポートの最上位ビット確立、retain 0xf000)
-    /// u32 match mark 0x64/0xfe: R ビットを S 空間 bits[M+psid_len+i] → C 空間 bits[M+i] へコピー (a 個)
     /// u32 match mark 0x64/0xfe: PSID フィールドをゼロクリア
+    /// u32 match mark 0x64/0xfe: R ビットを S 空間 bits[M+psid_len+i] → C 空間 bits[M+i] へコピー (a 個)
+    /// fw 0x64/0xfe: bit15 セット (C 空間ポートの最上位ビット確立、retain 0xf000)
     /// fw 0x64/0xff: TCP チェックサム更新
     /// fw 0x65/0xff: UDP チェックサム更新
     /// ```
@@ -196,165 +348,174 @@ impl TcManager {
     /// | TCP/UDP dst port | `ip dport` |
     /// | ICMP identifier | `offset 24` (= nexthdr+4) |
     /// | ICMP error inner src port | `offset 48` (= nexthdr+28) |
-    pub fn generate_tc_commands(params: &MapeParams, tunnel_iface: &str) -> Vec<String> {
-        let psid_offset = params.port_params.psid_offset;
-        let psid_len = params.port_params.psid_len;
-        let psid = params.psid;
-
-        if psid_offset == 0 {
+    pub fn generate_tc_commands(params: &MapeParams, tunnel_iface: &str) -> Vec<TcCommand> {
+        if params.port_params.psid_offset == 0 {
             return vec![];
         }
 
-        let m = (16u8 - psid_offset - psid_len) as u32; // M: suffix ビット数
-        let a = psid_offset as u32; // A: R ビット数（= psid_offset）
+        let layout = PortLayout::new(params);
+        let mut cmds = vec![TcCommand::add_clsact(tunnel_iface)];
+        let mut egress =
+            |spec: String| cmds.push(TcCommand::filter(tunnel_iface, Direction::Egress, &spec));
+        egress_tcp_udp(&layout, &mut egress);
+        egress_icmp_echo_request(&layout, &mut egress);
 
-        // PSID フィールド: bits[M+psid_len-1:M]
-        let psid_val = (psid as u32) << m;
-        let psid_mask = ((1u32 << psid_len) - 1) << m;
-
-        // 最上位 R ビット（C 空間内）: bit(M+a-1)
-        let top_c_bit = 1u32 << (m + a - 1);
-
-        let mut cmds = Vec::new();
-
-        cmds.push(format!("tc qdisc add dev {tunnel_iface} clsact"));
-
-        // ── Egress TCP/UDP (C 空間 → S 空間) ──────────────────────────────────
-        // marks: TCP=0x54, UDP=0x55（fw handle 0x54/0xfe で両方にマッチ）
-
-        cmds.push(format!(
-            "tc filter add dev {tunnel_iface} egress handle 0x55/0xff fw action csum ip4h udp continue"
-        ));
-        cmds.push(format!(
-            "tc filter add dev {tunnel_iface} egress handle 0x54/0xff fw action csum ip4h tcp continue"
-        ));
-        cmds.push(format!(
-            "tc filter add dev {tunnel_iface} egress handle 0x54/0xfe fw action pedit pedit munge offset 20 u16 set 0x{psid_val:04x} retain 0x{psid_mask:04x} continue"
-        ));
-        for i in 0..a - 1 {
-            let c_bit = 1u32 << (m + i);
-            let s_bit = 1u32 << (m + psid_len as u32 + i);
-            cmds.push(format!(
-                "tc filter add dev {tunnel_iface} egress u32 match mark 0x54 0x000000fe \
-                match ip sport 0x{c_bit:04x} 0x{c_bit:04x} action pedit pedit munge offset 20 u16 set 0x{s_bit:04x} retain 0x{s_bit:04x} continue"
-            ));
-        }
-        cmds.push(format!(
-            "tc filter add dev {tunnel_iface} egress u32 match mark 0x54 0x000000fe \
-            match ip sport 0x0000 0x{top_c_bit:04x} action pedit pedit munge offset 20 u16 set 0x0000 retain 0x8000 continue"
-        ));
-
-        // ── Egress ICMP echo request (type 8) ──────────────────────────────────
-        // identifier フィールド: IP offset 24 (= nexthdr+4)  mark: 0x59
-
-        cmds.push(format!(
-            "tc filter add dev {tunnel_iface} egress u32 match mark 0x59 0x000000ff action pedit pedit munge offset 24 u16 set 0x{psid_val:04x} retain 0x{psid_mask:04x} pipe action csum ip4h icmp continue"
-        ));
-        for i in 0..a - 1 {
-            let c_bit = 1u32 << (m + i);
-            let s_bit = 1u32 << (m + psid_len as u32 + i);
-            cmds.push(format!(
-                "tc filter add dev {tunnel_iface} egress u32 match mark 0x59 0x000000ff \
-                match u16 0x{c_bit:04x} 0x{c_bit:04x} at 24 action pedit pedit munge offset 24 u16 set 0x{s_bit:04x} retain 0x{s_bit:04x} continue"
-            ));
-        }
-        cmds.push(format!(
-            "tc filter add dev {tunnel_iface} egress u32 match mark 0x59 0x000000ff \
-            match u16 0x0000 0x{top_c_bit:04x} at 24 action pedit pedit munge offset 24 u16 set 0x0000 retain 0x8000 continue"
-        ));
-
-        // ── Ingress TCP/UDP (S 空間 → C 空間) ─────────────────────────────────
-        // marks: TCP=0x64, UDP=0x65（fw handle 0x64/0xfe で両方にマッチ）
-
-        cmds.push(format!(
-            "tc filter add dev {tunnel_iface} ingress handle 0x65/0xff fw action csum ip4h udp continue"
-        ));
-        cmds.push(format!(
-            "tc filter add dev {tunnel_iface} ingress handle 0x64/0xff fw action csum ip4h tcp continue"
-        ));
-        cmds.push(format!(
-            "tc filter add dev {tunnel_iface} ingress handle 0x64/0xfe fw action pedit pedit munge offset 22 u16 set 0x8000 retain 0xf000 continue"
-        ));
-        for i in 0..a {
-            // 16 = psid_offset + psid_len + m
-            let s_bit = 1u32 << (16 - 1 - i);
-            let c_bit = 1u32 << (16 - 1 - (i + psid_len as u32));
-            cmds.push(format!(
-                "tc filter add dev {tunnel_iface} ingress u32 match mark 0x64 0x000000fe \
-                match ip dport 0x{s_bit:04x} 0x{s_bit:04x} action pedit pedit munge offset 22 u16 set 0x{c_bit:04x} retain 0x{c_bit:04x} continue"
-            ));
-        }
-        cmds.push(format!(
-            "tc filter add dev {tunnel_iface} ingress u32 match mark 0x64 0x000000fe \
-            action pedit pedit munge offset 22 u16 set 0 retain 0x{psid_mask:04x} continue"
-        ));
-        cmds.push(format!(
-            "tc filter add dev {tunnel_iface} ingress u32 match ip protocol 17 0xff \
-            match u16 0 1fff at 6 match ip dport 0x{psid_val:04x} 0x{psid_mask:04x} action skbedit mark 0x65/0xff continue"
-        ));
-        cmds.push(format!(
-            "tc filter add dev {tunnel_iface} ingress u32 match ip protocol 6 0xff \
-            match u16 0 1fff at 6 match ip dport 0x{psid_val:04x} 0x{psid_mask:04x} action skbedit mark 0x64/0xff continue"
-        ));
-
-        // ── Ingress ICMP echo reply (type 0) ────────────────────────────────────
-        // identifier: IP offset 24 (= nexthdr+4)  mark: 0x69
-
-        cmds.push(format!(
-            "tc filter add dev {tunnel_iface} ingress handle 0x69/0xff fw action pedit \
-            pedit munge offset 24 u16 set 0x8000 retain 0xf000 pipe action csum ip4h icmp continue"
-        ));
-        for i in 0..a {
-            // 16 = psid_offset + psid_len + m
-            let s_bit = 1u32 << (16 - 1 - i);
-            let c_bit = 1u32 << (16 - 1 - (i + psid_len as u32));
-            cmds.push(format!(
-                "tc filter add dev {tunnel_iface} ingress u32 match mark 0x69 0x000000ff \
-                match u16 0x{s_bit:04x} 0x{s_bit:04x} at 24 action pedit pedit munge offset 24 u16 set 0x{c_bit:04x} retain 0x{c_bit:04x} continue"
-            ));
-        }
-        cmds.push(format!(
-            "tc filter add dev {tunnel_iface} ingress u32 match mark 0x69 0x000000ff \
-            action pedit pedit munge offset 24 u16 set 0 retain 0x{psid_mask:04x} continue"
-        ));
-        cmds.push(format!(
-            "tc filter add dev {tunnel_iface} ingress u32 match ip protocol 1 0xff \
-            match ip icmp_type 0 0xff match ip ihl 0x5 0xf match u16 0 1fff at 6 match u16 0x{psid_val:04x} 0x{psid_mask:04x} at 24 action skbedit mark 0x69/0xff continue"
-        ));
-
-        // ── Ingress ICMP error messages ─────────────────────────────────────────
-        // inner src port: IP offset 48 (= nexthdr+28)
-        // marks: dest unreachable (type 3)=0x79, time exceeded (type 11)=0x89
-        for (icmp_type, mark) in [(3u8, 0x79u32), (11u8, 0x89u32)] {
-            cmds.push(format!(
-                "tc filter add dev {tunnel_iface} ingress handle 0x{mark:02x}/0xff fw \
-                action pedit pedit munge offset 48 u16 set 0x8000 retain 0xf000 pipe \
-                action csum ip4h and icmp continue"
-            ));
-
-            // pref 30: R ビット変換（inner src port S 空間 → C 空間）
-            for i in 0..a {
-                // 16 = psid_offset + psid_len + m
-                let s_bit = 1u32 << (16 - 1 - i);
-                let c_bit = 1u32 << (16 - 1 - (i + psid_len as u32));
-                cmds.push(format!(
-                    "tc filter add dev {tunnel_iface} ingress u32 match mark 0x{mark:02x} 0x000000ff \
-                    match ip dport 0x{s_bit:04x} 0x{s_bit:04x} at 48 action pedit pedit munge offset 48 u16 set 0x{c_bit:04x} retain 0x{c_bit:04x} continue"
-                ));
-            }
-            cmds.push(format!(
-                "tc filter add dev {tunnel_iface} ingress handle 0x{mark:02x}/0xff fw \
-                action pedit pedit munge offset 48 u16 set 0 retain 0x{psid_mask:04x} continue"
-            ));
-            cmds.push(format!(
-                "tc filter add dev {tunnel_iface} ingress u32 match ip protocol 1 0xff \
-                match ip icmp_type {icmp_type} 0xff match ip ihl 0x5 0xf match ip ihl 0x5 0xf at 28 \
-                match u16 0 1fff at 6 match ip sport 0x{psid_val:04x} 0x{psid_mask:04x} at 48 action skbedit mark 0x79/0xff continue"
-            ));
+        let mut ingress =
+            |spec: String| cmds.push(TcCommand::filter(tunnel_iface, Direction::Ingress, &spec));
+        ingress_tcp_udp(&layout, &mut ingress);
+        ingress_icmp_echo_reply(&layout, &mut ingress);
+        for (icmp_type, mark) in ICMP_ERRORS {
+            ingress_icmp_error(&layout, icmp_type, mark, &mut ingress);
         }
 
         cmds
     }
+}
+
+/// egress TCP/UDP: C 空間の送信元ポートを S 空間へ変換する（offset 20 = sport）
+fn egress_tcp_udp(l: &PortLayout, push: &mut impl FnMut(String)) {
+    use mark::{EGRESS_TCP as TCP, EGRESS_UDP as UDP, EXACT_MASK as X, TCP_UDP_MASK as TU};
+    let PortLayout {
+        psid_val,
+        psid_mask,
+        ..
+    } = *l;
+
+    push(format!(
+        "handle {UDP:#04x}/{X:#04x} fw action csum ip4h udp continue"
+    ));
+    push(format!(
+        "handle {TCP:#04x}/{X:#04x} fw action csum ip4h tcp continue"
+    ));
+    push(format!(
+        "handle {TCP:#04x}/{TU:#04x} fw action pedit pedit munge offset 20 u16 set 0x{psid_val:04x} retain 0x{psid_mask:04x} continue"
+    ));
+    for (c_bit, s_bit) in l.egress_r_bits() {
+        push(format!(
+            "u32 match mark {TCP:#04x} 0x{TU:08x} match ip sport 0x{c_bit:04x} 0x{c_bit:04x} \
+            action pedit pedit munge offset 20 u16 set 0x{s_bit:04x} retain 0x{s_bit:04x} continue"
+        ));
+    }
+    let top_c_bit = l.top_c_bit();
+    push(format!(
+        "u32 match mark {TCP:#04x} 0x{TU:08x} match ip sport 0x0000 0x{top_c_bit:04x} \
+        action pedit pedit munge offset 20 u16 set 0x0000 retain 0x8000 continue"
+    ));
+}
+
+/// egress ICMP echo request: identifier（offset 24 = nexthdr+4）を S 空間へ変換する
+fn egress_icmp_echo_request(l: &PortLayout, push: &mut impl FnMut(String)) {
+    use mark::{EGRESS_ICMP_ECHO_REQUEST as MARK, EXACT_MASK as X};
+    let PortLayout {
+        psid_val,
+        psid_mask,
+        ..
+    } = *l;
+
+    push(format!(
+        "u32 match mark {MARK:#04x} 0x{X:08x} action pedit pedit munge offset 24 u16 set 0x{psid_val:04x} retain 0x{psid_mask:04x} pipe action csum ip4h icmp continue"
+    ));
+    for (c_bit, s_bit) in l.egress_r_bits() {
+        push(format!(
+            "u32 match mark {MARK:#04x} 0x{X:08x} match u16 0x{c_bit:04x} 0x{c_bit:04x} at 24 \
+            action pedit pedit munge offset 24 u16 set 0x{s_bit:04x} retain 0x{s_bit:04x} continue"
+        ));
+    }
+    let top_c_bit = l.top_c_bit();
+    push(format!(
+        "u32 match mark {MARK:#04x} 0x{X:08x} match u16 0x0000 0x{top_c_bit:04x} at 24 \
+        action pedit pedit munge offset 24 u16 set 0x0000 retain 0x8000 continue"
+    ));
+}
+
+/// ingress TCP/UDP: S 空間の宛先ポートを C 空間へ変換する（offset 22 = dport）
+fn ingress_tcp_udp(l: &PortLayout, push: &mut impl FnMut(String)) {
+    use mark::{EXACT_MASK as X, INGRESS_TCP as TCP, INGRESS_UDP as UDP, TCP_UDP_MASK as TU};
+    let PortLayout {
+        psid_val,
+        psid_mask,
+        ..
+    } = *l;
+
+    push(format!(
+        "handle {UDP:#04x}/{X:#04x} fw action csum ip4h udp continue"
+    ));
+    push(format!(
+        "handle {TCP:#04x}/{X:#04x} fw action csum ip4h tcp continue"
+    ));
+    push(format!(
+        "handle {TCP:#04x}/{TU:#04x} fw action pedit pedit munge offset 22 u16 set 0x8000 retain 0xf000 continue"
+    ));
+    for (c_bit, s_bit) in l.ingress_r_bits() {
+        push(format!(
+            "u32 match mark {TCP:#04x} 0x{TU:08x} match ip dport 0x{s_bit:04x} 0x{s_bit:04x} \
+            action pedit pedit munge offset 22 u16 set 0x{c_bit:04x} retain 0x{c_bit:04x} continue"
+        ));
+    }
+    push(format!(
+        "u32 match mark {TCP:#04x} 0x{TU:08x} action pedit pedit munge offset 22 u16 set 0 retain 0x{psid_mask:04x} continue"
+    ));
+    for (proto, mark) in [(17, UDP), (6, TCP)] {
+        push(format!(
+            "u32 match ip protocol {proto} 0xff match u16 0 1fff at 6 \
+            match ip dport 0x{psid_val:04x} 0x{psid_mask:04x} action skbedit mark {mark:#04x}/{X:#04x} continue"
+        ));
+    }
+}
+
+/// ingress ICMP echo reply: identifier（offset 24 = nexthdr+4）を C 空間へ変換する
+fn ingress_icmp_echo_reply(l: &PortLayout, push: &mut impl FnMut(String)) {
+    use mark::{EXACT_MASK as X, INGRESS_ICMP_ECHO_REPLY as MARK};
+    let PortLayout {
+        psid_val,
+        psid_mask,
+        ..
+    } = *l;
+
+    push(format!(
+        "handle {MARK:#04x}/{X:#04x} fw action pedit pedit munge offset 24 u16 set 0x8000 retain 0xf000 pipe action csum ip4h icmp continue"
+    ));
+    for (c_bit, s_bit) in l.ingress_r_bits() {
+        push(format!(
+            "u32 match mark {MARK:#04x} 0x{X:08x} match u16 0x{s_bit:04x} 0x{s_bit:04x} at 24 \
+            action pedit pedit munge offset 24 u16 set 0x{c_bit:04x} retain 0x{c_bit:04x} continue"
+        ));
+    }
+    push(format!(
+        "u32 match mark {MARK:#04x} 0x{X:08x} action pedit pedit munge offset 24 u16 set 0 retain 0x{psid_mask:04x} continue"
+    ));
+    push(format!(
+        "u32 match ip protocol 1 0xff match ip icmp_type 0 0xff match ip ihl 0x5 0xf match u16 0 1fff at 6 \
+        match u16 0x{psid_val:04x} 0x{psid_mask:04x} at 24 action skbedit mark {MARK:#04x}/{X:#04x} continue"
+    ));
+}
+
+/// ingress ICMP エラー: 埋め込まれた元パケットの送信元ポート（offset 48 = nexthdr+28）を
+/// C 空間へ変換する
+fn ingress_icmp_error(l: &PortLayout, icmp_type: u8, mark: u32, push: &mut impl FnMut(String)) {
+    use mark::EXACT_MASK as X;
+    let PortLayout {
+        psid_val,
+        psid_mask,
+        ..
+    } = *l;
+
+    push(format!(
+        "handle {mark:#04x}/{X:#04x} fw action pedit pedit munge offset 48 u16 set 0x8000 retain 0xf000 pipe action csum ip4h and icmp continue"
+    ));
+    for (c_bit, s_bit) in l.ingress_r_bits() {
+        push(format!(
+            "u32 match mark {mark:#04x} 0x{X:08x} match ip dport 0x{s_bit:04x} 0x{s_bit:04x} at 48 \
+            action pedit pedit munge offset 48 u16 set 0x{c_bit:04x} retain 0x{c_bit:04x} continue"
+        ));
+    }
+    push(format!(
+        "handle {mark:#04x}/{X:#04x} fw action pedit pedit munge offset 48 u16 set 0 retain 0x{psid_mask:04x} continue"
+    ));
+    push(format!(
+        "u32 match ip protocol 1 0xff match ip icmp_type {icmp_type} 0xff match ip ihl 0x5 0xf match ip ihl 0x5 0xf at 28 \
+        match u16 0 1fff at 6 match ip sport 0x{psid_val:04x} 0x{psid_mask:04x} at 48 action skbedit mark {mark:#04x}/{X:#04x} continue"
+    ));
 }
 
 #[cfg(test)]
@@ -542,7 +703,7 @@ mod tests {
     //   [40] R-bit i=2: ip dport 0x2000 → 0x0020 at 48
     //   [41] R-bit i=3: ip dport 0x1000 → 0x0010 at 48
     //   [42] PSID クリア fw 0x89/0xff (offset 48)
-    //   [43] type 11 マーク: icmp_type 11 + PSID match → skbedit 0x79
+    //   [43] type 11 マーク: icmp_type 11 + PSID match → skbedit 0x89
 
     #[test]
     fn test_generate_tc_commands_psid_offset_zero_returns_empty() {
@@ -555,7 +716,11 @@ mod tests {
     fn test_generate_tc_commands_v6plus_qdisc() {
         let params = make_v6plus_params(5, 1);
         let cmds = TcManager::generate_tc_commands(&params, "ip6tnl0");
-        assert!(cmds[0].contains("tc qdisc add dev ip6tnl0 clsact"));
+        assert!(
+            cmds[0]
+                .to_string()
+                .contains("tc qdisc add dev ip6tnl0 clsact")
+        );
     }
 
     #[test]
@@ -581,7 +746,7 @@ mod tests {
         // [2]: egress TCP チェックサム更新 (fw handle 0x54/0xff)
         let params = make_v6plus_params(5, 1);
         let cmds = TcManager::generate_tc_commands(&params, "ip6tnl0");
-        let cmd = &cmds[2];
+        let cmd = cmds[2].to_string();
         assert!(cmd.contains("egress"), "cmd = {cmd}");
         assert!(cmd.contains("handle 0x54/0xff fw"), "cmd = {cmd}");
         assert!(cmd.contains("csum ip4h tcp"), "cmd = {cmd}");
@@ -592,7 +757,7 @@ mod tests {
         // [4]: egress R-bit i=0 — C 空間 bit4(0x0010) → S 空間 bit12(0x1000)
         let params = make_v6plus_params(5, 1);
         let cmds = TcManager::generate_tc_commands(&params, "ip6tnl0");
-        let cmd = &cmds[4];
+        let cmd = cmds[4].to_string();
         assert!(cmd.contains("match mark 0x54 0x000000fe"), "cmd = {cmd}");
         assert!(cmd.contains("match ip sport 0x0010 0x0010"), "cmd = {cmd}");
         assert!(
@@ -606,7 +771,7 @@ mod tests {
         // [7]: egress 最上位 R ビット — bit7=0 のとき bit15 をクリア
         let params = make_v6plus_params(5, 1);
         let cmds = TcManager::generate_tc_commands(&params, "ip6tnl0");
-        let cmd = &cmds[7];
+        let cmd = cmds[7].to_string();
         assert!(cmd.contains("match mark 0x54 0x000000fe"), "cmd = {cmd}");
         assert!(cmd.contains("match ip sport 0x0000 0x0080"), "cmd = {cmd}");
         assert!(
@@ -621,7 +786,7 @@ mod tests {
         // psid=5, M=4 → psid_val=0x0050, psid_mask=0x0ff0
         let params = make_v6plus_params(5, 1);
         let cmds = TcManager::generate_tc_commands(&params, "ip6tnl0");
-        let cmd = &cmds[3];
+        let cmd = cmds[3].to_string();
         assert!(cmd.contains("handle 0x54/0xfe fw"), "cmd = {cmd}");
         assert!(
             cmd.contains("pedit munge offset 20 u16 set 0x0050 retain 0x0ff0"),
@@ -635,7 +800,9 @@ mod tests {
         let params = make_v6plus_params(0, 1);
         let cmds = TcManager::generate_tc_commands(&params, "ip6tnl0");
         assert!(
-            cmds[3].contains("pedit munge offset 20 u16 set 0x0000 retain 0x0ff0"),
+            cmds[3]
+                .to_string()
+                .contains("pedit munge offset 20 u16 set 0x0000 retain 0x0ff0"),
             "cmd = {}",
             cmds[3]
         );
@@ -649,7 +816,7 @@ mod tests {
         // psid=5, M=4 → psid_val=0x0050, psid_mask=0x0ff0
         let params = make_v6plus_params(5, 1);
         let cmds = TcManager::generate_tc_commands(&params, "ip6tnl0");
-        let cmd = &cmds[22];
+        let cmd = cmds[22].to_string();
         assert!(cmd.contains("ingress"), "cmd = {cmd}");
         assert!(cmd.contains("match ip protocol 6 0xff"), "cmd = {cmd}");
         assert!(cmd.contains("match u16 0 1fff at 6"), "cmd = {cmd}");
@@ -662,7 +829,7 @@ mod tests {
         // [15]: ingress bit15 セット (fw handle 0x64/0xfe, ip dport set 0x8000 retain 0xf000)
         let params = make_v6plus_params(5, 1);
         let cmds = TcManager::generate_tc_commands(&params, "ip6tnl0");
-        let cmd = &cmds[15];
+        let cmd = cmds[15].to_string();
         assert!(cmd.contains("handle 0x64/0xfe fw"), "cmd = {cmd}");
         assert!(
             cmd.contains("pedit munge offset 22 u16 set 0x8000 retain 0xf000"),
@@ -675,7 +842,7 @@ mod tests {
         // [19]: ingress R-bit i=3 — S 空間 bit12(0x1000) → C 空間 bit4(0x0010)
         let params = make_v6plus_params(5, 1);
         let cmds = TcManager::generate_tc_commands(&params, "ip6tnl0");
-        let cmd = &cmds[19];
+        let cmd = cmds[19].to_string();
         assert!(cmd.contains("match mark 0x64 0x000000fe"), "cmd = {cmd}");
         assert!(cmd.contains("match ip dport 0x1000 0x1000"), "cmd = {cmd}");
         assert!(
@@ -689,7 +856,7 @@ mod tests {
         // [15]: ingress bit15 セット (fw handle 0x64/0xfe, retain 0xf000)
         let params = make_v6plus_params(5, 1);
         let cmds = TcManager::generate_tc_commands(&params, "ip6tnl0");
-        let cmd = &cmds[15];
+        let cmd = cmds[15].to_string();
         assert!(cmd.contains("handle 0x64/0xfe fw"), "cmd = {cmd}");
         assert!(
             cmd.contains("pedit munge offset 22 u16 set 0x8000 retain 0xf000"),
@@ -704,7 +871,7 @@ mod tests {
         // [8]: egress ICMP echo request PSID 挿入 (match mark 0x59, offset 24)
         let params = make_v6plus_params(5, 1);
         let cmds = TcManager::generate_tc_commands(&params, "ip6tnl0");
-        let cmd = &cmds[8];
+        let cmd = cmds[8].to_string();
         assert!(cmd.contains("egress"), "cmd = {cmd}");
         assert!(cmd.contains("match mark 0x59 0x000000ff"), "cmd = {cmd}");
         assert!(cmd.contains("pedit munge offset 24 u16 set"), "cmd = {cmd}");
@@ -717,7 +884,7 @@ mod tests {
         // psid=5, M=4 → psid_val=0x0050, psid_mask=0x0ff0
         let params = make_v6plus_params(5, 1);
         let cmds = TcManager::generate_tc_commands(&params, "ip6tnl0");
-        let cmd = &cmds[8];
+        let cmd = cmds[8].to_string();
         assert!(cmd.contains("match mark 0x59 0x000000ff"), "cmd = {cmd}");
         assert!(
             cmd.contains("pedit munge offset 24 u16 set 0x0050 retain 0x0ff0"),
@@ -733,7 +900,7 @@ mod tests {
         // [29]: ingress ICMP echo reply マーク付け (icmp_type 0, PSID match at offset 24)
         let params = make_v6plus_params(5, 1);
         let cmds = TcManager::generate_tc_commands(&params, "ip6tnl0");
-        let cmd = &cmds[29];
+        let cmd = cmds[29].to_string();
         assert!(cmd.contains("ingress"), "cmd = {cmd}");
         assert!(cmd.contains("match ip protocol 1 0xff"), "cmd = {cmd}");
         assert!(cmd.contains("match ip icmp_type 0 0xff"), "cmd = {cmd}");
@@ -746,7 +913,7 @@ mod tests {
         // [23]: ingress ICMP echo reply bit15 セット + csum (fw handle 0x69/0xff, offset 24)
         let params = make_v6plus_params(5, 1);
         let cmds = TcManager::generate_tc_commands(&params, "ip6tnl0");
-        let cmd = &cmds[23];
+        let cmd = cmds[23].to_string();
         assert!(cmd.contains("handle 0x69/0xff fw"), "cmd = {cmd}");
         assert!(
             cmd.contains("pedit munge offset 24 u16 set 0x8000 retain 0xf000"),
@@ -763,7 +930,7 @@ mod tests {
         // inner src port at offset 48, PSID match
         let params = make_v6plus_params(5, 1);
         let cmds = TcManager::generate_tc_commands(&params, "ip6tnl0");
-        let cmd = &cmds[36];
+        let cmd = cmds[36].to_string();
         assert!(cmd.contains("match ip icmp_type 3 0xff"), "cmd = {cmd}");
         assert!(cmd.contains("0x0050 0x0ff0 at 48"), "cmd = {cmd}");
         assert!(cmd.contains("skbedit mark 0x79/0xff"), "cmd = {cmd}");
@@ -774,7 +941,7 @@ mod tests {
         // [34]: ingress ICMP type 3 R-bit i=3 — S 空間 bit12 → C 空間 bit4, offset 48
         let params = make_v6plus_params(5, 1);
         let cmds = TcManager::generate_tc_commands(&params, "ip6tnl0");
-        let cmd = &cmds[34];
+        let cmd = cmds[34].to_string();
         assert!(cmd.contains("match mark 0x79 0x000000ff"), "cmd = {cmd}");
         assert!(
             cmd.contains("match ip dport 0x1000 0x1000 at 48"),
@@ -791,9 +958,51 @@ mod tests {
         // [43]: ingress ICMP time exceeded (type 11) マーク付け
         let params = make_v6plus_params(5, 1);
         let cmds = TcManager::generate_tc_commands(&params, "ip6tnl0");
-        let cmd = &cmds[43];
+        let cmd = cmds[43].to_string();
         assert!(cmd.contains("match ip icmp_type 11 0xff"), "cmd = {cmd}");
         assert!(cmd.contains("0x0050 0x0ff0 at 48"), "cmd = {cmd}");
+        // type 3 (0x79) と区別し、0x89 用のフィルタ群 [37]-[42] で処理させる
+        assert!(cmd.contains("skbedit mark 0x89/0xff"), "cmd = {cmd}");
+    }
+
+    #[test]
+    fn test_generate_tc_commands_marks_have_consumers() {
+        // skbedit で付けたマークごとに、それを処理する fw / u32 match mark フィルタがあること
+        let params = make_v6plus_params(5, 1);
+        let cmds: Vec<String> = TcManager::generate_tc_commands(&params, "ip6tnl0")
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        for cmd in &cmds {
+            let Some(rest) = cmd.split("skbedit mark ").nth(1) else {
+                continue;
+            };
+            let mark = rest.split('/').next().unwrap();
+            assert!(
+                cmds.iter().any(|c| c.contains(&format!("handle {mark}/"))),
+                "no fw filter consumes mark {mark}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_tc_command_keeps_iface_as_single_arg() {
+        let params = make_v6plus_params(5, 1);
+        let cmds = TcManager::generate_tc_commands(&params, "ip6tnl0");
+        assert_eq!(cmds[0].args(), ["qdisc", "add", "dev", "ip6tnl0", "clsact"]);
+        assert_eq!(
+            &cmds[1].args()[..5],
+            ["filter", "add", "dev", "ip6tnl0", "egress"]
+        );
+        assert_eq!(cmds[0].to_string(), "tc qdisc add dev ip6tnl0 clsact");
+    }
+
+    #[test]
+    fn test_generate_ruleset_uses_shared_marks() {
+        let ruleset = NftManager::new().generate_ruleset(&make_v6plus_params(5, 1), "ip6tnl0");
+        assert!(ruleset.contains("meta l4proto tcp mark set mark & 0xffffff00 | 0x54 counter"));
+        assert!(ruleset.contains("meta l4proto udp mark set mark & 0xffffff00 | 0x55 counter"));
+        assert!(ruleset.contains("mark set mark & 0xffffff00 | 0x59 counter"));
     }
 
     // ── PSID 埋め込み確認 ────────────────────────────────────────────────────
@@ -803,8 +1012,12 @@ mod tests {
         let params = make_v6plus_params(5, 1);
         let cmds = TcManager::generate_tc_commands(&params, "ip6tnl0");
         // egress PSID 挿入ルールに psid_val (0x0050) が含まれること
-        assert!(cmds[3].contains("0x0050"), "cmd = {}", cmds[3]);
+        assert!(cmds[3].to_string().contains("0x0050"), "cmd = {}", cmds[3]);
         // ingress TCP マーク付けルールに psid_val (0x0050) が含まれること
-        assert!(cmds[22].contains("0x0050"), "cmd = {}", cmds[22]);
+        assert!(
+            cmds[22].to_string().contains("0x0050"),
+            "cmd = {}",
+            cmds[22]
+        );
     }
 }
