@@ -26,6 +26,7 @@ mapeced が対応している IPv4 over IPv6 の方式と、日本の主要な I
 | MAP-E（静的ルール） | 組み込みのルール（`assets/static_rules.json`） | `static_rule = true` | v6プラスで動作確認済み |
 | MAP-E（DHCPv6） | DHCPv6 の `OPTION_S46_CONT_MAPE`（RFC 7598） | 既定 | 実装済み・未確認（疑似 ISP 環境のみで確認） |
 | IPIP（固定 IPv4 アドレス） | 設定ファイル（IPv4 アドレス・トンネル終端・インターフェース ID） | `[fixed_ip]` | v6プラス 固定 IP で動作確認済み |
+| DS-Lite（RFC 6333 / RFC 6334） | 設定ファイル（AFTR FQDN / IPv6）または DHCPv6 `OPTION_AFTR_NAME` | `[dslite]` | 実装済み・未確認（疑似 ISP 環境で確認） |
 
 いずれも IPv6 プレフィックスは systemd-networkd の DHCPv6-PD（`/56` 等）または RA（`/64`、ひかり電話なし / ONU 直結環境）から取得する（既定の `prefix_source = "auto"` では DHCPv6-PD を優先し、無ければ RA へフォールバックする。RA 環境は疑似 ISP 環境で確認済み、実回線での確認は未実施）。
 
@@ -44,11 +45,11 @@ mapeced が対応している IPv4 over IPv6 の方式と、日本の主要な I
 | NTT ドコモビジネス | OCN バーチャルコネクト 固定 IP | IPv4 over IPv6 トンネル | 未対応（方式を未調査） |
 | ビッグローブ | BIGLOBE IPv6 オプション | MAP-E（BIGLOBE 仕様。ルールは配信サーバーから取得） | 未対応（ルールの取得方式が未実装。静的ルールで通信できるかは未確認） |
 | ビッグローブ | BIGLOBE IPv6 サービス | IPIP（手動設定）/ HB46PP（自動設定） | 未対応 |
-| インターネットマルチフィード | transix | DS-Lite | 未対応 |
+| インターネットマルチフィード | transix | DS-Lite | 実装済み・未確認（疑似 ISP 環境で確認） |
 | インターネットマルチフィード | transix IPv4 接続（固定 IP） | IPIP | 未対応（アドレスの登録が必要。後述） |
-| アルテリア・ネットワークス | クロスパス（Xpass） | DS-Lite | 未対応 |
+| アルテリア・ネットワークス | クロスパス（Xpass） | DS-Lite | 実装済み・未確認（疑似 ISP 環境で確認） |
 | アルテリア・ネットワークス | クロスパス 固定 IP | IPIP | 未対応 |
-| 朝日ネット | v6 コネクト | DS-Lite | 未対応 |
+| 朝日ネット | v6 コネクト | DS-Lite | 実装済み・未確認（疑似 ISP 環境で確認） |
 | 朝日ネット | v6 コネクト 固定 IP | IPIP | 未対応 |
 | BBIX | OCX 光 インターネット / v6IX | IPIP（手動設定）/ HB46PP（自動設定） | 未対応 |
 | ソフトバンク（BBIX） | SoftBank 光 IPv6 高速ハイブリッド（IPv6 IPoE + IPv4） | 非公開 | 対象外（専用機器「光 BB ユニット」が必要で、方式が公開されていない） |
@@ -60,12 +61,7 @@ mapeced が対応している IPv4 over IPv6 の方式と、日本の主要な I
 
 ### DS-Lite（transix、クロスパス、v6 コネクト）
 
-CE は B4 として、IPv4 パケットを AFTR へ IPv6 でカプセル化して送るだけでよい。NAPT は AFTR が行うため、CE でのポート制限や tc による変換は不要。
-
-- AFTR の FQDN を設定または DHCPv6（`OPTION_AFTR_NAME`、RFC 6334）から取得し、IPv6 アドレスへ名前解決する
-- ip6tnl の remote を AFTR、local を WAN の IPv6 アドレスにする（CE 用のアドレスを計算しない）
-- トンネルに B4 アドレス（`192.0.0.2` など、RFC 6333）を付け、デフォルトルートを向ける
-- LAN 側を NAT する場合は、送信元を B4 アドレスへ SNAT する（ポート範囲の指定は不要）
+実装済み（`[dslite]` セクション）。疑似 ISP 環境（`tools/lab` の `dslite` / `dslite-dhcp` モード）で、静的 AFTR FQDN の名前解決・DHCPv6 `OPTION_AFTR_NAME`（RFC 6334）・B4 アドレス付与・ポート制限なし SNAT・停止時の WAN IPv6 アドレス保持を確認済み。実回線での確認が残っている。
 
 ### IPIP 固定 IP の汎用化（transix、クロスパス、v6 コネクトの固定 IP）
 

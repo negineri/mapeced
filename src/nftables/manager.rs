@@ -757,25 +757,13 @@ mod tests {
     }
 
     #[test]
-    fn test_generate_ruleset_dslite_has_no_port_range_or_mark_chain() {
+    fn test_generate_ruleset_dslite_generates_empty_ruleset() {
         let params = MapeParams::dslite(
             "2404:8e00:1234:5600::100".parse().unwrap(),
             "2404:8e00::feed:100".parse().unwrap(),
             Ipv4Addr::new(192, 0, 0, 2),
         );
-        let ruleset = generate_ruleset(&params, "dslite0");
-        assert!(
-            ruleset.contains("chain mapeced-clamp"),
-            "DS-Lite should generate MSS clamp chain:\n{ruleset}"
-        );
-        assert!(
-            ruleset.contains("snat to 192.0.0.2\n"),
-            "DS-Lite SNAT should use B4 address without port range:\n{ruleset}"
-        );
-        assert!(
-            !ruleset.contains("mapeced-mark"),
-            "DS-Lite should not generate mapeced-mark chain:\n{ruleset}"
-        );
+        assert!(generate_ruleset(&params, "dslite0").is_empty());
         assert!(generate_tc_commands(&params, "dslite0").is_empty());
     }
 

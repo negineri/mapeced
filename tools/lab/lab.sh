@@ -533,14 +533,14 @@ cmd_test_dslite() {
     set_mode dslite
     cmd_test
 
-    # tc clsact が設定されていないこと、nftables に mapeced-mark がないこと
+    # tc clsact および table ip mapeced が作成されていないこと（ポート制限なしのため利用者 nftables へ委譲）
     if ce tc qdisc show dev mape0 | grep -q clsact; then
         fail "[dslite] unexpected tc clsact on mape0"
     fi
-    if ce nft list table ip mapeced | grep -q mapeced-mark; then
-        fail "[dslite] unexpected mapeced-mark chain in nftables"
+    if ce nft list table ip mapeced >/dev/null 2>&1; then
+        fail "[dslite] unexpected table ip mapeced in DS-Lite-only mode"
     fi
-    log "[dslite] no tc clsact / no mapeced-mark: ok"
+    log "[dslite] no tc clsact / no table ip mapeced: ok"
 
     log "[dslite-dhcp] testing DS-Lite with DHCPv6 OPTION_AFTR_NAME (RFC 6334)"
     set_mode dslite-dhcp

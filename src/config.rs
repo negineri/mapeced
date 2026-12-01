@@ -938,7 +938,10 @@ mod tests {
             Some(AftrEndpoint::Fqdn("gw.transix.jp".to_string()))
         );
         assert_eq!(ds.b4_ipv4_addr, DEFAULT_B4_IPV4_ADDR);
-        assert_eq!(ds.aftr_resolve_interval_secs, DEFAULT_AFTR_RESOLVE_INTERVAL_SECS);
+        assert_eq!(
+            ds.aftr_resolve_interval_secs,
+            DEFAULT_AFTR_RESOLVE_INTERVAL_SECS
+        );
 
         // DHCPv6 OPTION_AFTR_NAME（aftr 省略）+ IPv6 直接指定
         let dhcp_cfg = parse(
@@ -952,7 +955,16 @@ mod tests {
         assert_eq!(dhcp_cfg.dslite.unwrap().aftr, None);
 
         // 不正な AFTR・B4・間隔は拒否
-        for bad in ["", "192.0.2.1", "::", "::1", "fe80::1", "ff02::1", "-bad.jp", "a..b"] {
+        for bad in [
+            "",
+            "192.0.2.1",
+            "::",
+            "::1",
+            "fe80::1",
+            "ff02::1",
+            "-bad.jp",
+            "a..b",
+        ] {
             assert!(matches!(
                 parse(&format!(
                     r#"

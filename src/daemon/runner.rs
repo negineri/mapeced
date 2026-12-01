@@ -439,9 +439,9 @@ fn select_wan_ipv6(
     let best = candidates.first()?;
     let best_tier = (best.deprecated, best.temporary, best.foreign);
     if let Some(cur) = current
-        && let Some(existing) = candidates.iter().find(|c| {
-            c.addr == cur && (c.deprecated, c.temporary, c.foreign) == best_tier
-        })
+        && let Some(existing) = candidates
+            .iter()
+            .find(|c| c.addr == cur && (c.deprecated, c.temporary, c.foreign) == best_tier)
     {
         return Some(*existing);
     }

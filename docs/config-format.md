@@ -59,8 +59,9 @@ tunnel_mtu       = 1460
 | `prefix_filter`      | string | いいえ   | なし（絞り込みなし） | 監視対象プレフィックスの絞り込み CIDR（1〜64 bit、ホストビットは 0、グローバルユニキャスト）                 |
 | `mape`               | table  | いいえ   | なし                 | MAP-E トンネル設定（下記）。`[[fixed_ip]]` と同時指定可能                                                    |
 | `fixed_ip`           | array  | いいえ   | `[]`                 | 固定 IP トンネル設定の配列（下記）。任意の複数本を指定可能                                                   |
+| `dslite`             | table  | いいえ   | なし                 | DS-Lite（RFC 6333 / RFC 6334）トンネル設定（下記）。単独でも `[mape]`・`[[fixed_ip]]` とも併用可能          |
 
-最低 1 本以上のトンネル（`[mape]` または 1 件以上の `[[fixed_ip]]`）が必須。
+最低 1 本以上のトンネル（`[mape]`・1 件以上の `[[fixed_ip]]`・`[dslite]` のいずれか）が必須。
 
 ### `[mape]` セクション
 
@@ -88,6 +89,18 @@ CE の IPv6 アドレスは、委任プレフィックスの先頭 `/64` と `in
 
 - **IP1（`/32`）契約**: `ipv4_addr` を指定するとトンネルに `/32` を付与する。LAN 側を NAT する場合は利用者側 `nftables` で `oifname "fixip0" masquerade`（または `snat to <ipv4_addr>`）を設定する。
 - **IP8（`/29`）〜 IP64（`/26`）契約**: `ipv4_addr` を省略するとアンナンバードトンネルとして作成する。グローバル IPv4 サブネットの LAN 側割り当てと経路は `systemd-networkd` で構成する。
+
+### `[dslite]` セクション
+
+| キー                         | 型      | 必須     | デフォルト           | 説明                                                                                         |
+| ---------------------------- | ------- | -------- | -------------------- | -------------------------------------------------------------------------------------------- |
+| `tunnel_interface`           | string  | **はい** | なし                 | ip6tnl トンネルインターフェース名（全インターフェース間で一意）                              |
+| `tunnel_mtu`                 | integer | いいえ   | なし（システム依存） | トンネル MTU（バイト、1280〜65535）                                                          |
+| `aftr`                       | string  | いいえ   | なし（DHCPv6）       | AFTR の FQDN（例: `"gw.transix.jp"`、`"dgw.xpass.jp"`、`"dslite.v6connect.net"`）または IPv6 アドレス。省略時は DHCPv6 `OPTION_AFTR_NAME`（RFC 6334）から取得 |
+| `b4_ipv4_addr`               | string  | いいえ   | `"192.0.0.2"`        | B4 トンネルインターフェースに付与する IPv4 アドレス（RFC 6333）                              |
+| `aftr_resolve_interval_secs` | integer | いいえ   | `300`                | AFTR FQDN を定期再解決する間隔（秒、10〜86400）                                              |
+
+DS-Lite ではトンネル `local` に WAN の既存グローバル IPv6 アドレスをそのまま使用する（WAN への `/128` 付与・削除は行わない）。ポート制限がないため `mapeced` は `nftables` / `tc` ルールを生成せず、経路設定は `systemd-networkd`（`KeepConfiguration=yes` + `[Route]`）、LAN 側の NAT（`masquerade` / `snat`）および TCP MSS クランプは利用者の `nftables` で構成する。
 
 ---
 
