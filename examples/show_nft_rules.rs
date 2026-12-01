@@ -8,7 +8,7 @@
 use std::net::{Ipv4Addr, Ipv6Addr};
 
 use mapeced::map::rule::MapeParams;
-use mapeced::nftables::manager::NftManager;
+use mapeced::nftables::manager::generate_ruleset;
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -36,8 +36,7 @@ fn main() {
         fmr: None,
     };
 
-    let mgr = NftManager::new();
-    let ruleset = mgr.generate_ruleset(&params, &iface);
+    let ruleset = generate_ruleset(&params, &iface);
 
     println!("# nft ruleset  iface={iface}  psid=0x{psid:02x}  a_min={a_min}\n");
     print!("{ruleset}");

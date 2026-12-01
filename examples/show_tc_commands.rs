@@ -8,7 +8,7 @@
 use std::net::{Ipv4Addr, Ipv6Addr};
 
 use mapeced::map::rule::MapeParams;
-use mapeced::nftables::manager::TcManager;
+use mapeced::nftables::manager::generate_tc_commands;
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -36,7 +36,7 @@ fn main() {
         fmr: None,
     };
 
-    let cmds = TcManager::generate_tc_commands(&params, &iface);
+    let cmds = generate_tc_commands(&params, &iface);
 
     println!(
         "# tc commands  iface={iface}  psid=0x{psid:02x}  a_min={a_min}  ({} commands)\n",

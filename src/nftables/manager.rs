@@ -62,71 +62,62 @@ fn is_table_missing(stderr: &str) -> bool {
     stderr.contains("No such file or directory") || stderr.contains("No such table")
 }
 
-#[derive(Default)]
-pub struct NftManager;
+/// ルールセット文字列を生成する（副作用なし・テスト可能）。
+///
+/// `psid_offset > 0` の場合も `psid_offset == 0` の場合も同一テンプレートを使用する。
+/// nftables は SNAT で連続ポートレンジを指定するのみで、ポート変換の詳細は tc が担当する。
+pub fn generate_ruleset(params: &MapeParams, tunnel_iface: &str) -> String {
+    let ce_ipv4 = params.ipv4_addr;
+    let table = TABLE_NAME;
+    let (tcp, udp, icmp) = (
+        mark::EGRESS_TCP,
+        mark::EGRESS_UDP,
+        mark::EGRESS_ICMP_ECHO_REQUEST,
+    );
+    // 固定 IP（ポート制限なし）では送信元ポートをできるだけ保つためポート範囲を付けない
+    let snat_to = if params.is_unrestricted() {
+        format!("{ce_ipv4}")
+    } else {
+        format!("{ce_ipv4}:{}-{}", params.port_start, params.port_end)
+    };
 
-impl NftManager {
-    pub fn new() -> Self {
-        Self
-    }
+    format!(
+        "table ip {table} {{\n\
+        \tchain {table}-clamp {{\n\
+        \t\ttype filter hook forward priority mangle - 5; policy accept;\n\
+        \t\tiifname \"{tunnel_iface}\" counter tcp flags syn tcp option maxseg size set rt mtu\n\
+        \t\toifname \"{tunnel_iface}\" counter tcp flags syn tcp option maxseg size set rt mtu\n\
+        \t}}\n\
+        \tchain {table}-mark {{\n\
+        \t\ttype filter hook postrouting priority filter - 5; policy accept;\n\
+        \t\toifname \"{tunnel_iface}\" meta l4proto tcp mark set mark & 0xffffff00 | {tcp:#04x} counter\n\
+        \t\toifname \"{tunnel_iface}\" meta l4proto udp mark set mark & 0xffffff00 | {udp:#04x} counter\n\
+        \t\toifname \"{tunnel_iface}\" ip protocol icmp icmp type {{ echo-request }} mark set mark & 0xffffff00 | {icmp:#04x} counter\n\
+        \t}}\n\
+        \tchain {table}-snat {{\n\
+        \t\ttype nat hook postrouting priority srcnat - 5; policy accept;\n\
+        \t\toifname \"{tunnel_iface}\" meta l4proto {{ tcp, udp, icmp }} counter snat to {snat_to}\n\
+        \t}}\n\
+        }}\n"
+    )
+}
 
-    /// ルールセット文字列を生成する（副作用なし・テスト可能）。
-    ///
-    /// `psid_offset > 0` の場合も `psid_offset == 0` の場合も同一テンプレートを使用する。
-    /// nftables は SNAT で連続ポートレンジを指定するのみで、ポート変換の詳細は tc が担当する。
-    pub fn generate_ruleset(&self, params: &MapeParams, tunnel_iface: &str) -> String {
-        let ce_ipv4 = params.ipv4_addr;
-        let table = TABLE_NAME;
-        let (tcp, udp, icmp) = (
-            mark::EGRESS_TCP,
-            mark::EGRESS_UDP,
-            mark::EGRESS_ICMP_ECHO_REQUEST,
-        );
-        // 固定 IP（ポート制限なし）では送信元ポートをできるだけ保つためポート範囲を付けない
-        let snat_to = if params.is_unrestricted() {
-            format!("{ce_ipv4}")
-        } else {
-            format!("{ce_ipv4}:{}-{}", params.port_start, params.port_end)
-        };
+/// nft -f - でルールセットを適用する（既存テーブルは置き換える）。
+pub async fn apply_ruleset(params: &MapeParams, tunnel_iface: &str) -> Result<(), MapEError> {
+    delete_table().await?;
 
-        format!(
-            "table ip {table} {{\n\
-            \tchain {table}-clamp {{\n\
-            \t\ttype filter hook forward priority mangle - 5; policy accept;\n\
-            \t\tiifname \"{tunnel_iface}\" counter tcp flags syn tcp option maxseg size set rt mtu\n\
-            \t\toifname \"{tunnel_iface}\" counter tcp flags syn tcp option maxseg size set rt mtu\n\
-            \t}}\n\
-            \tchain {table}-mark {{\n\
-            \t\ttype filter hook postrouting priority filter - 5; policy accept;\n\
-            \t\toifname \"{tunnel_iface}\" meta l4proto tcp mark set mark & 0xffffff00 | {tcp:#04x} counter\n\
-            \t\toifname \"{tunnel_iface}\" meta l4proto udp mark set mark & 0xffffff00 | {udp:#04x} counter\n\
-            \t\toifname \"{tunnel_iface}\" ip protocol icmp icmp type {{ echo-request }} mark set mark & 0xffffff00 | {icmp:#04x} counter\n\
-            \t}}\n\
-            \tchain {table}-snat {{\n\
-            \t\ttype nat hook postrouting priority srcnat - 5; policy accept;\n\
-            \t\toifname \"{tunnel_iface}\" meta l4proto {{ tcp, udp, icmp }} counter snat to {snat_to}\n\
-            \t}}\n\
-            }}\n"
-        )
-    }
+    let ruleset = generate_ruleset(params, tunnel_iface);
+    run_cmd("nft", &["-f", "-"], Some(ruleset.as_bytes()))
+        .await
+        .map_err(|e| MapEError::NftError(format!("nft -f failed: {e}")))
+}
 
-    /// nft -f - でルールセットを適用する（既存テーブルは置き換える）。
-    pub async fn apply(&self, params: &MapeParams, tunnel_iface: &str) -> Result<(), MapEError> {
-        self.delete_table().await?;
-
-        let ruleset = self.generate_ruleset(params, tunnel_iface);
-        run_cmd("nft", &["-f", "-"], Some(ruleset.as_bytes()))
-            .await
-            .map_err(|e| MapEError::NftError(format!("nft -f failed: {e}")))
-    }
-
-    /// テーブルを削除する。テーブルが存在しない場合は成功とみなす。
-    pub async fn delete_table(&self) -> Result<(), MapEError> {
-        match run_cmd("nft", &["delete", "table", "ip", TABLE_NAME], None).await {
-            Ok(()) => Ok(()),
-            Err(CmdError::Failed(stderr)) if is_table_missing(&stderr) => Ok(()),
-            Err(e) => Err(MapEError::NftError(format!("nft delete table failed: {e}"))),
-        }
+/// テーブルを削除する。テーブルが存在しない場合は成功とみなす。
+pub async fn delete_table() -> Result<(), MapEError> {
+    match run_cmd("nft", &["delete", "table", "ip", TABLE_NAME], None).await {
+        Ok(()) => Ok(()),
+        Err(CmdError::Failed(stderr)) if is_table_missing(&stderr) => Ok(()),
+        Err(e) => Err(MapEError::NftError(format!("nft delete table failed: {e}"))),
     }
 }
 
@@ -278,98 +269,94 @@ const ICMP_ERRORS: [(u8, u32); 2] = [
     (11, mark::INGRESS_ICMP_TIME_EXCEEDED),
 ];
 
-pub struct TcManager;
-
-impl TcManager {
-    /// tc 設定全体を適用する（qdisc + filter + pedit）。
-    /// `psid_offset == 0` の場合は何もしない。
-    pub async fn apply(&self, params: &MapeParams, tunnel_iface: &str) -> Result<(), MapEError> {
-        if params.psid_offset == 0 {
-            return Ok(());
-        }
-
-        // 既存 qdisc を削除（存在しない場合は無視）
-        self.cleanup(tunnel_iface).await;
-
-        for cmd in Self::generate_tc_commands(params, tunnel_iface) {
-            let args: Vec<&str> = cmd.args().iter().map(String::as_str).collect();
-            run_cmd("tc", &args, None)
-                .await
-                .map_err(|e| MapEError::TcError(format!("[{cmd}]: {e}")))?;
-        }
-
-        Ok(())
+/// tc 設定全体を適用する（qdisc + filter + pedit）。
+/// `psid_offset == 0` の場合は何もしない。
+pub async fn apply_tc(params: &MapeParams, tunnel_iface: &str) -> Result<(), MapEError> {
+    if params.psid_offset == 0 {
+        return Ok(());
     }
 
-    /// tc 設定を削除する（clsact qdisc 削除で filter も連動削除される）。
-    /// qdisc が存在しない場合を含め、失敗は無視する。
-    pub async fn cleanup(&self, tunnel_iface: &str) {
-        let _ = run_cmd("tc", &["qdisc", "del", "dev", tunnel_iface, "clsact"], None).await;
+    // 既存 qdisc を削除（存在しない場合は無視）
+    cleanup_tc(tunnel_iface).await;
+
+    for cmd in generate_tc_commands(params, tunnel_iface) {
+        let args: Vec<&str> = cmd.args().iter().map(String::as_str).collect();
+        run_cmd("tc", &args, None)
+            .await
+            .map_err(|e| MapEError::TcError(format!("[{cmd}]: {e}")))?;
     }
 
-    /// tc コマンド列を生成する（副作用なし・テスト可能）。
-    ///
-    /// `psid_offset == 0` の場合は空ベクタを返す。
-    ///
-    /// ## 設計: マーク + ビット単位ルール（fw handle / u32 分類）
-    ///
-    /// nftables でマーク付け → tc fw handle / u32 フィルタでポート変換 → チェックサム更新
-    /// の順で処理する。R ビット数 `a = psid_offset` に比例した固定ルール数（6a + 20）を生成する。
-    ///
-    /// フィルタは優先度を指定せずに追加するため、カーネルは後から追加したものほど高い優先度を
-    /// 割り当てる。つまり**実行順は追加順の逆**になる。以下は実行順に記す。
-    ///
-    /// ### egress (C 空間 → S 空間)
-    ///
-    /// ```text
-    /// u32 match mark 0x54/0xfe: 最上位 R ビット (top_c_bit) = 0 のとき bit15 をクリア
-    /// u32 match mark 0x54/0xfe: R ビットを C 空間 bits[M+i] → S 空間 bits[M+psid_len+i] へコピー (a-1 個)
-    /// fw 0x54/0xfe: PSID をポートフィールドに挿入 (TCP + UDP 共通)
-    /// fw 0x54/0xff: TCP チェックサム更新
-    /// fw 0x55/0xff: UDP チェックサム更新
-    /// ```
-    ///
-    /// ### ingress (S 空間 → C 空間)
-    ///
-    /// ```text
-    /// u32 match ip protocol + PSID: マーク付け (TCP=0x64, UDP=0x65, ICMP=0x69/0x79/0x89)
-    /// u32 match mark 0x64/0xfe: PSID フィールドをゼロクリア
-    /// u32 match mark 0x64/0xfe: R ビットを S 空間 bits[M+psid_len+i] → C 空間 bits[M+i] へコピー (a 個)
-    /// fw 0x64/0xfe: bit15 セット (C 空間ポートの最上位ビット確立、retain 0xf000)
-    /// fw 0x64/0xff: TCP チェックサム更新
-    /// fw 0x65/0xff: UDP チェックサム更新
-    /// ```
-    ///
-    /// ### オフセット
-    ///
-    /// | フィールド | `pedit offset` / `u32 at` |
-    /// |-----------|--------------------------|
-    /// | TCP/UDP src port | `ip sport` |
-    /// | TCP/UDP dst port | `ip dport` |
-    /// | ICMP identifier | `offset 24` (= nexthdr+4) |
-    /// | ICMP error inner src port | `offset 48` (= nexthdr+28) |
-    pub fn generate_tc_commands(params: &MapeParams, tunnel_iface: &str) -> Vec<TcCommand> {
-        if params.psid_offset == 0 {
-            return vec![];
-        }
+    Ok(())
+}
 
-        let layout = PortLayout::new(params);
-        let mut cmds = vec![TcCommand::add_clsact(tunnel_iface)];
-        let mut egress =
-            |spec: String| cmds.push(TcCommand::filter(tunnel_iface, Direction::Egress, &spec));
-        egress_tcp_udp(&layout, &mut egress);
-        egress_icmp_echo_request(&layout, &mut egress);
+/// tc 設定を削除する（clsact qdisc 削除で filter も連動削除される）。
+/// qdisc が存在しない場合を含め、失敗は無視する。
+pub async fn cleanup_tc(tunnel_iface: &str) {
+    let _ = run_cmd("tc", &["qdisc", "del", "dev", tunnel_iface, "clsact"], None).await;
+}
 
-        let mut ingress =
-            |spec: String| cmds.push(TcCommand::filter(tunnel_iface, Direction::Ingress, &spec));
-        ingress_tcp_udp(&layout, &mut ingress);
-        ingress_icmp_echo_reply(&layout, &mut ingress);
-        for (icmp_type, mark) in ICMP_ERRORS {
-            ingress_icmp_error(&layout, icmp_type, mark, &mut ingress);
-        }
-
-        cmds
+/// tc コマンド列を生成する（副作用なし・テスト可能）。
+///
+/// `psid_offset == 0` の場合は空ベクタを返す。
+///
+/// ## 設計: マーク + ビット単位ルール（fw handle / u32 分類）
+///
+/// nftables でマーク付け → tc fw handle / u32 フィルタでポート変換 → チェックサム更新
+/// の順で処理する。R ビット数 `a = psid_offset` に比例した固定ルール数（6a + 20）を生成する。
+///
+/// フィルタは優先度を指定せずに追加するため、カーネルは後から追加したものほど高い優先度を
+/// 割り当てる。つまり**実行順は追加順の逆**になる。以下は実行順に記す。
+///
+/// ### egress (C 空間 → S 空間)
+///
+/// ```text
+/// u32 match mark 0x54/0xfe: 最上位 R ビット (top_c_bit) = 0 のとき bit15 をクリア
+/// u32 match mark 0x54/0xfe: R ビットを C 空間 bits[M+i] → S 空間 bits[M+psid_len+i] へコピー (a-1 個)
+/// fw 0x54/0xfe: PSID をポートフィールドに挿入 (TCP + UDP 共通)
+/// fw 0x54/0xff: TCP チェックサム更新
+/// fw 0x55/0xff: UDP チェックサム更新
+/// ```
+///
+/// ### ingress (S 空間 → C 空間)
+///
+/// ```text
+/// u32 match ip protocol + PSID: マーク付け (TCP=0x64, UDP=0x65, ICMP=0x69/0x79/0x89)
+/// u32 match mark 0x64/0xfe: PSID フィールドをゼロクリア
+/// u32 match mark 0x64/0xfe: R ビットを S 空間 bits[M+psid_len+i] → C 空間 bits[M+i] へコピー (a 個)
+/// fw 0x64/0xfe: bit15 セット (C 空間ポートの最上位ビット確立、retain 0xf000)
+/// fw 0x64/0xff: TCP チェックサム更新
+/// fw 0x65/0xff: UDP チェックサム更新
+/// ```
+///
+/// ### オフセット
+///
+/// | フィールド | `pedit offset` / `u32 at` |
+/// |-----------|--------------------------|
+/// | TCP/UDP src port | `ip sport` |
+/// | TCP/UDP dst port | `ip dport` |
+/// | ICMP identifier | `offset 24` (= nexthdr+4) |
+/// | ICMP error inner src port | `offset 48` (= nexthdr+28) |
+pub fn generate_tc_commands(params: &MapeParams, tunnel_iface: &str) -> Vec<TcCommand> {
+    if params.psid_offset == 0 {
+        return vec![];
     }
+
+    let layout = PortLayout::new(params);
+    let mut cmds = vec![TcCommand::add_clsact(tunnel_iface)];
+    let mut egress =
+        |spec: String| cmds.push(TcCommand::filter(tunnel_iface, Direction::Egress, &spec));
+    egress_tcp_udp(&layout, &mut egress);
+    egress_icmp_echo_request(&layout, &mut egress);
+
+    let mut ingress =
+        |spec: String| cmds.push(TcCommand::filter(tunnel_iface, Direction::Ingress, &spec));
+    ingress_tcp_udp(&layout, &mut ingress);
+    ingress_icmp_echo_reply(&layout, &mut ingress);
+    for (icmp_type, mark) in ICMP_ERRORS {
+        ingress_icmp_error(&layout, icmp_type, mark, &mut ingress);
+    }
+
+    cmds
 }
 
 /// egress TCP/UDP: C 空間の送信元ポートを S 空間へ変換する（offset 20 = sport）
@@ -572,13 +559,12 @@ mod tests {
         }
     }
 
-    // ─── NftManager テスト ────────────────────────────────────────────────────
+    // ─── nftables テスト ────────────────────────────────────────────────────
 
     #[test]
     fn test_generate_ruleset_v6plus() {
-        let mgr = NftManager::new();
         let params = make_v6plus_params(5, 1);
-        let ruleset = mgr.generate_ruleset(&params, "ip6tnl0");
+        let ruleset = generate_ruleset(&params, "ip6tnl0");
 
         // テーブル名・チェーン・フックが含まれること
         assert!(ruleset.contains("table ip mapeced"));
@@ -598,7 +584,6 @@ mod tests {
 
     #[test]
     fn test_generate_ruleset_fixed_ip_has_no_port_range() {
-        let nft = NftManager::new();
         let params = MapeParams::fixed_ip(
             "2001:db8:1:2300::".parse().unwrap(),
             56,
@@ -607,26 +592,25 @@ mod tests {
             0x0012_3456_789a_bc00,
         )
         .unwrap();
-        let ruleset = nft.generate_ruleset(&params, "ip6tnl0");
+        let ruleset = generate_ruleset(&params, "ip6tnl0");
         assert!(
             ruleset.contains("snat to 203.0.113.10\n"),
             "ruleset:\n{ruleset}"
         );
-        assert!(TcManager::generate_tc_commands(&params, "ip6tnl0").is_empty());
+        assert!(generate_tc_commands(&params, "ip6tnl0").is_empty());
     }
 
     #[test]
     fn test_generate_ruleset_psid_offset_zero() {
-        let mgr = NftManager::new();
         let params = make_psid_offset_zero_params();
-        let ruleset = mgr.generate_ruleset(&params, "ip6tnl1");
+        let ruleset = generate_ruleset(&params, "ip6tnl1");
 
         assert!(ruleset.contains("table ip mapeced"));
         assert!(ruleset.contains("snat to 192.0.2.1:1280-1535"));
         assert!(ruleset.contains("oifname \"ip6tnl1\""));
     }
 
-    // ─── TcManager テスト ─────────────────────────────────────────────────────
+    // ─── tc テスト ─────────────────────────────────────────────────────
     //
     // v6プラス固定値: psid_offset=4, psid_len=8, M=4
     //   psid_val  = psid << 4
@@ -693,14 +677,14 @@ mod tests {
     #[test]
     fn test_generate_tc_commands_psid_offset_zero_returns_empty() {
         let params = make_psid_offset_zero_params();
-        let cmds = TcManager::generate_tc_commands(&params, "ip6tnl0");
+        let cmds = generate_tc_commands(&params, "ip6tnl0");
         assert!(cmds.is_empty());
     }
 
     #[test]
     fn test_generate_tc_commands_v6plus_qdisc() {
         let params = make_v6plus_params(5, 1);
-        let cmds = TcManager::generate_tc_commands(&params, "ip6tnl0");
+        let cmds = generate_tc_commands(&params, "ip6tnl0");
         assert!(
             cmds[0]
                 .to_string()
@@ -712,7 +696,7 @@ mod tests {
     fn test_generate_tc_commands_v6plus_rule_count() {
         // a=4 → 6*4+20 = 44
         let params = make_v6plus_params(5, 1);
-        let cmds = TcManager::generate_tc_commands(&params, "ip6tnl0");
+        let cmds = generate_tc_commands(&params, "ip6tnl0");
         assert_eq!(cmds.len(), 44, "cmd count = {}", cmds.len());
     }
 
@@ -720,7 +704,7 @@ mod tests {
     fn test_generate_tc_commands_a_min_does_not_change_count() {
         // a_min は tc ルール数に影響しない（nftables 側で制御）
         let params = make_v6plus_params(5, 2);
-        let cmds = TcManager::generate_tc_commands(&params, "ip6tnl0");
+        let cmds = generate_tc_commands(&params, "ip6tnl0");
         assert_eq!(cmds.len(), 44, "cmd count = {}", cmds.len());
     }
 
@@ -730,7 +714,7 @@ mod tests {
     fn test_generate_tc_commands_egress_tcp_mark() {
         // [2]: egress TCP チェックサム更新 (fw handle 0x54/0xff)
         let params = make_v6plus_params(5, 1);
-        let cmds = TcManager::generate_tc_commands(&params, "ip6tnl0");
+        let cmds = generate_tc_commands(&params, "ip6tnl0");
         let cmd = cmds[2].to_string();
         assert!(cmd.contains("egress"), "cmd = {cmd}");
         assert!(cmd.contains("handle 0x54/0xff fw"), "cmd = {cmd}");
@@ -741,7 +725,7 @@ mod tests {
     fn test_generate_tc_commands_egress_rbit_i0() {
         // [4]: egress R-bit i=0 — C 空間 bit4(0x0010) → S 空間 bit12(0x1000)
         let params = make_v6plus_params(5, 1);
-        let cmds = TcManager::generate_tc_commands(&params, "ip6tnl0");
+        let cmds = generate_tc_commands(&params, "ip6tnl0");
         let cmd = cmds[4].to_string();
         assert!(cmd.contains("match mark 0x54 0x000000fe"), "cmd = {cmd}");
         assert!(cmd.contains("match ip sport 0x0010 0x0010"), "cmd = {cmd}");
@@ -755,7 +739,7 @@ mod tests {
     fn test_generate_tc_commands_egress_rbit_top() {
         // [7]: egress 最上位 R ビット — bit7=0 のとき bit15 をクリア
         let params = make_v6plus_params(5, 1);
-        let cmds = TcManager::generate_tc_commands(&params, "ip6tnl0");
+        let cmds = generate_tc_commands(&params, "ip6tnl0");
         let cmd = cmds[7].to_string();
         assert!(cmd.contains("match mark 0x54 0x000000fe"), "cmd = {cmd}");
         assert!(cmd.contains("match ip sport 0x0000 0x0080"), "cmd = {cmd}");
@@ -770,7 +754,7 @@ mod tests {
         // [3]: egress PSID 挿入 (fw handle 0x54/0xfe, TCP + UDP 共通)
         // psid=5, M=4 → psid_val=0x0050, psid_mask=0x0ff0
         let params = make_v6plus_params(5, 1);
-        let cmds = TcManager::generate_tc_commands(&params, "ip6tnl0");
+        let cmds = generate_tc_commands(&params, "ip6tnl0");
         let cmd = cmds[3].to_string();
         assert!(cmd.contains("handle 0x54/0xfe fw"), "cmd = {cmd}");
         assert!(
@@ -783,7 +767,7 @@ mod tests {
     fn test_generate_tc_commands_egress_psid_zero() {
         // psid=0 → psid_val=0x0000
         let params = make_v6plus_params(0, 1);
-        let cmds = TcManager::generate_tc_commands(&params, "ip6tnl0");
+        let cmds = generate_tc_commands(&params, "ip6tnl0");
         assert!(
             cmds[3]
                 .to_string()
@@ -800,7 +784,7 @@ mod tests {
         // [22]: ingress TCP マーク付け (protocol 6, PSID match in dport)
         // psid=5, M=4 → psid_val=0x0050, psid_mask=0x0ff0
         let params = make_v6plus_params(5, 1);
-        let cmds = TcManager::generate_tc_commands(&params, "ip6tnl0");
+        let cmds = generate_tc_commands(&params, "ip6tnl0");
         let cmd = cmds[22].to_string();
         assert!(cmd.contains("ingress"), "cmd = {cmd}");
         assert!(cmd.contains("match ip protocol 6 0xff"), "cmd = {cmd}");
@@ -813,7 +797,7 @@ mod tests {
     fn test_generate_tc_commands_ingress_clear_r_area() {
         // [15]: ingress bit15 セット (fw handle 0x64/0xfe, ip dport set 0x8000 retain 0xf000)
         let params = make_v6plus_params(5, 1);
-        let cmds = TcManager::generate_tc_commands(&params, "ip6tnl0");
+        let cmds = generate_tc_commands(&params, "ip6tnl0");
         let cmd = cmds[15].to_string();
         assert!(cmd.contains("handle 0x64/0xfe fw"), "cmd = {cmd}");
         assert!(
@@ -826,7 +810,7 @@ mod tests {
     fn test_generate_tc_commands_ingress_rbit_i0() {
         // [19]: ingress R-bit i=3 — S 空間 bit12(0x1000) → C 空間 bit4(0x0010)
         let params = make_v6plus_params(5, 1);
-        let cmds = TcManager::generate_tc_commands(&params, "ip6tnl0");
+        let cmds = generate_tc_commands(&params, "ip6tnl0");
         let cmd = cmds[19].to_string();
         assert!(cmd.contains("match mark 0x64 0x000000fe"), "cmd = {cmd}");
         assert!(cmd.contains("match ip dport 0x1000 0x1000"), "cmd = {cmd}");
@@ -840,7 +824,7 @@ mod tests {
     fn test_generate_tc_commands_ingress_set_bit15() {
         // [15]: ingress bit15 セット (fw handle 0x64/0xfe, retain 0xf000)
         let params = make_v6plus_params(5, 1);
-        let cmds = TcManager::generate_tc_commands(&params, "ip6tnl0");
+        let cmds = generate_tc_commands(&params, "ip6tnl0");
         let cmd = cmds[15].to_string();
         assert!(cmd.contains("handle 0x64/0xfe fw"), "cmd = {cmd}");
         assert!(
@@ -855,7 +839,7 @@ mod tests {
     fn test_generate_tc_commands_icmp_echo_req_mark() {
         // [8]: egress ICMP echo request PSID 挿入 (match mark 0x59, offset 24)
         let params = make_v6plus_params(5, 1);
-        let cmds = TcManager::generate_tc_commands(&params, "ip6tnl0");
+        let cmds = generate_tc_commands(&params, "ip6tnl0");
         let cmd = cmds[8].to_string();
         assert!(cmd.contains("egress"), "cmd = {cmd}");
         assert!(cmd.contains("match mark 0x59 0x000000ff"), "cmd = {cmd}");
@@ -868,7 +852,7 @@ mod tests {
         // [8]: egress ICMP echo request PSID 挿入 + csum (offset 24)
         // psid=5, M=4 → psid_val=0x0050, psid_mask=0x0ff0
         let params = make_v6plus_params(5, 1);
-        let cmds = TcManager::generate_tc_commands(&params, "ip6tnl0");
+        let cmds = generate_tc_commands(&params, "ip6tnl0");
         let cmd = cmds[8].to_string();
         assert!(cmd.contains("match mark 0x59 0x000000ff"), "cmd = {cmd}");
         assert!(
@@ -884,7 +868,7 @@ mod tests {
     fn test_generate_tc_commands_icmp_echo_reply_mark() {
         // [29]: ingress ICMP echo reply マーク付け (icmp_type 0, PSID match at offset 24)
         let params = make_v6plus_params(5, 1);
-        let cmds = TcManager::generate_tc_commands(&params, "ip6tnl0");
+        let cmds = generate_tc_commands(&params, "ip6tnl0");
         let cmd = cmds[29].to_string();
         assert!(cmd.contains("ingress"), "cmd = {cmd}");
         assert!(cmd.contains("match ip protocol 1 0xff"), "cmd = {cmd}");
@@ -897,7 +881,7 @@ mod tests {
     fn test_generate_tc_commands_icmp_echo_reply_set_bit15() {
         // [23]: ingress ICMP echo reply bit15 セット + csum (fw handle 0x69/0xff, offset 24)
         let params = make_v6plus_params(5, 1);
-        let cmds = TcManager::generate_tc_commands(&params, "ip6tnl0");
+        let cmds = generate_tc_commands(&params, "ip6tnl0");
         let cmd = cmds[23].to_string();
         assert!(cmd.contains("handle 0x69/0xff fw"), "cmd = {cmd}");
         assert!(
@@ -914,7 +898,7 @@ mod tests {
         // [36]: ingress ICMP dest unreachable (type 3) マーク付け
         // inner src port at offset 48, PSID match
         let params = make_v6plus_params(5, 1);
-        let cmds = TcManager::generate_tc_commands(&params, "ip6tnl0");
+        let cmds = generate_tc_commands(&params, "ip6tnl0");
         let cmd = cmds[36].to_string();
         assert!(cmd.contains("match ip icmp_type 3 0xff"), "cmd = {cmd}");
         assert!(cmd.contains("0x0050 0x0ff0 at 48"), "cmd = {cmd}");
@@ -925,7 +909,7 @@ mod tests {
     fn test_generate_tc_commands_icmp_dest_unreach_rbit_i0() {
         // [34]: ingress ICMP type 3 R-bit i=3 — S 空間 bit12 → C 空間 bit4, offset 48
         let params = make_v6plus_params(5, 1);
-        let cmds = TcManager::generate_tc_commands(&params, "ip6tnl0");
+        let cmds = generate_tc_commands(&params, "ip6tnl0");
         let cmd = cmds[34].to_string();
         assert!(cmd.contains("match mark 0x79 0x000000ff"), "cmd = {cmd}");
         assert!(
@@ -942,7 +926,7 @@ mod tests {
     fn test_generate_tc_commands_icmp_time_exceeded_mark() {
         // [43]: ingress ICMP time exceeded (type 11) マーク付け
         let params = make_v6plus_params(5, 1);
-        let cmds = TcManager::generate_tc_commands(&params, "ip6tnl0");
+        let cmds = generate_tc_commands(&params, "ip6tnl0");
         let cmd = cmds[43].to_string();
         assert!(cmd.contains("match ip icmp_type 11 0xff"), "cmd = {cmd}");
         assert!(cmd.contains("0x0050 0x0ff0 at 48"), "cmd = {cmd}");
@@ -954,7 +938,7 @@ mod tests {
     fn test_generate_tc_commands_marks_have_consumers() {
         // skbedit で付けたマークごとに、それを処理する fw / u32 match mark フィルタがあること
         let params = make_v6plus_params(5, 1);
-        let cmds: Vec<String> = TcManager::generate_tc_commands(&params, "ip6tnl0")
+        let cmds: Vec<String> = generate_tc_commands(&params, "ip6tnl0")
             .iter()
             .map(ToString::to_string)
             .collect();
@@ -973,7 +957,7 @@ mod tests {
     #[test]
     fn test_tc_command_keeps_iface_as_single_arg() {
         let params = make_v6plus_params(5, 1);
-        let cmds = TcManager::generate_tc_commands(&params, "ip6tnl0");
+        let cmds = generate_tc_commands(&params, "ip6tnl0");
         assert_eq!(cmds[0].args(), ["qdisc", "add", "dev", "ip6tnl0", "clsact"]);
         assert_eq!(
             &cmds[1].args()[..5],
@@ -984,7 +968,7 @@ mod tests {
 
     #[test]
     fn test_generate_ruleset_uses_shared_marks() {
-        let ruleset = NftManager::new().generate_ruleset(&make_v6plus_params(5, 1), "ip6tnl0");
+        let ruleset = generate_ruleset(&make_v6plus_params(5, 1), "ip6tnl0");
         assert!(ruleset.contains("meta l4proto tcp mark set mark & 0xffffff00 | 0x54 counter"));
         assert!(ruleset.contains("meta l4proto udp mark set mark & 0xffffff00 | 0x55 counter"));
         assert!(ruleset.contains("mark set mark & 0xffffff00 | 0x59 counter"));
@@ -995,7 +979,7 @@ mod tests {
     #[test]
     fn test_generate_tc_commands_includes_ce_ipv4() {
         let params = make_v6plus_params(5, 1);
-        let cmds = TcManager::generate_tc_commands(&params, "ip6tnl0");
+        let cmds = generate_tc_commands(&params, "ip6tnl0");
         // egress PSID 挿入ルールに psid_val (0x0050) が含まれること
         assert!(cmds[3].to_string().contains("0x0050"), "cmd = {}", cmds[3]);
         // ingress TCP マーク付けルールに psid_val (0x0050) が含まれること

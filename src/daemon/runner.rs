@@ -1,7 +1,6 @@
 use std::net::Ipv6Addr;
 use std::path::Path;
 
-use nix::net::if_::if_nametoindex;
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::{mpsc, watch};
 use tracing::{debug, error, info, warn};
@@ -10,36 +9,18 @@ use crate::config::{Config, RuleSource};
 use crate::dhcpv6::{capture, lease_watcher};
 use crate::error::MapEError;
 use crate::map::rule::{MapRule, MapeParams};
-use crate::nftables::manager::{NftManager, TcManager};
 
 use super::{lifecycle, state::DaemonState};
 
 /// IA_PD プレフィックス（アドレスとプレフィックス長）
 type Prefix = (Ipv6Addr, u8);
 
-/// デーモンが使う netlink ハンドルと nft / tc マネージャ
-struct Backends {
-    rtnetlink: rtnetlink::Handle,
-    nft: NftManager,
-    tc: TcManager,
-}
-
 pub async fn run(config: Config) -> Result<(), MapEError> {
-    let wan_ifindex = if_nametoindex(config.upstream_interface.as_str()).map_err(|e| {
-        MapEError::NetlinkError(format!(
-            "if_nametoindex({}): {e}",
-            config.upstream_interface
-        ))
-    })?;
+    let wan_ifindex = crate::netlink::ifindex(&config.upstream_interface)?;
 
     let (connection, rtnetlink, _) =
         rtnetlink::new_connection().map_err(|e| MapEError::NetlinkError(e.to_string()))?;
     tokio::spawn(connection);
-    let backends = Backends {
-        rtnetlink,
-        nft: NftManager::new(),
-        tc: TcManager,
-    };
 
     let mut state = DaemonState {
         params: None,
@@ -55,10 +36,10 @@ pub async fn run(config: Config) -> Result<(), MapEError> {
     };
 
     // 起動時クリーンアップ（再起動時の冪等性確保）
-    lifecycle::startup_cleanup(&config, &backends.rtnetlink, &backends.nft, &backends.tc).await?;
+    lifecycle::startup_cleanup(&config, &rtnetlink).await?;
 
     let mut sigterm = signal(SignalKind::terminate())
-        .map_err(|e| MapEError::NetlinkError(format!("failed to install SIGTERM handler: {e}")))?;
+        .map_err(|e| MapEError::SignalError(format!("failed to install SIGTERM handler: {e}")))?;
 
     loop {
         tokio::select! {
@@ -68,7 +49,7 @@ pub async fn run(config: Config) -> Result<(), MapEError> {
                     break;
                 }
                 let prefix = *lease_rx.borrow_and_update();
-                handle_lease_change(&mut state, prefix, &config, &backends).await;
+                handle_lease_change(&mut state, prefix, &config, &rtnetlink).await;
             }
 
             // DHCPv6 capture から MAP Rule 受信（capture していなければ永遠に待つ）
@@ -86,7 +67,7 @@ pub async fn run(config: Config) -> Result<(), MapEError> {
                     // （lease_watcher はプレフィックスが変化したときしか通知しない）
                     let prefix = *lease_rx.borrow();
                     if prefix.is_some() {
-                        handle_lease_change(&mut state, prefix, &config, &backends).await;
+                        handle_lease_change(&mut state, prefix, &config, &rtnetlink).await;
                     }
                 }
             }
@@ -103,7 +84,7 @@ pub async fn run(config: Config) -> Result<(), MapEError> {
         }
     }
 
-    if let Err(e) = cleanup(&mut state, &config, &backends).await {
+    if let Err(e) = lifecycle::cleanup(&mut state, &config, &rtnetlink).await {
         error!("cleanup error: {e}");
     }
 
@@ -214,13 +195,13 @@ async fn handle_lease_change(
     state: &mut DaemonState,
     prefix: Option<Prefix>,
     config: &Config,
-    backends: &Backends,
+    rtnetlink: &rtnetlink::Handle,
 ) {
     let Some((ce_prefix, ce_prefix_len)) = prefix else {
         // リース削除 → クリーンアップ
         if state.params.is_some() {
             info!("IA_PD lease removed, cleaning up MAP-E configuration");
-            if let Err(e) = cleanup(state, config, backends).await {
+            if let Err(e) = lifecycle::cleanup(state, config, rtnetlink).await {
                 error!("cleanup error: {e}");
             }
         }
@@ -236,8 +217,7 @@ async fn handle_lease_change(
     );
 
     // 未適用なら apply、適用済みなら差分更新
-    let Backends { rtnetlink, nft, tc } = backends;
-    if let Err(e) = lifecycle::update(state, new_params, config, rtnetlink, nft, tc).await {
+    if let Err(e) = lifecycle::update(state, new_params, config, rtnetlink).await {
         error!("failed to apply MAP-E configuration: {e}");
     }
 }
@@ -274,15 +254,6 @@ fn compute_params(
         warn!("no usable MAP rule for the IA_PD prefix {ce_prefix}/{ce_prefix_len}");
     }
     params
-}
-
-async fn cleanup(
-    state: &mut DaemonState,
-    config: &Config,
-    backends: &Backends,
-) -> Result<(), MapEError> {
-    let Backends { rtnetlink, nft, tc } = backends;
-    lifecycle::cleanup(state, config, rtnetlink, nft, tc).await
 }
 
 /// 最長プレフィックスマッチで MAP Rule を選択し、MapeParams を計算する

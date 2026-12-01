@@ -2,7 +2,6 @@ use std::net::Ipv6Addr;
 
 use netlink_packet_route::IpProtocol;
 use netlink_packet_route::link::{InfoData, InfoIpTunnel, InfoKind, Ip6TunnelFlags, LinkMessage};
-use nix::net::if_::if_nametoindex;
 use rtnetlink::{Handle, LinkMessageBuilder, LinkUnspec};
 
 use crate::error::MapEError;
@@ -51,14 +50,9 @@ fn ip6tnl_builder() -> LinkMessageBuilder<LinkUnspec> {
 ///
 /// RTM_GETLINK は使わない。応答のリンクメッセージを netlink-packet-route が解析すると、
 /// クレートが知らない新しいカーネルの属性（IFLA_INET6_CONF の拡張など）で警告が出るため。
-fn get_link_index(name: &str) -> Result<u32, MapEError> {
-    if_nametoindex(name)
-        .map_err(|e| MapEError::NetlinkError(format!("interface not found: {name}: {e}")))
-}
-
 /// 名前のインターフェースが存在すれば削除する
 async fn delete_link_if_exists(handle: &Handle, name: &str) -> Result<(), MapEError> {
-    let Ok(ifindex) = get_link_index(name) else {
+    let Ok(ifindex) = super::ifindex(name) else {
         return Ok(());
     };
     handle
@@ -87,7 +81,7 @@ pub async fn create_tunnel(
         .await
         .map_err(|e| MapEError::NetlinkError(e.to_string()))?;
 
-    let ifindex = get_link_index(name)?;
+    let ifindex = super::ifindex(name)?;
 
     if let Some(mtu_val) = mtu {
         handle

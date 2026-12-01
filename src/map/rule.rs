@@ -44,7 +44,7 @@ impl MapRule {
         } = self.port_params;
         // キャッシュファイル由来のルールはパーサーの検証を経ていないため、ここでも確認する
         if u16::from(psid_offset) + u16::from(psid_len) >= 16 {
-            return Err(MapEError::InvalidConfig(format!(
+            return Err(MapEError::InvalidMapRule(format!(
                 "psid_offset + psid_len must be < 16 (got {psid_offset} + {psid_len})"
             )));
         }
@@ -295,7 +295,7 @@ mod tests {
         let mut rule = v6plus_rule(false);
         rule.port_params.psid_offset = 8;
         let r = rule.try_compute(ce_prefix(), 80, 1023, false);
-        assert!(matches!(r, Err(MapEError::InvalidConfig(_))));
+        assert!(matches!(r, Err(MapEError::InvalidMapRule(_))));
     }
 
     #[test]

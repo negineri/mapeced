@@ -4,7 +4,7 @@ use crate::config::Config;
 use crate::error::MapEError;
 use crate::map::rule::MapeParams;
 use crate::netlink::{addr, route, tunnel};
-use crate::nftables::manager::{NftManager, TcManager};
+use crate::nftables::manager as nftables;
 
 use super::state::DaemonState;
 
@@ -14,8 +14,6 @@ pub async fn apply(
     new_params: MapeParams,
     config: &Config,
     rtnetlink: &rtnetlink::Handle,
-    nft: &NftManager,
-    tc: &TcManager,
 ) -> Result<(), MapEError> {
     // トンネル作成（既存があれば削除して再作成）
     let tunnel_ifindex = tunnel::ensure_tunnel(
@@ -38,8 +36,8 @@ pub async fn apply(
     add_fmr_route(rtnetlink, &new_params, tunnel_ifindex).await?;
 
     // nftables + tc
-    nft.apply(&new_params, &config.tunnel_interface).await?;
-    tc.apply(&new_params, &config.tunnel_interface).await?;
+    nftables::apply_ruleset(&new_params, &config.tunnel_interface).await?;
+    nftables::apply_tc(&new_params, &config.tunnel_interface).await?;
 
     state.params = Some(new_params);
     info!("MAP-E configuration applied");
@@ -54,12 +52,10 @@ pub async fn update(
     new_params: MapeParams,
     config: &Config,
     rtnetlink: &rtnetlink::Handle,
-    nft: &NftManager,
-    tc: &TcManager,
 ) -> Result<(), MapEError> {
     let (Some(old_params), Some(tunnel_ifindex)) = (state.params.as_ref(), state.tunnel_ifindex)
     else {
-        return apply(state, new_params, config, rtnetlink, nft, tc).await;
+        return apply(state, new_params, config, rtnetlink).await;
     };
 
     match params_diff(old_params, &new_params) {
@@ -86,8 +82,8 @@ pub async fn update(
         }
         ParamsDiff::CeIpv6Changed => {
             // IPv4・PSID・ポートセットも連動して変わるため、全撤去して再適用する。
-            cleanup(state, config, rtnetlink, nft, tc).await?;
-            apply(state, new_params, config, rtnetlink, nft, tc).await?;
+            cleanup(state, config, rtnetlink).await?;
+            apply(state, new_params, config, rtnetlink).await?;
             info!("MAP-E configuration updated (CE IPv6 changed)");
         }
     }
@@ -100,16 +96,14 @@ pub async fn cleanup(
     state: &mut DaemonState,
     config: &Config,
     rtnetlink: &rtnetlink::Handle,
-    nft: &NftManager,
-    tc: &TcManager,
 ) -> Result<(), MapEError> {
     let Some(params) = state.params.take() else {
         return Ok(());
     };
     let tunnel_ifindex = state.tunnel_ifindex.take();
 
-    tc.cleanup(&config.tunnel_interface).await;
-    nft.delete_table().await?;
+    nftables::cleanup_tc(&config.tunnel_interface).await;
+    nftables::delete_table().await?;
 
     if let Some(idx) = tunnel_ifindex {
         let _ = route::del_default_route(rtnetlink, idx).await;
@@ -151,16 +145,12 @@ async fn del_fmr_route(rtnetlink: &rtnetlink::Handle, params: &MapeParams, tunne
 pub async fn startup_cleanup(
     config: &Config,
     rtnetlink: &rtnetlink::Handle,
-    nft: &NftManager,
-    tc: &TcManager,
 ) -> Result<(), MapEError> {
-    use nix::net::if_::if_nametoindex;
-
-    nft.delete_table().await?;
+    nftables::delete_table().await?;
 
     // 既存トンネルがあれば tc + トンネル削除
-    if if_nametoindex(config.tunnel_interface.as_str()).is_ok() {
-        tc.cleanup(&config.tunnel_interface).await;
+    if crate::netlink::ifindex(&config.tunnel_interface).is_ok() {
+        nftables::cleanup_tc(&config.tunnel_interface).await;
         let _ = tunnel::delete_tunnel(rtnetlink, &config.tunnel_interface).await;
     }
 

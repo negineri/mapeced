@@ -13,7 +13,6 @@ use mapeced::daemon::lifecycle::{apply, cleanup, startup_cleanup, update};
 use mapeced::daemon::state::DaemonState;
 use mapeced::map::rule::{MapRule, MapeParams, PortParams};
 use mapeced::map::static_rules::CeCalcMethod;
-use mapeced::nftables::manager::{NftManager, TcManager};
 
 use common::{
     TestNetns, default_route_exists, fmr_route_exists, ipv4_addr_exists, ipv6_addr_exists,
@@ -162,8 +161,6 @@ async fn lc_01_apply_rfc7597() {
     tokio::spawn(conn);
 
     let config = test_config();
-    let nft = NftManager::new();
-    let tc = TcManager;
     let params = rfc_params();
 
     let mut state = DaemonState {
@@ -173,7 +170,7 @@ async fn lc_01_apply_rfc7597() {
         wan_ifindex: LO_IFINDEX,
     };
 
-    apply(&mut state, params.clone(), &config, &handle, &nft, &tc)
+    apply(&mut state, params.clone(), &config, &handle)
         .await
         .expect("apply failed");
 
@@ -190,8 +187,6 @@ async fn lc_02_apply_v6plus_ce_addr() {
     tokio::spawn(conn);
 
     let config = test_config();
-    let nft = NftManager::new();
-    let tc = TcManager;
     let params = v6plus_params();
     let expected_ce_ipv6 = params.ce_ipv6_addr;
 
@@ -202,7 +197,7 @@ async fn lc_02_apply_v6plus_ce_addr() {
         wan_ifindex: LO_IFINDEX,
     };
 
-    apply(&mut state, params.clone(), &config, &handle, &nft, &tc)
+    apply(&mut state, params.clone(), &config, &handle)
         .await
         .expect("apply (v6plus) failed");
 
@@ -227,8 +222,6 @@ async fn lc_03_apply_with_fmr() {
     tokio::spawn(conn);
 
     let config = test_config();
-    let nft = NftManager::new();
-    let tc = TcManager;
     let params = fmr_params();
 
     let mut state = DaemonState {
@@ -238,7 +231,7 @@ async fn lc_03_apply_with_fmr() {
         wan_ifindex: LO_IFINDEX,
     };
 
-    apply(&mut state, params.clone(), &config, &handle, &nft, &tc)
+    apply(&mut state, params.clone(), &config, &handle)
         .await
         .expect("apply with FMR failed");
 
@@ -255,8 +248,6 @@ async fn lc_04_update_br_change() {
     tokio::spawn(conn);
 
     let config = test_config();
-    let nft = NftManager::new();
-    let tc = TcManager;
     let params1 = rfc_params();
 
     let mut state = DaemonState {
@@ -266,7 +257,7 @@ async fn lc_04_update_br_change() {
         wan_ifindex: LO_IFINDEX,
     };
 
-    apply(&mut state, params1.clone(), &config, &handle, &nft, &tc)
+    apply(&mut state, params1.clone(), &config, &handle)
         .await
         .expect("apply failed");
 
@@ -274,7 +265,7 @@ async fn lc_04_update_br_change() {
     let mut params2 = params1;
     params2.br_ipv6_addr = "2404:9200:225:100::65".parse().unwrap();
 
-    update(&mut state, params2, &config, &handle, &nft, &tc)
+    update(&mut state, params2, &config, &handle)
         .await
         .expect("update (BR change) failed");
 
@@ -294,8 +285,6 @@ async fn lc_05_update_ce_ipv6_change() {
     tokio::spawn(conn);
 
     let config = test_config();
-    let nft = NftManager::new();
-    let tc = TcManager;
     let params1 = rfc_params(); // PSID=5
     let old_ce_ipv6 = params1.ce_ipv6_addr;
 
@@ -306,7 +295,7 @@ async fn lc_05_update_ce_ipv6_change() {
         wan_ifindex: LO_IFINDEX,
     };
 
-    apply(&mut state, params1, &config, &handle, &nft, &tc)
+    apply(&mut state, params1, &config, &handle)
         .await
         .expect("apply failed");
 
@@ -334,7 +323,7 @@ async fn lc_05_update_ce_ipv6_change() {
         "CE IPv6 should differ between params"
     );
 
-    update(&mut state, params2.clone(), &config, &handle, &nft, &tc)
+    update(&mut state, params2.clone(), &config, &handle)
         .await
         .expect("update (CE IPv6 change) failed");
 
@@ -361,8 +350,6 @@ async fn lc_06_update_fmr_none_to_some() {
     tokio::spawn(conn);
 
     let config = test_config();
-    let nft = NftManager::new();
-    let tc = TcManager;
 
     let params_no_fmr = rfc_params(); // is_fmr=false
     let mut state = DaemonState {
@@ -372,7 +359,7 @@ async fn lc_06_update_fmr_none_to_some() {
         wan_ifindex: LO_IFINDEX,
     };
 
-    apply(&mut state, params_no_fmr, &config, &handle, &nft, &tc)
+    apply(&mut state, params_no_fmr, &config, &handle)
         .await
         .expect("apply (no FMR) failed");
 
@@ -381,7 +368,7 @@ async fn lc_06_update_fmr_none_to_some() {
     let fmr = params_with_fmr.fmr.expect("fmr_params should have FMR");
     let (fmr_prefix, fmr_len) = (fmr.addr, fmr.len);
 
-    update(&mut state, params_with_fmr, &config, &handle, &nft, &tc)
+    update(&mut state, params_with_fmr, &config, &handle)
         .await
         .expect("update (add FMR) failed");
 
@@ -401,8 +388,6 @@ async fn lc_07_update_fmr_some_to_none() {
     tokio::spawn(conn);
 
     let config = test_config();
-    let nft = NftManager::new();
-    let tc = TcManager;
 
     let params_with_fmr = fmr_params(); // is_fmr=true
     let fmr = params_with_fmr.fmr.expect("fmr_params should have FMR");
@@ -415,7 +400,7 @@ async fn lc_07_update_fmr_some_to_none() {
         wan_ifindex: LO_IFINDEX,
     };
 
-    apply(&mut state, params_with_fmr, &config, &handle, &nft, &tc)
+    apply(&mut state, params_with_fmr, &config, &handle)
         .await
         .expect("apply (with FMR) failed");
 
@@ -444,7 +429,7 @@ async fn lc_07_update_fmr_some_to_none() {
     .try_compute("2404:9200:225:100::".parse().unwrap(), 80, 1023, false)
     .expect("params_no_fmr: try_compute failed");
 
-    update(&mut state, params_no_fmr, &config, &handle, &nft, &tc)
+    update(&mut state, params_no_fmr, &config, &handle)
         .await
         .expect("update (remove FMR) failed");
 
@@ -464,8 +449,6 @@ async fn lc_08_update_no_change_is_noop() {
     tokio::spawn(conn);
 
     let config = test_config();
-    let nft = NftManager::new();
-    let tc = TcManager;
     let params = rfc_params();
 
     let mut state = DaemonState {
@@ -475,14 +458,14 @@ async fn lc_08_update_no_change_is_noop() {
         wan_ifindex: LO_IFINDEX,
     };
 
-    apply(&mut state, params.clone(), &config, &handle, &nft, &tc)
+    apply(&mut state, params.clone(), &config, &handle)
         .await
         .expect("apply failed");
 
     let tnl_idx_before = state.tunnel_ifindex;
 
     // 同じパラメータで update → NoChange
-    update(&mut state, params.clone(), &config, &handle, &nft, &tc)
+    update(&mut state, params.clone(), &config, &handle)
         .await
         .expect("update (no change) failed");
 
@@ -506,8 +489,6 @@ async fn lc_09_cleanup_after_apply() {
     tokio::spawn(conn);
 
     let config = test_config();
-    let nft = NftManager::new();
-    let tc = TcManager;
     let params = rfc_params();
 
     let mut state = DaemonState {
@@ -517,11 +498,11 @@ async fn lc_09_cleanup_after_apply() {
         wan_ifindex: LO_IFINDEX,
     };
 
-    apply(&mut state, params.clone(), &config, &handle, &nft, &tc)
+    apply(&mut state, params.clone(), &config, &handle)
         .await
         .expect("apply failed");
 
-    cleanup(&mut state, &config, &handle, &nft, &tc)
+    cleanup(&mut state, &config, &handle)
         .await
         .expect("cleanup failed");
 
@@ -537,8 +518,6 @@ async fn lc_10_cleanup_without_apply_is_ok() {
     tokio::spawn(conn);
 
     let config = test_config();
-    let nft = NftManager::new();
-    let tc = TcManager;
 
     let mut state = DaemonState {
         params: None,
@@ -548,7 +527,7 @@ async fn lc_10_cleanup_without_apply_is_ok() {
     };
 
     // params = None のまま cleanup → エラーにならず即 Ok
-    cleanup(&mut state, &config, &handle, &nft, &tc)
+    cleanup(&mut state, &config, &handle)
         .await
         .expect("cleanup without apply should succeed");
 }
@@ -562,8 +541,6 @@ async fn lc_11_apply_cleanup_apply() {
     tokio::spawn(conn);
 
     let config = test_config();
-    let nft = NftManager::new();
-    let tc = TcManager;
     let params = rfc_params();
 
     let mut state = DaemonState {
@@ -574,19 +551,19 @@ async fn lc_11_apply_cleanup_apply() {
     };
 
     // 1st apply
-    apply(&mut state, params.clone(), &config, &handle, &nft, &tc)
+    apply(&mut state, params.clone(), &config, &handle)
         .await
         .expect("first apply failed");
 
     // cleanup
-    cleanup(&mut state, &config, &handle, &nft, &tc)
+    cleanup(&mut state, &config, &handle)
         .await
         .expect("cleanup failed");
 
     assert_fully_cleaned(&handle, &params).await;
 
     // 2nd apply
-    apply(&mut state, params.clone(), &config, &handle, &nft, &tc)
+    apply(&mut state, params.clone(), &config, &handle)
         .await
         .expect("second apply failed");
 
@@ -605,8 +582,6 @@ async fn lc_12_startup_cleanup_removes_stale_config() {
     tokio::spawn(conn);
 
     let config = test_config();
-    let nft = NftManager::new();
-    let tc = TcManager;
     let params = rfc_params();
 
     let mut state = DaemonState {
@@ -617,7 +592,7 @@ async fn lc_12_startup_cleanup_removes_stale_config() {
     };
 
     // apply() で設定を作る（"前回起動時の残存設定" に見立てる）
-    apply(&mut state, params.clone(), &config, &handle, &nft, &tc)
+    apply(&mut state, params.clone(), &config, &handle)
         .await
         .expect("apply failed");
     assert!(
@@ -626,7 +601,7 @@ async fn lc_12_startup_cleanup_removes_stale_config() {
     );
 
     // startup_cleanup() → 残存設定を除去
-    startup_cleanup(&config, &handle, &nft, &tc)
+    startup_cleanup(&config, &handle)
         .await
         .expect("startup_cleanup failed");
 
@@ -657,8 +632,6 @@ async fn lc_13_apply_cleanup_fixed_ip() {
     tokio::spawn(conn);
 
     let config = test_config();
-    let nft = NftManager::new();
-    let tc = TcManager;
     let params = MapeParams::fixed_ip(
         "2404:9200:225:100::".parse().unwrap(),
         56,
@@ -675,7 +648,7 @@ async fn lc_13_apply_cleanup_fixed_ip() {
         wan_ifindex: LO_IFINDEX,
     };
 
-    apply(&mut state, params.clone(), &config, &handle, &nft, &tc)
+    apply(&mut state, params.clone(), &config, &handle)
         .await
         .expect("apply failed");
 
@@ -701,7 +674,7 @@ async fn lc_13_apply_cleanup_fixed_ip() {
         "tc clsact should not be configured in fixed IP mode"
     );
 
-    cleanup(&mut state, &config, &handle, &nft, &tc)
+    cleanup(&mut state, &config, &handle)
         .await
         .expect("cleanup failed");
     assert_fully_cleaned(&handle, &params).await;
