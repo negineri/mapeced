@@ -3,6 +3,7 @@ use std::path::Path;
 
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::{mpsc, watch};
+use tokio::task::JoinHandle;
 use tracing::{debug, error, info, warn};
 
 use crate::config::{Config, RuleSource};
@@ -23,16 +24,18 @@ pub async fn run(config: Config) -> Result<(), MapEError> {
     tokio::spawn(connection);
 
     let mut state = DaemonState {
-        params: None,
+        applied: None,
         pending_map_rules: initial_rules(&config),
-        tunnel_ifindex: None,
         wan_ifindex,
     };
 
-    let mut lease_rx = spawn_lease_watcher(&config);
-    let mut capture_rx = match config.rule_source() {
-        RuleSource::Dhcpv6 { .. } => Some(spawn_capture(&config)),
-        RuleSource::FixedIp(_) | RuleSource::StaticRules => None,
+    let (mut lease_rx, lease_handle) = spawn_lease_watcher(&config);
+    let (mut capture_rx, mut capture_handle) = match config.rule_source() {
+        RuleSource::Dhcpv6 { .. } => {
+            let (rx, handle) = spawn_capture(&config);
+            (Some(rx), Some(handle))
+        }
+        RuleSource::FixedIp(_) | RuleSource::StaticRules => (None, None),
     };
 
     // 起動時クリーンアップ（再起動時の冪等性確保）
@@ -41,11 +44,14 @@ pub async fn run(config: Config) -> Result<(), MapEError> {
     let mut sigterm = signal(SignalKind::terminate())
         .map_err(|e| MapEError::SignalError(format!("failed to install SIGTERM handler: {e}")))?;
 
+    let mut exit_err: Option<MapEError> = None;
+
     loop {
         tokio::select! {
             // IA_PD プレフィックス変化
             result = lease_rx.changed() => {
                 if result.is_err() {
+                    exit_err = Some(resolve_task_failure(lease_handle, "lease_watcher").await);
                     break;
                 }
                 let prefix = *lease_rx.borrow_and_update();
@@ -53,21 +59,44 @@ pub async fn run(config: Config) -> Result<(), MapEError> {
             }
 
             // DHCPv6 capture から MAP Rule 受信（capture していなければ永遠に待つ）
-            Some(rules) = recv_or_pending(capture_rx.as_mut()) => {
-                if rules == state.pending_map_rules {
-                    debug!("received unchanged MAP rules from DHCPv6 capture");
-                } else {
-                    info!("received {} MAP rules from DHCPv6 capture", rules.len());
-                    if let RuleSource::Dhcpv6 { cache_file: Some(path) } = config.rule_source() {
-                        save_cached_rules(path, &rules);
+            capture_msg = recv_or_pending(capture_rx.as_mut()) => {
+                match capture_msg {
+                    Some(rules) if rules.is_empty() => {
+                        warn!("ignoring empty MAP rules from DHCPv6 capture");
                     }
-                    state.pending_map_rules = rules;
+                    Some(rules) => {
+                        if rules == state.pending_map_rules {
+                            debug!("received unchanged MAP rules from DHCPv6 capture");
+                        } else {
+                            info!("received {} MAP rules from DHCPv6 capture", rules.len());
+                            if let RuleSource::Dhcpv6 { cache_file: Some(path) } = config.rule_source() {
+                                save_cached_rules(path, &rules);
+                            }
+                            state.pending_map_rules = rules;
 
-                    // プレフィックスが先に届いていた場合に備え、新しいルールで計算し直す
-                    // （lease_watcher はプレフィックスが変化したときしか通知しない）
-                    let prefix = *lease_rx.borrow();
-                    if prefix.is_some() {
-                        handle_lease_change(&mut state, prefix, &config, &rtnetlink).await;
+                            // プレフィックスが先に届いていた場合に備え、新しいルールで計算し直す
+                            // （lease_watcher はプレフィックスが変化したときしか通知しない）
+                            let prefix = *lease_rx.borrow();
+                            if prefix.is_some() {
+                                handle_lease_change(&mut state, prefix, &config, &rtnetlink).await;
+                            }
+                        }
+                    }
+                    None => {
+                        // capture タスク終了: 受信チャンネルを無効化してビジースピンを防ぐ
+                        capture_rx = None;
+                        let err = match capture_handle.take() {
+                            Some(handle) => resolve_task_failure(handle, "dhcpv6 capture").await,
+                            None => MapEError::CaptureError(
+                                "dhcpv6 capture task exited unexpectedly".to_string(),
+                            ),
+                        };
+                        if state.pending_map_rules.is_empty() {
+                            error!("dhcpv6 capture failed with no cached rules: {err}");
+                            exit_err = Some(err);
+                            break;
+                        }
+                        error!("dhcpv6 capture stopped (continuing with existing rules): {err}");
                     }
                 }
             }
@@ -88,7 +117,10 @@ pub async fn run(config: Config) -> Result<(), MapEError> {
         error!("cleanup error: {e}");
     }
 
-    Ok(())
+    match exit_err {
+        Some(err) => Err(err),
+        None => Ok(()),
+    }
 }
 
 /// 起動時点で使える MAP Rule を用意する
@@ -159,27 +191,53 @@ fn save_cached_rules(path: &Path, rules: &[MapRule]) {
 }
 
 /// IA_PD プレフィックスを監視するタスクを起動する
-fn spawn_lease_watcher(config: &Config) -> watch::Receiver<Option<Prefix>> {
+fn spawn_lease_watcher(
+    config: &Config,
+) -> (
+    watch::Receiver<Option<Prefix>>,
+    JoinHandle<Result<(), MapEError>>,
+) {
     let (tx, rx) = watch::channel(None);
     let upstream = config.upstream_interface.clone();
-    tokio::spawn(async move {
-        if let Err(e) = lease_watcher::run_lease_watcher(&upstream, tx).await {
+    let handle = tokio::spawn(async move {
+        let res = lease_watcher::run_lease_watcher(&upstream, tx).await;
+        if let Err(ref e) = res {
             error!("lease_watcher error: {e}");
         }
+        res
     });
-    rx
+    (rx, handle)
 }
 
 /// DHCPv6 から MAP Rule を取り出すキャプチャタスクを起動する
-fn spawn_capture(config: &Config) -> mpsc::Receiver<Vec<MapRule>> {
+fn spawn_capture(
+    config: &Config,
+) -> (
+    mpsc::Receiver<Vec<MapRule>>,
+    JoinHandle<Result<(), MapEError>>,
+) {
     let (tx, rx) = mpsc::channel(16);
     let upstream = config.upstream_interface.clone();
-    tokio::spawn(async move {
-        if let Err(e) = capture::run_capture(&upstream, tx).await {
+    let handle = tokio::spawn(async move {
+        let res = capture::run_capture(&upstream, tx).await;
+        if let Err(ref e) = res {
             error!("capture error: {e}");
         }
+        res
     });
-    rx
+    (rx, handle)
+}
+
+/// 終了したバックグラウンドタスクからエラー原因を取り出す
+async fn resolve_task_failure(
+    handle: JoinHandle<Result<(), MapEError>>,
+    task_name: &str,
+) -> MapEError {
+    match handle.await {
+        Ok(Err(e)) => e,
+        Ok(Ok(())) => MapEError::DbusError(format!("{task_name} exited unexpectedly")),
+        Err(join_err) => MapEError::DbusError(format!("{task_name} task panicked: {join_err}")),
+    }
 }
 
 /// 受信側があれば受信を待ち、なければ永遠に待つ（`select!` 用）
@@ -199,7 +257,7 @@ async fn handle_lease_change(
 ) {
     let Some((ce_prefix, ce_prefix_len)) = prefix else {
         // リース削除 → クリーンアップ
-        if state.params.is_some() {
+        if state.applied.is_some() {
             info!("IA_PD lease removed, cleaning up MAP-E configuration");
             if let Err(e) = lifecycle::cleanup(state, config, rtnetlink).await {
                 error!("cleanup error: {e}");
@@ -209,6 +267,15 @@ async fn handle_lease_change(
     };
 
     let Some(new_params) = compute_params(state, config, ce_prefix, ce_prefix_len) else {
+        // 新プレフィックスに有効なパラメータを計算できない場合、旧設定が残らないよう撤去する
+        if state.applied.is_some() {
+            warn!(
+                "cleaning up stale MAP-E configuration because no usable params exist for {ce_prefix}/{ce_prefix_len}"
+            );
+            if let Err(e) = lifecycle::cleanup(state, config, rtnetlink).await {
+                error!("cleanup error: {e}");
+            }
+        }
         return;
     };
     info!(
@@ -298,6 +365,7 @@ fn ipv6_prefix_matches(addr: Ipv6Addr, prefix: Ipv6Addr, prefix_len: u8) -> bool
 #[cfg(test)]
 mod tests {
     use super::{ipv6_prefix_matches, load_cached_rules, save_cached_rules};
+    use crate::error::MapEError;
     use crate::map::rule::{MapRule, PortParams};
     use std::net::{Ipv4Addr, Ipv6Addr};
 
@@ -370,5 +438,27 @@ mod tests {
         let addr: Ipv6Addr = "2001:db8::1".parse().unwrap();
         let prefix: Ipv6Addr = "::".parse().unwrap();
         assert!(ipv6_prefix_matches(addr, prefix, 0));
+    }
+
+    #[tokio::test]
+    async fn test_resolve_task_failure_propagates_error() {
+        let handle = tokio::spawn(async { Err(MapEError::DbusError("bus closed".to_string())) });
+        let err = super::resolve_task_failure(handle, "lease_watcher").await;
+        assert!(matches!(err, MapEError::DbusError(ref msg) if msg == "bus closed"));
+    }
+
+    #[tokio::test]
+    async fn test_resolve_task_failure_unexpected_ok_is_error() {
+        let handle = tokio::spawn(async { Ok(()) });
+        let err = super::resolve_task_failure(handle, "lease_watcher").await;
+        assert!(matches!(err, MapEError::DbusError(ref msg) if msg.contains("lease_watcher")));
+    }
+
+    #[tokio::test]
+    async fn test_recv_or_pending_returns_none_when_sender_dropped() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<MapRule>>(1);
+        drop(tx);
+        let mut rx_opt = Some(&mut rx);
+        assert_eq!(super::recv_or_pending(rx_opt.take()).await, None);
     }
 }

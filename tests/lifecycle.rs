@@ -164,9 +164,8 @@ async fn lc_01_apply_rfc7597() {
     let params = rfc_params();
 
     let mut state = DaemonState {
-        params: None,
+        applied: None,
         pending_map_rules: vec![],
-        tunnel_ifindex: None,
         wan_ifindex: LO_IFINDEX,
     };
 
@@ -174,7 +173,11 @@ async fn lc_01_apply_rfc7597() {
         .await
         .expect("apply failed");
 
-    let tunnel_ifindex = state.tunnel_ifindex.expect("tunnel_ifindex should be set");
+    let tunnel_ifindex = state
+        .applied
+        .as_ref()
+        .expect("applied state should be set")
+        .tunnel_ifindex;
     assert_fully_applied(&handle, &params, tunnel_ifindex).await;
 }
 
@@ -191,9 +194,8 @@ async fn lc_02_apply_v6plus_ce_addr() {
     let expected_ce_ipv6 = params.ce_ipv6_addr;
 
     let mut state = DaemonState {
-        params: None,
+        applied: None,
         pending_map_rules: vec![],
-        tunnel_ifindex: None,
         wan_ifindex: LO_IFINDEX,
     };
 
@@ -225,9 +227,8 @@ async fn lc_03_apply_with_fmr() {
     let params = fmr_params();
 
     let mut state = DaemonState {
-        params: None,
+        applied: None,
         pending_map_rules: vec![],
-        tunnel_ifindex: None,
         wan_ifindex: LO_IFINDEX,
     };
 
@@ -235,7 +236,11 @@ async fn lc_03_apply_with_fmr() {
         .await
         .expect("apply with FMR failed");
 
-    let tnl_idx = state.tunnel_ifindex.expect("tunnel_ifindex should be set");
+    let tnl_idx = state
+        .applied
+        .as_ref()
+        .expect("applied state should be set")
+        .tunnel_ifindex;
     assert_fully_applied(&handle, &params, tnl_idx).await;
 }
 
@@ -251,9 +256,8 @@ async fn lc_04_update_br_change() {
     let params1 = rfc_params();
 
     let mut state = DaemonState {
-        params: None,
+        applied: None,
         pending_map_rules: vec![],
-        tunnel_ifindex: None,
         wan_ifindex: LO_IFINDEX,
     };
 
@@ -289,9 +293,8 @@ async fn lc_05_update_ce_ipv6_change() {
     let old_ce_ipv6 = params1.ce_ipv6_addr;
 
     let mut state = DaemonState {
-        params: None,
+        applied: None,
         pending_map_rules: vec![],
-        tunnel_ifindex: None,
         wan_ifindex: LO_IFINDEX,
     };
 
@@ -327,7 +330,11 @@ async fn lc_05_update_ce_ipv6_change() {
         .await
         .expect("update (CE IPv6 change) failed");
 
-    let new_tnl_idx = state.tunnel_ifindex.expect("tunnel_ifindex should be set");
+    let new_tnl_idx = state
+        .applied
+        .as_ref()
+        .expect("applied state should be set")
+        .tunnel_ifindex;
     // 新しい CE IPv6 が WAN に付与されている
     assert!(
         ipv6_addr_exists(&handle, LO_IFINDEX, new_ce_ipv6).await,
@@ -353,9 +360,8 @@ async fn lc_06_update_fmr_none_to_some() {
 
     let params_no_fmr = rfc_params(); // is_fmr=false
     let mut state = DaemonState {
-        params: None,
+        applied: None,
         pending_map_rules: vec![],
-        tunnel_ifindex: None,
         wan_ifindex: LO_IFINDEX,
     };
 
@@ -372,7 +378,11 @@ async fn lc_06_update_fmr_none_to_some() {
         .await
         .expect("update (add FMR) failed");
 
-    let tnl_idx = state.tunnel_ifindex.expect("tunnel_ifindex should be set");
+    let tnl_idx = state
+        .applied
+        .as_ref()
+        .expect("applied state should be set")
+        .tunnel_ifindex;
     assert!(
         fmr_route_exists(&handle, fmr_prefix, fmr_len, tnl_idx).await,
         "FMR route should be added after update"
@@ -394,9 +404,8 @@ async fn lc_07_update_fmr_some_to_none() {
     let (fmr_prefix, fmr_len) = (fmr.addr, fmr.len);
 
     let mut state = DaemonState {
-        params: None,
+        applied: None,
         pending_map_rules: vec![],
-        tunnel_ifindex: None,
         wan_ifindex: LO_IFINDEX,
     };
 
@@ -404,7 +413,11 @@ async fn lc_07_update_fmr_some_to_none() {
         .await
         .expect("apply (with FMR) failed");
 
-    let tnl_idx_before = state.tunnel_ifindex.expect("tunnel_ifindex should be set");
+    let tnl_idx_before = state
+        .applied
+        .as_ref()
+        .expect("applied state should be set")
+        .tunnel_ifindex;
     assert!(
         fmr_route_exists(&handle, fmr_prefix, fmr_len, tnl_idx_before).await,
         "FMR route should exist before update"
@@ -433,7 +446,11 @@ async fn lc_07_update_fmr_some_to_none() {
         .await
         .expect("update (remove FMR) failed");
 
-    let new_tnl_idx = state.tunnel_ifindex.expect("tunnel_ifindex after update");
+    let new_tnl_idx = state
+        .applied
+        .as_ref()
+        .expect("applied state after update")
+        .tunnel_ifindex;
     assert!(
         !fmr_route_exists(&handle, fmr_prefix, fmr_len, new_tnl_idx).await,
         "FMR route should be removed after update to no-FMR params"
@@ -452,9 +469,8 @@ async fn lc_08_update_no_change_is_noop() {
     let params = rfc_params();
 
     let mut state = DaemonState {
-        params: None,
+        applied: None,
         pending_map_rules: vec![],
-        tunnel_ifindex: None,
         wan_ifindex: LO_IFINDEX,
     };
 
@@ -462,7 +478,7 @@ async fn lc_08_update_no_change_is_noop() {
         .await
         .expect("apply failed");
 
-    let tnl_idx_before = state.tunnel_ifindex;
+    let tnl_idx_before = state.applied.as_ref().map(|a| a.tunnel_ifindex);
 
     // 同じパラメータで update → NoChange
     update(&mut state, params.clone(), &config, &handle)
@@ -471,7 +487,8 @@ async fn lc_08_update_no_change_is_noop() {
 
     // トンネル ifindex が変わっていない（再作成されていない）
     assert_eq!(
-        state.tunnel_ifindex, tnl_idx_before,
+        state.applied.as_ref().map(|a| a.tunnel_ifindex),
+        tnl_idx_before,
         "tunnel_ifindex should not change for NoChange update"
     );
     assert!(
@@ -492,9 +509,8 @@ async fn lc_09_cleanup_after_apply() {
     let params = rfc_params();
 
     let mut state = DaemonState {
-        params: None,
+        applied: None,
         pending_map_rules: vec![],
-        tunnel_ifindex: None,
         wan_ifindex: LO_IFINDEX,
     };
 
@@ -520,9 +536,8 @@ async fn lc_10_cleanup_without_apply_is_ok() {
     let config = test_config();
 
     let mut state = DaemonState {
-        params: None,
+        applied: None,
         pending_map_rules: vec![],
-        tunnel_ifindex: None,
         wan_ifindex: LO_IFINDEX,
     };
 
@@ -544,9 +559,8 @@ async fn lc_11_apply_cleanup_apply() {
     let params = rfc_params();
 
     let mut state = DaemonState {
-        params: None,
+        applied: None,
         pending_map_rules: vec![],
-        tunnel_ifindex: None,
         wan_ifindex: LO_IFINDEX,
     };
 
@@ -568,8 +582,10 @@ async fn lc_11_apply_cleanup_apply() {
         .expect("second apply failed");
 
     let tnl_idx = state
-        .tunnel_ifindex
-        .expect("tunnel_ifindex after 2nd apply");
+        .applied
+        .as_ref()
+        .expect("applied state after 2nd apply")
+        .tunnel_ifindex;
     assert_fully_applied(&handle, &params, tnl_idx).await;
 }
 
@@ -585,9 +601,8 @@ async fn lc_12_startup_cleanup_removes_stale_config() {
     let params = rfc_params();
 
     let mut state = DaemonState {
-        params: None,
+        applied: None,
         pending_map_rules: vec![],
-        tunnel_ifindex: None,
         wan_ifindex: LO_IFINDEX,
     };
 
@@ -642,9 +657,8 @@ async fn lc_13_apply_cleanup_fixed_ip() {
     .expect("fixed_ip params");
 
     let mut state = DaemonState {
-        params: None,
+        applied: None,
         pending_map_rules: vec![],
-        tunnel_ifindex: None,
         wan_ifindex: LO_IFINDEX,
     };
 
@@ -652,7 +666,11 @@ async fn lc_13_apply_cleanup_fixed_ip() {
         .await
         .expect("apply failed");
 
-    let tunnel_ifindex = state.tunnel_ifindex.expect("tunnel_ifindex should be set");
+    let tunnel_ifindex = state
+        .applied
+        .as_ref()
+        .expect("applied state should be set")
+        .tunnel_ifindex;
     assert_fully_applied(&handle, &params, tunnel_ifindex).await;
 
     let ruleset = std::process::Command::new("nft")

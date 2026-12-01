@@ -48,8 +48,14 @@ fn ip6tnl_builder() -> LinkMessageBuilder<LinkUnspec> {
 
 /// 名前のインターフェースが存在すれば削除する
 async fn delete_link_if_exists(handle: &Handle, name: &str) -> Result<(), MapEError> {
-    let Ok(ifindex) = super::ifindex(name) else {
-        return Ok(());
+    let ifindex = match nix::net::if_::if_nametoindex(name) {
+        Ok(idx) => idx,
+        Err(nix::errno::Errno::ENODEV | nix::errno::Errno::ENXIO) => return Ok(()),
+        Err(e) => {
+            return Err(MapEError::NetlinkError(format!(
+                "if_nametoindex({name}) failed: {e}"
+            )));
+        }
     };
     handle
         .link()
@@ -60,6 +66,9 @@ async fn delete_link_if_exists(handle: &Handle, name: &str) -> Result<(), MapEEr
 }
 
 /// ip6tnl トンネルインターフェースを作成する
+///
+/// MTU は作成時属性に含め、作成後の ifindex 取得または UP 設定に失敗した場合は
+/// 作成したトンネルを削除してロールバックする。
 /// 戻り値: 作成したインターフェースの ifindex
 pub async fn create_tunnel(
     handle: &Handle,
@@ -69,7 +78,11 @@ pub async fn create_tunnel(
     link_ifindex: u32,
     mtu: Option<u32>,
 ) -> Result<u32, MapEError> {
-    let message = build_ip6tnl_message(ip6tnl_builder().name(name), local, remote, link_ifindex);
+    let mut builder = ip6tnl_builder().name(name);
+    if let Some(mtu_val) = mtu {
+        builder = builder.mtu(mtu_val);
+    }
+    let message = build_ip6tnl_message(builder, local, remote, link_ifindex);
     handle
         .link()
         .add(message)
@@ -77,24 +90,24 @@ pub async fn create_tunnel(
         .await
         .map_err(|e| MapEError::NetlinkError(e.to_string()))?;
 
-    let ifindex = super::ifindex(name)?;
-
-    if let Some(mtu_val) = mtu {
-        handle
-            .link()
-            .set(LinkUnspec::new_with_index(ifindex).mtu(mtu_val).build())
-            .execute()
-            .await
-            .map_err(|e| MapEError::NetlinkError(e.to_string()))?;
-    }
+    let ifindex = match super::ifindex(name) {
+        Ok(idx) => idx,
+        Err(e) => {
+            let _ = delete_link_if_exists(handle, name).await;
+            return Err(e);
+        }
+    };
 
     // トンネルインターフェースを UP にする（アドレス付与・ルート設定に必要）
-    handle
+    if let Err(e) = handle
         .link()
         .set(LinkUnspec::new_with_index(ifindex).up().build())
         .execute()
         .await
-        .map_err(|e| MapEError::NetlinkError(e.to_string()))?;
+    {
+        let _ = handle.link().del(ifindex).execute().await;
+        return Err(MapEError::NetlinkError(e.to_string()));
+    }
 
     Ok(ifindex)
 }
@@ -233,12 +246,14 @@ mod tests {
         let remote = Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 2);
         let expected = build_iptun_data(local, remote, 3);
 
-        let create = build_ip6tnl_message(ip6tnl_builder().name("ip6tnl1"), local, remote, 3);
+        let create =
+            build_ip6tnl_message(ip6tnl_builder().name("ip6tnl1").mtu(1460), local, remote, 3);
         assert!(
             create
                 .attributes
                 .contains(&LinkAttribute::IfName("ip6tnl1".to_string()))
         );
+        assert!(create.attributes.contains(&LinkAttribute::Mtu(1460)));
         let update = build_ip6tnl_message(ip6tnl_builder().index(7), local, remote, 3);
         assert_eq!(update.header.index, 7);
 

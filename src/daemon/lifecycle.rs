@@ -1,4 +1,4 @@
-use tracing::info;
+use tracing::{error, info, warn};
 
 use crate::config::Config;
 use crate::error::MapEError;
@@ -6,9 +6,11 @@ use crate::map::rule::MapeParams;
 use crate::netlink::{addr, route, tunnel};
 use crate::nftables::manager as nftables;
 
-use super::state::DaemonState;
+use super::state::{AppliedState, DaemonState};
 
 /// 初回適用: トンネル作成 → アドレス付与 → ルート設定 → nftables + tc 適用
+///
+/// 途中で失敗した場合は作成済みリソースをロールバックし、`state.applied` を `None` のまま保つ。
 pub async fn apply(
     state: &mut DaemonState,
     new_params: MapeParams,
@@ -25,97 +27,212 @@ pub async fn apply(
         config.tunnel_mtu,
     )
     .await?;
-    state.tunnel_ifindex = Some(tunnel_ifindex);
 
-    // CE IPv6 を WAN、CE IPv4 をトンネルに付与
-    addr::add_ipv6_addr(rtnetlink, state.wan_ifindex, new_params.ce_ipv6_addr).await?;
-    addr::add_ipv4_addr(rtnetlink, tunnel_ifindex, new_params.ipv4_addr).await?;
+    let result = apply_after_tunnel(
+        state.wan_ifindex,
+        tunnel_ifindex,
+        &new_params,
+        config,
+        rtnetlink,
+    )
+    .await;
 
-    // デフォルトルート + FMR ルート
-    route::add_default_route(rtnetlink, tunnel_ifindex).await?;
-    add_fmr_route(rtnetlink, &new_params, tunnel_ifindex).await?;
+    if let Err(err) = result {
+        warn!("apply failed partway ({err}), rolling back created resources");
+        let _ = teardown_resources(
+            state.wan_ifindex,
+            tunnel_ifindex,
+            &new_params,
+            config,
+            rtnetlink,
+        )
+        .await;
+        return Err(err);
+    }
 
-    // nftables + tc
-    nftables::apply_ruleset(&new_params, &config.tunnel_interface).await?;
-    nftables::apply_tc(&new_params, &config.tunnel_interface).await?;
-
-    state.params = Some(new_params);
+    state.applied = Some(AppliedState {
+        params: new_params,
+        tunnel_ifindex,
+    });
     info!("MAP-E configuration applied");
     Ok(())
 }
 
-/// 差分更新: 変化した項目のみ更新する
+/// トンネル作成後のアドレス・ルート・nftables・tc の適用
+async fn apply_after_tunnel(
+    wan_ifindex: u32,
+    tunnel_ifindex: u32,
+    params: &MapeParams,
+    config: &Config,
+    rtnetlink: &rtnetlink::Handle,
+) -> Result<(), MapEError> {
+    // CE IPv6 を WAN、CE IPv4 をトンネルに付与
+    addr::add_ipv6_addr(rtnetlink, wan_ifindex, params.ce_ipv6_addr).await?;
+    addr::add_ipv4_addr(rtnetlink, tunnel_ifindex, params.ipv4_addr).await?;
+
+    // デフォルトルート + FMR ルート
+    route::add_default_route(rtnetlink, tunnel_ifindex).await?;
+    add_fmr_route(rtnetlink, params, tunnel_ifindex).await?;
+
+    // nftables + tc
+    nftables::apply_ruleset(params, &config.tunnel_interface).await?;
+    nftables::apply_tc(params, &config.tunnel_interface).await?;
+
+    Ok(())
+}
+
+/// 差分更新: 変化した項目を漏れなく更新する
 ///
-/// 未適用（`state.params` が `None`）の場合は [`apply`] と同じ動作になる。
+/// 未適用（`state.applied` が `None`）の場合は [`apply`] と同じ動作になる。
 pub async fn update(
     state: &mut DaemonState,
     new_params: MapeParams,
     config: &Config,
     rtnetlink: &rtnetlink::Handle,
 ) -> Result<(), MapEError> {
-    let (Some(old_params), Some(tunnel_ifindex)) = (state.params.as_ref(), state.tunnel_ifindex)
-    else {
+    let Some(applied) = state.applied.as_ref() else {
         return apply(state, new_params, config, rtnetlink).await;
     };
 
-    match params_diff(old_params, &new_params) {
-        ParamsDiff::NoChange => {
-            info!("MAP-E params unchanged, skipping update");
+    let diff = params_diff(&applied.params, &new_params);
+    if diff.is_empty() {
+        info!("MAP-E params unchanged, skipping update");
+        return Ok(());
+    }
+
+    if diff.recreate_all {
+        // CE IPv6 または IPv4 が変化した場合は全撤去して再適用する
+        cleanup(state, config, rtnetlink).await?;
+        apply(state, new_params, config, rtnetlink).await?;
+        info!("MAP-E configuration updated (tunnel recreated)");
+        return Ok(());
+    }
+
+    let tunnel_ifindex = applied.tunnel_ifindex;
+    let old_params = applied.params.clone();
+
+    if diff.br_changed {
+        tunnel::update_tunnel_remote(
+            rtnetlink,
+            tunnel_ifindex,
+            new_params.ce_ipv6_addr,
+            new_params.br_ipv6_addr,
+            state.wan_ifindex,
+        )
+        .await?;
+        if let Some(a) = state.applied.as_mut() {
+            a.params.br_ipv6_addr = new_params.br_ipv6_addr;
         }
-        ParamsDiff::FmrChanged => {
-            del_fmr_route(rtnetlink, old_params, tunnel_ifindex).await;
-            add_fmr_route(rtnetlink, &new_params, tunnel_ifindex).await?;
-            state.params = Some(new_params);
-            info!("MAP-E FMR route updated");
+        info!("MAP-E BR address updated");
+    }
+
+    if diff.fmr_changed {
+        del_fmr_route(rtnetlink, &old_params, tunnel_ifindex).await;
+        if let Err(err) = add_fmr_route(rtnetlink, &new_params, tunnel_ifindex).await {
+            // 新 FMR ルート追加に失敗した場合は旧 FMR の再設定を試みる
+            let _ = add_fmr_route(rtnetlink, &old_params, tunnel_ifindex).await;
+            return Err(err);
         }
-        ParamsDiff::BrChanged => {
-            tunnel::update_tunnel_remote(
-                rtnetlink,
-                tunnel_ifindex,
-                new_params.ce_ipv6_addr,
-                new_params.br_ipv6_addr,
-                state.wan_ifindex,
-            )
-            .await?;
-            state.params = Some(new_params);
-            info!("MAP-E BR address updated");
+        if let Some(a) = state.applied.as_mut() {
+            a.params.fmr = new_params.fmr;
         }
-        ParamsDiff::CeIpv6Changed => {
-            // IPv4・PSID・ポートセットも連動して変わるため、全撤去して再適用する。
-            cleanup(state, config, rtnetlink).await?;
-            apply(state, new_params, config, rtnetlink).await?;
-            info!("MAP-E configuration updated (CE IPv6 changed)");
+        info!("MAP-E FMR route updated");
+    }
+
+    if diff.ports_changed {
+        nftables::apply_ruleset(&new_params, &config.tunnel_interface).await?;
+        if let Err(err) = nftables::apply_tc(&new_params, &config.tunnel_interface).await {
+            // tc 適用に失敗した場合は旧 nftables / tc を復元する
+            let _ = nftables::apply_ruleset(&old_params, &config.tunnel_interface).await;
+            let _ = nftables::apply_tc(&old_params, &config.tunnel_interface).await;
+            return Err(err);
         }
+        if let Some(a) = state.applied.as_mut() {
+            a.params.psid_offset = new_params.psid_offset;
+            a.params.psid_len = new_params.psid_len;
+            a.params.psid = new_params.psid;
+            a.params.port_start = new_params.port_start;
+            a.params.port_end = new_params.port_end;
+        }
+        info!("MAP-E port configuration (nftables/tc) updated");
     }
 
     Ok(())
 }
 
-/// クリーンアップ: tc → nftables → ルート → アドレス → トンネル の順に削除
+/// クリーンアップ: tc → nftables → ルート → アドレス → トンネル の順に全リソースの削除を試みる。
+///
+/// 途中のステップが失敗しても中断せず残りのリソース削除を継続し、最後に最初のエラーを返す。
 pub async fn cleanup(
     state: &mut DaemonState,
     config: &Config,
     rtnetlink: &rtnetlink::Handle,
 ) -> Result<(), MapEError> {
-    let Some(params) = state.params.take() else {
+    let Some(applied) = state.applied.take() else {
         return Ok(());
     };
-    let tunnel_ifindex = state.tunnel_ifindex.take();
 
-    nftables::cleanup_tc(&config.tunnel_interface).await;
-    nftables::delete_table().await?;
-
-    if let Some(idx) = tunnel_ifindex {
-        let _ = route::del_default_route(rtnetlink, idx).await;
-        del_fmr_route(rtnetlink, &params, idx).await;
-        let _ = addr::del_ipv4_addr(rtnetlink, idx, params.ipv4_addr).await;
-    }
-
-    let _ = addr::del_ipv6_addr(rtnetlink, state.wan_ifindex, params.ce_ipv6_addr).await;
-    let _ = tunnel::delete_tunnel(rtnetlink, &config.tunnel_interface).await;
+    let result = teardown_resources(
+        state.wan_ifindex,
+        applied.tunnel_ifindex,
+        &applied.params,
+        config,
+        rtnetlink,
+    )
+    .await;
 
     info!("MAP-E configuration cleaned up");
-    Ok(())
+    result
+}
+
+/// 適用済みリソースを逆順に全削除する（途中失敗しても中断せず最後まで試行する）
+async fn teardown_resources(
+    wan_ifindex: u32,
+    tunnel_ifindex: u32,
+    params: &MapeParams,
+    config: &Config,
+    rtnetlink: &rtnetlink::Handle,
+) -> Result<(), MapEError> {
+    let mut first_err: Option<MapEError> = None;
+    let mut record = |step: &str, res: Result<(), MapEError>| {
+        if let Err(e) = res {
+            error!("cleanup step '{step}' failed: {e}");
+            if first_err.is_none() {
+                first_err = Some(e);
+            }
+        }
+    };
+
+    nftables::cleanup_tc(&config.tunnel_interface).await;
+    record("nftables::delete_table", nftables::delete_table().await);
+
+    record(
+        "route::del_default_route",
+        route::del_default_route(rtnetlink, tunnel_ifindex).await,
+    );
+    if let Some(fmr) = params.fmr {
+        record(
+            "route::del_fmr_route",
+            route::del_fmr_route(rtnetlink, fmr.addr, fmr.len, tunnel_ifindex).await,
+        );
+    }
+    record(
+        "addr::del_ipv4_addr",
+        addr::del_ipv4_addr(rtnetlink, tunnel_ifindex, params.ipv4_addr).await,
+    );
+    record(
+        "addr::del_ipv6_addr",
+        addr::del_ipv6_addr(rtnetlink, wan_ifindex, params.ce_ipv6_addr).await,
+    );
+    record(
+        "tunnel::delete_tunnel",
+        tunnel::delete_tunnel(rtnetlink, &config.tunnel_interface).await,
+    );
+
+    match first_err {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
 }
 
 /// FMR ルートを追加する（FMR でなければ何もしない）
@@ -157,29 +274,46 @@ pub async fn startup_cleanup(
     Ok(())
 }
 
-/// params の差分種別
-#[derive(Debug, PartialEq)]
-pub enum ParamsDiff {
-    /// 変化なし
-    NoChange,
-    /// FMR ルートのみ変化（CE IPv6・BR は変化なし）
-    FmrChanged,
-    /// BR アドレスのみ変化（CE IPv6 は変化なし）
-    BrChanged,
-    /// CE IPv6 アドレス変化（最優先: IPv4・PSID・ポートセットも連動変化）
-    CeIpv6Changed,
+/// 旧パラメータと新パラメータの差分（各項目を独立に検出する）
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct ParamsDiff {
+    /// CE IPv6 または IPv4 アドレスが変化（全撤去・再適用が必要）
+    pub recreate_all: bool,
+    /// BR アドレスが変化（トンネルの remote を in-place 更新）
+    pub br_changed: bool,
+    /// FMR ルート（有無またはプレフィックス）が変化
+    pub fmr_changed: bool,
+    /// ポート設定（psid_offset / psid_len / psid / port_start / port_end）が変化
+    pub ports_changed: bool,
 }
 
-/// 旧パラメータと新パラメータを比較して差分種別を返す
+impl ParamsDiff {
+    /// すべての項目に差分がないか
+    pub fn is_empty(&self) -> bool {
+        !self.recreate_all && !self.br_changed && !self.fmr_changed && !self.ports_changed
+    }
+}
+
+/// 旧パラメータと新パラメータを比較して差分を返す
 pub fn params_diff(old: &MapeParams, new: &MapeParams) -> ParamsDiff {
-    if old.ce_ipv6_addr != new.ce_ipv6_addr {
-        ParamsDiff::CeIpv6Changed
-    } else if old.br_ipv6_addr != new.br_ipv6_addr {
-        ParamsDiff::BrChanged
-    } else if old.fmr != new.fmr {
-        ParamsDiff::FmrChanged
-    } else {
-        ParamsDiff::NoChange
+    if old.ce_ipv6_addr != new.ce_ipv6_addr || old.ipv4_addr != new.ipv4_addr {
+        return ParamsDiff {
+            recreate_all: true,
+            ..Default::default()
+        };
+    }
+
+    let ports_changed = old.psid_offset != new.psid_offset
+        || old.psid_len != new.psid_len
+        || old.psid != new.psid
+        || old.port_start != new.port_start
+        || old.port_end != new.port_end;
+
+    ParamsDiff {
+        recreate_all: false,
+        br_changed: old.br_ipv6_addr != new.br_ipv6_addr,
+        fmr_changed: old.fmr != new.fmr,
+        ports_changed,
     }
 }
 
@@ -211,7 +345,9 @@ mod tests {
         let br = "2001:db8::2".parse::<Ipv6Addr>().unwrap();
         let old = make_params(ce, br);
         let new = make_params(ce, br);
-        assert_eq!(params_diff(&old, &new), ParamsDiff::NoChange);
+        let diff = params_diff(&old, &new);
+        assert!(diff.is_empty());
+        assert_eq!(diff, ParamsDiff::default());
     }
 
     #[test]
@@ -221,7 +357,13 @@ mod tests {
         let br_new = "2001:db8::3".parse::<Ipv6Addr>().unwrap();
         let old = make_params(ce, br_old);
         let new = make_params(ce, br_new);
-        assert_eq!(params_diff(&old, &new), ParamsDiff::BrChanged);
+        assert_eq!(
+            params_diff(&old, &new),
+            ParamsDiff {
+                br_changed: true,
+                ..Default::default()
+            }
+        );
     }
 
     #[test]
@@ -231,19 +373,47 @@ mod tests {
         let br = "2001:db8::2".parse::<Ipv6Addr>().unwrap();
         let old = make_params(ce_old, br);
         let new = make_params(ce_new, br);
-        assert_eq!(params_diff(&old, &new), ParamsDiff::CeIpv6Changed);
+        assert_eq!(
+            params_diff(&old, &new),
+            ParamsDiff {
+                recreate_all: true,
+                ..Default::default()
+            }
+        );
     }
 
     #[test]
-    fn test_params_diff_ce_ipv6_changed_takes_priority_over_br() {
+    fn test_params_diff_ipv4_changed_triggers_recreate() {
+        let ce = "2001:db8::1".parse::<Ipv6Addr>().unwrap();
+        let br = "2001:db8::2".parse::<Ipv6Addr>().unwrap();
+        let old = make_params(ce, br);
+        let mut new = make_params(ce, br);
+        new.ipv4_addr = Ipv4Addr::new(192, 0, 2, 2);
+        assert_eq!(
+            params_diff(&old, &new),
+            ParamsDiff {
+                recreate_all: true,
+                ..Default::default()
+            }
+        );
+    }
+
+    #[test]
+    fn test_params_diff_ce_ipv6_changed_takes_priority_over_br_and_fmr() {
         let ce_old = "2001:db8::1".parse::<Ipv6Addr>().unwrap();
         let ce_new = "2001:db8::9".parse::<Ipv6Addr>().unwrap();
         let br_old = "2001:db8::2".parse::<Ipv6Addr>().unwrap();
         let br_new = "2001:db8::3".parse::<Ipv6Addr>().unwrap();
         let old = make_params(ce_old, br_old);
-        let new = make_params(ce_new, br_new);
-        // CE IPv6 変化が最優先
-        assert_eq!(params_diff(&old, &new), ParamsDiff::CeIpv6Changed);
+        let mut new = make_params(ce_new, br_new);
+        new.fmr = Some(Ipv4Prefix::new(Ipv4Addr::new(106, 72, 0, 0), 15));
+        assert_eq!(
+            params_diff(&old, &new),
+            ParamsDiff {
+                recreate_all: true,
+                ..Default::default()
+            }
+        );
     }
 
     #[test]
@@ -253,7 +423,13 @@ mod tests {
         let old = make_params(ce, br);
         let mut new = make_params(ce, br);
         new.fmr = Some(Ipv4Prefix::new(Ipv4Addr::new(106, 72, 0, 0), 15));
-        assert_eq!(params_diff(&old, &new), ParamsDiff::FmrChanged);
+        assert_eq!(
+            params_diff(&old, &new),
+            ParamsDiff {
+                fmr_changed: true,
+                ..Default::default()
+            }
+        );
     }
 
     #[test]
@@ -265,18 +441,50 @@ mod tests {
         old.fmr = Some(Ipv4Prefix::new(Ipv4Addr::new(106, 72, 0, 0), 15));
         let mut new = make_params(ce, br);
         new.fmr = Some(Ipv4Prefix::new(Ipv4Addr::new(14, 8, 0, 0), 15));
-        assert_eq!(params_diff(&old, &new), ParamsDiff::FmrChanged);
+        assert_eq!(
+            params_diff(&old, &new),
+            ParamsDiff {
+                fmr_changed: true,
+                ..Default::default()
+            }
+        );
     }
 
     #[test]
-    fn test_params_diff_ce_ipv6_takes_priority_over_fmr() {
-        let ce_old = "2001:db8::1".parse::<Ipv6Addr>().unwrap();
-        let ce_new = "2001:db8::9".parse::<Ipv6Addr>().unwrap();
-        let br = "2001:db8::2".parse::<Ipv6Addr>().unwrap();
-        let old = make_params(ce_old, br);
-        let mut new = make_params(ce_new, br);
+    fn test_params_diff_br_and_fmr_simultaneous_change() {
+        let ce = "2001:db8::1".parse::<Ipv6Addr>().unwrap();
+        let br_old = "2001:db8::2".parse::<Ipv6Addr>().unwrap();
+        let br_new = "2001:db8::3".parse::<Ipv6Addr>().unwrap();
+        let old = make_params(ce, br_old);
+        let mut new = make_params(ce, br_new);
         new.fmr = Some(Ipv4Prefix::new(Ipv4Addr::new(106, 72, 0, 0), 15));
-        // CE IPv6 変化が最優先
-        assert_eq!(params_diff(&old, &new), ParamsDiff::CeIpv6Changed);
+        assert_eq!(
+            params_diff(&old, &new),
+            ParamsDiff {
+                br_changed: true,
+                fmr_changed: true,
+                ..Default::default()
+            }
+        );
+    }
+
+    #[test]
+    fn test_params_diff_port_params_changed_with_same_ce_ipv6() {
+        // CE IPv6 の IID に psid_offset は含まれないため、psid_offset 変化時は
+        // ce_ipv6_addr が同じでも ports_changed が立つこと
+        let ce = "2001:db8::1".parse::<Ipv6Addr>().unwrap();
+        let br = "2001:db8::2".parse::<Ipv6Addr>().unwrap();
+        let old = make_params(ce, br);
+        let mut new = make_params(ce, br);
+        new.psid_offset = 6;
+        new.port_start = 32780;
+        new.port_end = 33019;
+        assert_eq!(
+            params_diff(&old, &new),
+            ParamsDiff {
+                ports_changed: true,
+                ..Default::default()
+            }
+        );
     }
 }
