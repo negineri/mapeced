@@ -14,7 +14,8 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  # Release PR がマージされた際に vX.Y.Z タグを作成する（ビルド・GitHub Release 公開は release.yml が担当）
+  # Release PR がマージされた際に vX.Y.Z タグと Draft GitHub Release を作成する
+  # （成果物ビルド・E2E・公開は release.yml が担当）
   release-plz-release:
     name: release-plz release
     runs-on: ubuntu-24.04

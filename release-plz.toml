@@ -2,16 +2,18 @@
 # crates.io へ公開せず、git タグ（vX.Y.Z）を基準にバージョン管理する
 git_only = true
 publish = false
-# タグ作成のみ release-plz が行い、ビルド・E2E・GitHub Release 公開は
-# .github/workflows/release.yml に委ねる
+# release-plz でタグ作成と Draft GitHub Release（CHANGELOG 本文付き）を作成し、
+# .github/workflows/release.yml がビルド・E2E 後に成果物を添付して公開（draft: false）する
 git_tag_enable = true
 git_tag_name = "v{{ version }}"
-git_release_enable = false
+git_release_enable = true
+git_release_draft = true
+git_release_name = "v{{ version }}"
 # 0.x 系でも feat: コミットで minor を上げる（例: 0.2.0 -> 0.3.0）
 features_always_increment_minor = true
 # デーモンバイナリのため cargo-semver-checks は不要
 semver_check = false
-# GitHub Release の自動生成リリースノートを使用（CHANGELOG.md は管理しない）
-changelog_update = false
-# Release PR マージ時のみタグを作成する（通常の main push で意図せずタグを打たない）
+# CHANGELOG.md を自動生成・更新し、その内容を Draft Release 本文に反映する
+changelog_update = true
+# Release PR マージ時のみタグ・Draft Release を作成する
 release_always = false

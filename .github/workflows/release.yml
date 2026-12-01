@@ -218,9 +218,9 @@ jobs:
           LC_ALL=C sha256sum * > SHA256SUMS
           cat SHA256SUMS
 
-      - name: Create GitHub Release
+      - name: Publish GitHub Release
         uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
         with:
           files: dist/*
+          draft: false
           prerelease: ${{ contains(github.ref_name, '-') }}
-          generate_release_notes: true
