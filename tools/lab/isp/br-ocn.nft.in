@@ -1,0 +1,17 @@
+# OCN バーチャルコネクトの疑似 BR の検査（本物の BR と同じ条件を想定）
+table inet br {
+	chain input {
+		type filter hook input priority filter; policy accept;
+		# Tunnel Encapsulation Limit 付きのトンネルパケットを破棄する（v6プラスの BR と同じ扱いを想定）
+		ip6 daddr ${BR_OCN} ip6 nexthdr 60 counter drop comment "encap-limit"
+	}
+
+	chain forward {
+		type filter hook forward priority filter; policy accept;
+
+		# 送信元 IPv4 と、ポートが PSID のポート集合に入っていること
+		iifname "br-ocn" ip saddr != ${EXPECTED_OCN_IPV4} counter drop comment "ocn-bad-saddr"
+		iifname "br-ocn" meta l4proto { tcp, udp } th sport < ${OCN_PORT_MIN} counter drop comment "ocn-port-min"
+		iifname "br-ocn" meta l4proto { tcp, udp } th sport & ${PSID_PORT_MASK} != ${PSID_PORT_BITS} counter drop comment "ocn-port-psid"
+	}
+}

@@ -2,12 +2,12 @@
 # mapeced 疑似 ISP 環境の操作スクリプト
 #
 #   ./lab.sh up              ビルドして起動し、veth で配線して mapeced を v6plus モードで起動する
-#   ./lab.sh mode <v6plus|fixed|dhcp>
-#                            mapeced の設定を切り替えて再起動する
+#   ./lab.sh mode <v6plus|fixed|dhcp|ocn>
+#                            mapeced の設定（と必要なら isp のプロファイル）を切り替えて再起動する
 #   ./lab.sh test            現在のモードで疎通・アドレス・ポートを検査する
 #   ./lab.sh test-dhcp       DHCPv6 で MAP ルールを受け取る流れとキャッシュを検査する
 #   ./lab.sh test-icmp       ICMP Time Exceeded の埋め込みポートが変換されることを検査する
-#   ./lab.sh test-all        v6plus・fixed・dhcp をすべて検査する
+#   ./lab.sh test-all        すべてのモードを検査する
 #   ./lab.sh logs [svc]      ログを表示する（ce は mapeced の journal）
 #   ./lab.sh shell <svc>     コンテナに入る
 #   ./lab.sh down            停止して削除する
@@ -56,6 +56,7 @@ wire() {
 }
 
 ce() { "${COMPOSE[@]}" exec -T ce "$@"; }
+isp() { "${COMPOSE[@]}" exec -T isp "$@"; }
 
 wait_for() {
     local desc=$1 timeout=$2
@@ -68,9 +69,36 @@ wait_for() {
     fail "timed out waiting for $desc"
 }
 
+MODES="v6plus | fixed | dhcp | ocn"
+
+# CE のモードに対応する isp のプロファイル（isp/profile.sh）
+isp_profile_for() {
+    case "$1" in
+        ocn) echo ocn ;;
+        *) echo v6plus ;;
+    esac
+}
+
+# isp のプロファイルを切り替え、CE に新しい委任プレフィックスを受け取らせる
+switch_isp_profile() {
+    local profile=$1 pd
+    [ "$(isp cat /run/lab-profile)" = "$profile" ] && return
+    isp /etc/lab/profile.sh "$profile"
+    case "$profile" in
+        ocn) pd="${OCN_PD_PREFIX}/${OCN_PD_LEN}" ;;
+        *) pd="${PD_PREFIX}/${PD_LEN}" ;;
+    esac
+    # networkd に DHCPv6 をやり直させる。networkd は委任プレフィックスに unreachable ルートを張る
+    ce networkctl reconfigure eth0
+    wait_for "delegated prefix ${pd} on ce" 60 \
+        sh -c "${COMPOSE[*]} exec -T ce ip -6 route show proto dhcp | grep -qF '${pd}'"
+    log "isp profile: ${profile} (delegated prefix ${pd})"
+}
+
 set_mode() {
     local mode=$1
-    [ -f "ce/mapeced/${mode}.toml" ] || fail "unknown mode: $mode (v6plus | fixed | dhcp)"
+    [ -f "ce/mapeced/${mode}.toml" ] || fail "unknown mode: $mode ($MODES)"
+    switch_isp_profile "$(isp_profile_for "$mode")"
     ce cp "/etc/mapeced-lab/${mode}.toml" /etc/mapeced/config.toml
     ce systemctl restart mapeced
     log "mapeced mode: $mode"
@@ -96,14 +124,9 @@ cmd_down() {
     "${COMPOSE[@]}" down --remove-orphans
 }
 
+# ce/mapeced/<mode>.toml の先頭行「# lab-mode: <mode>」から現在のモードを得る
 current_mode() {
-    if ce grep -q '^\[fixed_ip\]' /etc/mapeced/config.toml; then
-        echo fixed
-    elif ce grep -qE '^static_rule *= *true' /etc/mapeced/config.toml; then
-        echo v6plus
-    else
-        echo dhcp
-    fi
+    ce sed -n 's/^# lab-mode: *//p' /etc/mapeced/config.toml
 }
 
 # 直近の mapeced 起動以降の journal に、パターン（awk の正規表現）に一致する行があるか
@@ -114,16 +137,33 @@ since_start() {
 
 # 現在のモードの検査
 cmd_test() {
-    local mode expect_v6 expect_v4 out addr port
+    local mode expect_v6 expect_v4 psid="" psid_offset psid_len port_min out addr port
     mode=$(current_mode)
-    if [ "$mode" = fixed ]; then
-        expect_v6=$FIXED_CE_IPV6
-        expect_v4=$FIXED_IPV4
-    else
-        # v6plus（静的ルール）も dhcp（DHCPv6 で受け取るルール）も同じルールなので期待値は同じ
-        expect_v6=$EXPECTED_MAPE_CE_IPV6
-        expect_v4=$EXPECTED_MAPE_IPV4
-    fi
+    case "$mode" in
+        fixed)
+            # ポート制限なし
+            expect_v6=$FIXED_CE_IPV6
+            expect_v4=$FIXED_IPV4
+            ;;
+        ocn)
+            expect_v6=$EXPECTED_OCN_CE_IPV6
+            expect_v4=$EXPECTED_OCN_IPV4
+            psid=$EXPECTED_OCN_PSID
+            psid_offset=$OCN_PSID_OFFSET
+            psid_len=$OCN_PSID_LEN
+            port_min=$OCN_PORT_MIN
+            ;;
+        v6plus | dhcp)
+            # v6plus（静的ルール）も dhcp（DHCPv6 で受け取るルール）も同じルールなので期待値は同じ
+            expect_v6=$EXPECTED_MAPE_CE_IPV6
+            expect_v4=$EXPECTED_MAPE_IPV4
+            psid=$EXPECTED_PSID
+            psid_offset=$V6PLUS_PSID_OFFSET
+            psid_len=$V6PLUS_PSID_LEN
+            port_min=$V6PLUS_PORT_MIN
+            ;;
+        *) fail "unknown mode in /etc/mapeced/config.toml: '${mode}'" ;;
+    esac
     log "[$mode] waiting for mapeced to apply"
     # 直近の起動以降に「configuration applied」が出るまで待つ（アドレス付与後も経路・nft・tc の設定が続くため）
     wait_for "mapeced to apply configuration" 60 \
@@ -151,9 +191,11 @@ cmd_test() {
         addr=${out%:*}
         port=${out##*:}
         [ "$addr" = "$expect_v4" ] || fail "[$mode] source address ${addr}, expected ${expect_v4}"
-        if [ "$mode" != fixed ]; then
-            if ((port < 4096 || ((port >> 4) & 0xff) != EXPECTED_PSID)); then
-                fail "[$mode] source port ${port} is outside PSID ${EXPECTED_PSID}"
+        # ポート = R (psid_offset ビット) | PSID (psid_len ビット) | j
+        if [ -n "$psid" ]; then
+            local m=$((16 - psid_offset - psid_len))
+            if ((port < port_min || ((port >> m) & ((1 << psid_len) - 1)) != psid)); then
+                fail "[$mode] source port ${port} is outside PSID ${psid}"
             fi
         fi
         log "[$mode] HTTP #$i seen from ${out}: ok"
@@ -167,6 +209,7 @@ DHCP_CACHE=/var/lib/mapeced/rules.cache
 #   1. 委任プレフィックスが MAP ルールより先に届いても、ルール受信後に適用されること
 #   2. 受信したルールがキャッシュに保存され、再起動後はキャッシュから適用されること
 cmd_test_dhcp() {
+    switch_isp_profile v6plus
     log "[dhcp] MAP rules arriving after the delegated prefix"
     ce systemctl stop mapeced
     ce rm -f "$DHCP_CACHE"
@@ -203,7 +246,7 @@ ICMP_TEST_PORT=33434
 cmd_test_icmp() {
     local mode ok invalid i
     mode=$(current_mode)
-    [ "$mode" != fixed ] || fail "test-icmp needs v6plus or dhcp mode (fixed IP has no port translation)"
+    [ "$mode" != fixed ] || fail "test-icmp needs a MAP-E mode (fixed IP has no port translation)"
     log "[$mode] ICMP time exceeded for UDP to ${CORE_INET}:${ICMP_TEST_PORT}"
 
     ce nft delete table ip labicmp >/dev/null 2>&1 || true
@@ -242,6 +285,9 @@ cmd_test_all() {
     set_mode fixed
     cmd_test
     cmd_test_dhcp
+    set_mode ocn
+    cmd_test
+    cmd_test_icmp
     set_mode v6plus
     log "ALL PASS"
 }
@@ -258,7 +304,7 @@ cmd_logs() {
 case "${1:-}" in
     up) cmd_up ;;
     down) cmd_down ;;
-    mode) set_mode "${2:?mode required (v6plus | fixed)}" ;;
+    mode) set_mode "${2:?mode required ($MODES)}" ;;
     test) cmd_test ;;
     test-dhcp) cmd_test_dhcp ;;
     test-icmp) cmd_test_icmp ;;

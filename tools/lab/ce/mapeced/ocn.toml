@@ -1,0 +1,7 @@
+# lab-mode: ocn
+# OCN バーチャルコネクト（組み込みの静的ルール、PSID offset 6）。期待値は lab.env の EXPECTED_OCN_*
+upstream_interface = "eth0"
+tunnel_interface   = "mape0"
+static_rule        = true
+ce_calc            = "draft"
+tunnel_mtu         = 1460

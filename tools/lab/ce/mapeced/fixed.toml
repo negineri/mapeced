@@ -1,3 +1,4 @@
+# lab-mode: fixed
 # 値は lab.env の FIXED_* と一致させる
 upstream_interface = "eth0"
 tunnel_interface   = "mape0"

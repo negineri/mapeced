@@ -185,7 +185,7 @@ NGN（RA + DHCPv6-PD）と v6プラスの BR を Docker で再現し、systemd-n
 cargo build --release
 cd tools/lab
 ./lab.sh up
-./lab.sh test-all   # v6plus・固定 IP・DHCPv6 配布の各モードと ICMP エラーの変換を検査
+./lab.sh test-all   # v6プラス・固定 IP・DHCPv6 配布・OCN バーチャルコネクトの各モードと ICMP エラーの変換を検査
 ./lab.sh down
 ```
 

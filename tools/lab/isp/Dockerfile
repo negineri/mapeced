@@ -6,7 +6,7 @@ RUN apt-get update \
         tcpdump iputils-ping procps \
     && rm -rf /var/lib/apt/lists/*
 
-COPY radvd.conf.in kea-dhcp6.json.in br.nft.in entrypoint.sh /etc/lab/
-RUN chmod +x /etc/lab/entrypoint.sh
+COPY radvd.conf.in kea-dhcp6.json.in br-v6plus.nft.in br-ocn.nft.in entrypoint.sh profile.sh /etc/lab/
+RUN chmod +x /etc/lab/entrypoint.sh /etc/lab/profile.sh
 
 CMD ["/etc/lab/entrypoint.sh"]

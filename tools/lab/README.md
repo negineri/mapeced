@@ -1,14 +1,22 @@
 # 疑似 ISP 環境（Docker）
 
 ONU につながない Linux マシン（VM など）で、mapeced を端から端まで動かすための環境。
-NGN（RA + DHCPv6-PD）、v6プラスの BR、インターネット側のホストを Docker コンテナで再現する。
+NGN（RA + DHCPv6-PD）、VNE 事業者の BR、インターネット側のホストを Docker コンテナで再現する。
+isp はプロファイル（`isp/profile.sh`）を切り替えて、複数の VNE 事業者の方式を再現する。
+
+| モード | 対象サービス | isp のプロファイル | 方式 |
+|---|---|---|---|
+| `v6plus` | v6プラス | `v6plus` | MAP-E（組み込みの静的ルール、PSID offset 4） |
+| `fixed` | v6プラス 固定 IP サービス | `v6plus` | IPIP（固定 IPv4） |
+| `dhcp` | DHCPv6 で MAP ルールを配る ISP | `v6plus` | MAP-E（RFC 7598） |
+| `ocn` | OCN バーチャルコネクト | `ocn` | MAP-E（組み込みの静的ルール、PSID offset 6） |
 
 ```
  ce                          isp                                      inet
  ┌──────────────────┐        ┌───────────────────────────────────┐    ┌────────────────────┐
  │ systemd          │  eth0  │ radvd     RA（M / O フラグ）       │    │ HTTP サーバー       │
  │ systemd-networkd ├────────┤ Kea       DHCPv6-PD /56            ├────┤ 接続元の            │
- │ mapeced          │  wan0  │ 疑似 BR   ip6tnl ::64 / ::65       │core│ <IPv4>:<port> を返す│
+ │ mapeced          │  wan0  │ 疑似 BR   プロファイルごとの ip6tnl │core│ <IPv4>:<port> を返す│
  └──────────────────┘        │ nft       本物の BR と同じ検査     │    └────────────────────┘
                              └───────────────────────────────────┘
 ```
@@ -27,18 +35,18 @@ Raspberry Pi（Debian trixie, arm64, Docker 26.1）で動作を確認してい�
 cargo build --release
 cd tools/lab
 ./lab.sh up          # ビルド・起動・配線し、mapeced を v6plus モードで起動
-./lab.sh test-all    # v6plus・固定 IP・DHCPv6 配布をすべて検査
+./lab.sh test-all    # すべてのモードを検査
 ./lab.sh down
 ```
 
 | コマンド | 内容 |
 |---|---|
 | `./lab.sh up` | イメージをビルドして起動し、veth で配線する。mapeced を v6plus モードで起動する |
-| `./lab.sh mode <v6plus\|fixed\|dhcp>` | mapeced の設定を切り替えて再起動する |
+| `./lab.sh mode <v6plus\|fixed\|dhcp\|ocn>` | mapeced の設定を切り替えて再起動する。isp のプロファイルが変わる場合は切り替え、CE に新しい委任プレフィックスを受け取らせる |
 | `./lab.sh test` | 現在のモードを検査する |
 | `./lab.sh test-dhcp` | DHCPv6 で MAP ルールを受け取るモード（dhcp）を検査する（下記） |
 | `./lab.sh test-icmp` | ICMP Time Exceeded の埋め込みポートが変換されることを検査する（下記） |
-| `./lab.sh test-all` | v6plus（ICMP を含む）・固定 IP・dhcp をすべて検査する |
+| `./lab.sh test-all` | すべてのモードを検査する（v6plus と ocn は ICMP を含む） |
 | `./lab.sh logs [ce\|isp\|inet]` | ログを表示する（ce は mapeced と networkd の journal） |
 | `./lab.sh shell <ce\|isp\|inet>` | コンテナに入る |
 | `./lab.sh down` | 停止して削除する |
@@ -53,9 +61,17 @@ mapeced を作り直したときは、`./lab.sh mode v6plus`（または `fixed`
 1. mapeced が設定を適用し終えたこと（journal の「configuration applied」）
 2. CE の IPv6 アドレス（eth0）と IPv4 アドレス（mape0）が期待値と一致すること
 3. inet に ping が通ること
-4. inet への HTTP が 5 回とも成功し、接続元の IPv4 が期待値と一致すること。v6plus モードでは、接続元ポートが PSID のポート集合に入っていること
+4. inet への HTTP が 5 回とも成功し、接続元の IPv4 が期待値と一致すること。MAP-E のモードでは、接続元ポートが PSID のポート集合に入っていること
 
 期待値は `lab.env` にあり、v6プラスの仕様（`docs/v6plus-spec.md`）から mapeced とは独立に計算した値。
+
+### ocn モード
+
+組み込みの静的ルールのうち OCN バーチャルコネクトのもの（PSID offset 6、PSID length 6、BR `2001:380:a120::9`）に当たる委任プレフィックスを isp が配る。
+CE アドレスの形式は v6プラスと同じ Draft 方式とみなして期待値を計算している。実際の OCN バーチャルコネクトの回線では確認していない。
+
+プロファイルを切り替えると、isp は前のプロファイルの BR・経路・検査ルールを消して作り直し、Kea の設定を読み直させる。
+`lab.sh` は CE の systemd-networkd に DHCPv6 をやり直させ（`networkctl reconfigure eth0`）、新しい委任プレフィックスが届くのを待つ。
 
 ### dhcp モード
 
@@ -72,7 +88,7 @@ isp の Kea が `OPTION_S46_CONT_MAPE`（`lab.env` の `MAPE_RULE` / `MAPE_PORTP
 
 ### ICMP Time Exceeded
 
-`./lab.sh test-icmp`（v6plus または dhcp モード）は、ICMP エラーに埋め込まれたポートの変換を検査する。
+`./lab.sh test-icmp`（MAP-E のモード: v6plus・dhcp・ocn）は、ICMP エラーに埋め込まれたポートの変換を検査する。
 
 1. CE の nftables で inet 宛て UDP（ポート 33434）の TTL を 1 にして送り、isp に Time Exceeded を返させる
 2. CE の tc がこの ICMP に mark 0x89 を付け、埋め込まれた送信元ポートを S 空間から C 空間へ戻していれば、conntrack は送った UDP の related と判定する
@@ -82,7 +98,7 @@ isp の Kea が `OPTION_S46_CONT_MAPE`（`lab.env` の `MAPE_RULE` / `MAPE_PORTP
 
 ## 疑似 BR の検査
 
-isp の nftables（`isp/br.nft.in`）で、本物の BR と同じ条件のパケットを破棄する。mapeced に不具合があると通信できなくなる。
+isp の nftables（プロファイルごとに `isp/br-v6plus.nft.in`・`isp/br-ocn.nft.in`）で、本物の BR と同じ条件のパケットを破棄する。mapeced に不具合があると通信できなくなる。
 
 | ルール | 破棄するもの |
 |---|---|
@@ -91,6 +107,11 @@ isp の nftables（`isp/br.nft.in`）で、本物の BR と同じ条件のパケ
 | `mape-port-r0` | 送信元ポートが 0〜4095 のもの |
 | `mape-port-psid` | 送信元ポートが PSID のポート集合に入っていないもの |
 | `fixed-bad-saddr` | 固定 IP トンネルから来た、送信元が固定 IPv4 でないパケット |
+| `ocn-bad-saddr` | OCN のトンネルから来た、送信元が CE の IPv4 でないパケット |
+| `ocn-port-min` | 送信元ポートが 0〜1023 のもの（`p_exclude_max` の既定値 1023 に合わせている） |
+| `ocn-port-psid` | 送信元ポートが PSID のポート集合に入っていないもの |
+
+`encap-limit` は、v6プラスの BR の挙動を OCN のプロファイルにも当てはめている（OCN の BR の挙動は未確認）。
 
 また BR のトンネルは、`lab.env` の期待値の CE アドレスを相手として張る。mapeced が CE アドレスを誤って計算すると、往復とも通らない。
 
@@ -105,4 +126,4 @@ docker compose exec isp nft list table inet br
 - **Docker のネットワーク機能は使わない。** IP アドレスの自動割り当て、iptables、IPv6 の扱いが疑似 ISP と干渉するため、全コンテナを `network_mode: none` にし、`lab.sh` が veth でつなぐ。コンテナを作り直すと配線は消えるので、`./lab.sh up` からやり直す。
 - **CE は systemd を PID 1 で動かす。** mapeced は委任プレフィックスを systemd-networkd の D-Bus から取得するため。
 - **CE の `/sys` は読み取り専用にしている。** systemd-networkd は `/sys` に書き込めると udev の初期化完了を待つが、コンテナでは udev を動かさないため。
-- **委任プレフィックスは v6プラスの実アドレス範囲を使う。** 組み込みの静的ルールに当てるため。外部とはつながらない閉じた環境なので問題ない。
+- **委任プレフィックスは各サービスの実アドレス範囲を使う。** 組み込みの静的ルールに当てるため。外部とはつながらない閉じた環境なので問題ない。
