@@ -6,13 +6,16 @@ use rtnetlink::Handle;
 
 use crate::error::MapEError;
 
-/// WAN または tunnel インターフェースに IPv6 /128 アドレスを追加する
+/// WAN または tunnel インターフェースに IPv6 /128 アドレスを追加する（既存時は置換し冪等）
 ///
 /// CE アドレスは委任プレフィックスから一意に決まり重複し得ないため、
 /// `IFA_F_NODAD` を付けて DAD（約 1 秒の tentative 期間）を省略する。
 /// tentative の間はトンネルの送信元に使えず、起動直後に通信できないため。
 pub async fn add_ipv6_addr(handle: &Handle, ifindex: u32, addr: Ipv6Addr) -> Result<(), MapEError> {
-    let mut req = handle.address().add(ifindex, IpAddr::V6(addr), 128);
+    let mut req = handle
+        .address()
+        .add(ifindex, IpAddr::V6(addr), 128)
+        .replace();
     req.message_mut()
         .attributes
         .push(AddressAttribute::Flags(AddressFlags::Nodad));
@@ -35,6 +38,9 @@ pub async fn del_ipv6_addr(handle: &Handle, ifindex: u32, addr: Ipv6Addr) -> Res
         .await
         .map_err(|e| MapEError::NetlinkError(e.to_string()))?
     {
+        if msg.header.prefix_len != 128 {
+            continue;
+        }
         for attr in &msg.attributes {
             if let AddressAttribute::Address(a) = attr
                 && *a == target
@@ -52,11 +58,12 @@ pub async fn del_ipv6_addr(handle: &Handle, ifindex: u32, addr: Ipv6Addr) -> Res
     Ok(())
 }
 
-/// tunnel インターフェースに IPv4 /32 アドレスを追加する（CE IPv4）
+/// tunnel インターフェースに IPv4 /32 アドレスを追加する（CE IPv4、既存時は置換し冪等）
 pub async fn add_ipv4_addr(handle: &Handle, ifindex: u32, addr: Ipv4Addr) -> Result<(), MapEError> {
     handle
         .address()
         .add(ifindex, IpAddr::V4(addr), 32)
+        .replace()
         .execute()
         .await
         .map_err(|e| MapEError::NetlinkError(e.to_string()))
@@ -76,6 +83,9 @@ pub async fn del_ipv4_addr(handle: &Handle, ifindex: u32, addr: Ipv4Addr) -> Res
         .await
         .map_err(|e| MapEError::NetlinkError(e.to_string()))?
     {
+        if msg.header.prefix_len != 32 {
+            continue;
+        }
         for attr in &msg.attributes {
             if let AddressAttribute::Address(a) = attr
                 && *a == target

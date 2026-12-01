@@ -211,8 +211,10 @@ async fn addr_03_duplicate_add_is_idempotent() {
         .await
         .expect("first add_ipv6_addr failed");
 
-    // 重複付与（エラーは無視して、アドレスの存在を確認する）
-    let _ = addr::add_ipv6_addr(&handle, LO_IFINDEX, addr).await;
+    // 重複付与（replace により EEXIST にならず成功すること）
+    addr::add_ipv6_addr(&handle, LO_IFINDEX, addr)
+        .await
+        .expect("duplicate add_ipv6_addr should be idempotent");
 
     assert!(
         ipv6_addr_exists(&handle, LO_IFINDEX, addr).await,
@@ -360,8 +362,10 @@ async fn rt_04_duplicate_add_route_is_idempotent() {
         .await
         .expect("first add_default_route failed");
 
-    // 重複追加（エラーは無視して、ルートの存在を確認する）
-    let _ = route::add_default_route(&handle, tnl_ifindex).await;
+    // 重複追加（replace により EEXIST にならず成功すること）
+    route::add_default_route(&handle, tnl_ifindex)
+        .await
+        .expect("duplicate add_default_route should be idempotent");
 
     assert!(
         default_route_exists(&handle, tnl_ifindex).await,
