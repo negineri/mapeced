@@ -37,7 +37,8 @@ cd tools/lab
 | `./lab.sh mode <v6plus\|fixed\|dhcp>` | mapeced の設定を切り替えて再起動する |
 | `./lab.sh test` | 現在のモードを検査する |
 | `./lab.sh test-dhcp` | DHCPv6 で MAP ルールを受け取るモード（dhcp）を検査する（下記） |
-| `./lab.sh test-all` | v6plus・固定 IP・dhcp をすべて検査する |
+| `./lab.sh test-icmp` | ICMP Time Exceeded の埋め込みポートが変換されることを検査する（下記） |
+| `./lab.sh test-all` | v6plus（ICMP を含む）・固定 IP・dhcp をすべて検査する |
 | `./lab.sh logs [ce\|isp\|inet]` | ログを表示する（ce は mapeced と networkd の journal） |
 | `./lab.sh shell <ce\|isp\|inet>` | コンテナに入る |
 | `./lab.sh down` | 停止して削除する |
@@ -61,12 +62,23 @@ mapeced を作り直したときは、`./lab.sh mode v6plus`（または `fixed`
 v6プラス自体は MAP ルールを DHCPv6 で配らないが、RFC 7598 で配る ISP 向けの経路を検査するため、
 isp の Kea が `OPTION_S46_CONT_MAPE`（`lab.env` の `MAPE_RULE` / `MAPE_PORTPARAMS` / `BR_MAPE`）を常に配る。
 ルールは組み込みの静的ルールと同じなので、期待値は v6plus モードと同じ。
+ただし FMR フラグを立てて配るため、dhcp モードでは `lab.env` の `FMR_PREFIX` への FMR ルートが mape0 に張られていることも確認する。
 
 `./lab.sh test-dhcp` は次を確認する。
 
 1. キャッシュを消して起動すると、networkd が保持している委任プレフィックスが先に届き、ルールがないため適用されないこと
 2. networkd の Renew（Kea の T1 を 20 秒にしてある）に対する Reply で、委任プレフィックスは変わらないまま MAP ルールが届き、それを受け取って適用し、上記 1〜4 の検査に通ること
 3. 受け取ったルールが `/var/lib/mapeced/rules.cache` に保存され、再起動後はキャッシュから適用されること
+
+### ICMP Time Exceeded
+
+`./lab.sh test-icmp`（v6plus または dhcp モード）は、ICMP エラーに埋め込まれたポートの変換を検査する。
+
+1. CE の nftables で inet 宛て UDP（ポート 33434）の TTL を 1 にして送り、isp に Time Exceeded を返させる
+2. CE の tc がこの ICMP に mark 0x89 を付け、埋め込まれた送信元ポートを S 空間から C 空間へ戻していれば、conntrack は送った UDP の related と判定する
+3. input フックで「mark 0x89 かつ related」の ICMP を数え、1 件以上あり、invalid が 0 件であることを確認する
+
+検査用の nftables テーブル（`labicmp`）は終了時に削除する。
 
 ## 疑似 BR の検査
 

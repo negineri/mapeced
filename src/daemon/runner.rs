@@ -251,7 +251,7 @@ fn compute_params(
         config.ce_calc.use_v6plus(),
     );
     if params.is_none() {
-        warn!("no usable MAP rule for the IA_PD prefix {ce_prefix}/{ce_prefix_len}");
+        warn!("no MAP rule matches the IA_PD prefix {ce_prefix}/{ce_prefix_len}");
     }
     params
 }
