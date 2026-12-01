@@ -31,6 +31,21 @@ impl FixedIpConfig {
     }
 
     fn validate(&self) -> Result<(), MapEError> {
+        if self.ipv4_addr.is_unspecified()
+            || self.ipv4_addr.is_multicast()
+            || self.ipv4_addr.is_broadcast()
+        {
+            return Err(MapEError::InvalidConfig(format!(
+                "fixed_ip.ipv4_addr must be a valid unicast address, got {}",
+                self.ipv4_addr
+            )));
+        }
+        if self.br_addr.is_unspecified() || self.br_addr.is_multicast() {
+            return Err(MapEError::InvalidConfig(format!(
+                "fixed_ip.br_addr must be a valid unicast address, got {}",
+                self.br_addr
+            )));
+        }
         let bits = u128::from_be_bytes(self.interface_id.octets());
         if bits >> 64 != 0 {
             return Err(MapEError::InvalidConfig(format!(
@@ -48,6 +63,7 @@ impl FixedIpConfig {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Config {
     pub upstream_interface: String,
     pub tunnel_interface: String,
@@ -87,6 +103,11 @@ fn validate_interface_name(name: &str, field: &str) -> Result<(), MapEError> {
             "{field} must not be empty"
         )));
     }
+    if name == "." || name == ".." {
+        return Err(MapEError::InvalidConfig(format!(
+            "{field} must not be '.' or '..'"
+        )));
+    }
     if name.len() > 15 {
         return Err(MapEError::InvalidConfig(format!(
             "{field} must be 15 characters or fewer, got {}",
@@ -95,10 +116,10 @@ fn validate_interface_name(name: &str, field: &str) -> Result<(), MapEError> {
     }
     if !name
         .chars()
-        .all(|c| c.is_alphanumeric() || c == '-' || c == '_' || c == '.')
+        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.')
     {
         return Err(MapEError::InvalidConfig(format!(
-            "{field} contains invalid characters (only alphanumeric, '-', '_', '.' are allowed)"
+            "{field} contains invalid characters (only ASCII alphanumeric, '-', '_', '.' are allowed)"
         )));
     }
     Ok(())
@@ -658,5 +679,71 @@ mod tests {
             "#,
         );
         assert!(matches!(result, Err(MapEError::InvalidConfig(_))));
+    }
+
+    #[test]
+    fn test_unknown_top_level_field_is_rejected() {
+        let result = parse(
+            r#"
+            upstream_interface = "eth0"
+            tunnel_interface = "ip6tnl0"
+            static_rules = true
+            "#,
+        );
+        assert!(matches!(result, Err(MapEError::InvalidConfig(_))));
+    }
+
+    #[test]
+    fn test_interface_name_rejects_unicode() {
+        let result = parse(
+            r#"
+            upstream_interface = "eth０"
+            tunnel_interface = "ip6tnl0"
+            "#,
+        );
+        assert!(matches!(result, Err(MapEError::InvalidConfig(_))));
+    }
+
+    #[test]
+    fn test_interface_name_rejects_dot_and_dotdot() {
+        for bad in [".", ".."] {
+            let result = parse(&format!(
+                r#"
+                upstream_interface = "{bad}"
+                tunnel_interface = "ip6tnl0"
+                "#
+            ));
+            assert!(
+                matches!(result, Err(MapEError::InvalidConfig(_))),
+                "expected error for {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_fixed_ip_rejects_unspecified_and_multicast_addrs() {
+        for (ipv4, br) in [
+            ("0.0.0.0", "2001:db8:ffff::65"),
+            ("224.0.0.1", "2001:db8:ffff::65"),
+            ("255.255.255.255", "2001:db8:ffff::65"),
+            ("203.0.113.10", "::"),
+            ("203.0.113.10", "ff02::1"),
+        ] {
+            let result = parse(&format!(
+                r#"
+                upstream_interface = "eth0"
+                tunnel_interface = "ip6tnl0"
+
+                [fixed_ip]
+                ipv4_addr = "{ipv4}"
+                br_addr = "{br}"
+                interface_id = "::12:3456:789a:bc00"
+                "#
+            ));
+            assert!(
+                matches!(result, Err(MapEError::InvalidConfig(_))),
+                "expected error for ipv4={ipv4}, br={br}"
+            );
+        }
     }
 }
