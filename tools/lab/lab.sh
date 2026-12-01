@@ -76,8 +76,7 @@ MODES="v6plus | fixed | dhcp | ocn | ra | ra-fixed"
 isp_profile_for() {
     case "$1" in
         ocn) echo ocn ;;
-        ra) echo ra-multi ;;
-        ra-fixed) echo ra ;;
+        ra | ra-fixed) echo ra-multi ;;
         *) echo v6plus ;;
     esac
 }
@@ -358,11 +357,14 @@ EOF
 # RA のみ（DHCPv6-PD なし）環境の検査
 #   1. 複数グローバル /64（非マッチ NGN プレフィックス + v6プラス）および ULA 混在環境で
 #      prefix_source = "auto" が RA へ自動フォールバックし、MAP-E 通信・ICMP 変換できること
-#   2. prefix_source = "ra" で固定 IP サービスが動作すること
+#   2. 同一マルチプレフィックス環境で prefix_source = "ra" + prefix_filter により固定 IP サービスが動作すること
 #   3. UseOnLinkPrefix=no + LAN 側 /64 ルート共存構成（NDP Proxy 構成相当）で CE IPv6 /128 が
 #      local テーブル優先で正常通信でき、mapeced 停止時に SLAAC /64 アドレスが消えないこと
 cmd_test_ra() {
     local ra_match="${RA_PREFIX%::}:"
+
+    # 途中失敗しても lan0 削除と v6plus モード復帰まで戻す（後続 ./lab.sh test を壊さないため）
+    trap 'ce ip link del lan0 2>/dev/null || true; set_mode v6plus >/dev/null 2>&1 || true' EXIT
 
     log "[ra] testing MAP-E over RA-only multi-prefix (auto fallback)"
     set_mode ra
@@ -372,12 +374,11 @@ cmd_test_ra() {
     cmd_test
     cmd_test_icmp
 
-    log "[ra-fixed] testing fixed IP over RA-only (prefix_source = ra)"
+    log "[ra-fixed] testing fixed IP over RA-only multi-prefix (prefix_source = ra + prefix_filter)"
     set_mode ra-fixed
     cmd_test
 
     log "[ra] testing UseOnLinkPrefix=no + LAN /64 route coexistence"
-    trap 'ce ip link del lan0 2>/dev/null || true; configure_ce_wan_network ra 2>/dev/null || true' EXIT
     ce systemctl stop mapeced
     configure_ce_wan_network ra-no-onlink
     ce networkctl reconfigure eth0
@@ -413,8 +414,8 @@ cmd_test_ra() {
     log "[ra] SLAAC /64 preserved after mapeced stop: ok"
 
     ce ip link del lan0
-    configure_ce_wan_network ra
     trap - EXIT
+    set_mode v6plus
     log "[ra] ALL RA CHECKS PASS"
 }
 

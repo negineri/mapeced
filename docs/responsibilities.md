@@ -95,7 +95,7 @@ nftables では SNAT のほか、tc で使うパケットマークの付与と T
 - systemd-networkd が取得した IPv6 プレフィックスを、D-Bus の `org.freedesktop.network1.Manager.DescribeLink` で問い合わせる
   - DHCPv6-PD: JSON の `DHCPv6Client.Prefixes`
   - RA（NDisc）: JSON の `Addresses`（`ConfigSource == "NDisc"`）およびオンリンク `Routes`（`ConfigSource == "NDisc"`、ゲートウェイなし）
-- リンクローカル（`fe80::/10`）、ULA（`fc00::/7`）、deprecated（`IFA_F_DEPRECATED` / `PreferredLifetime = 0`）や失効済みのエントリを除外し、`prefix_source`（`auto` / `dhcpv6_pd` / `ra`）に従って候補リストを組み立てる
+- リンクローカル（`fe80::/10`）、ULA（`fc00::/7`）、valid lifetime 失効・`dadfailed`・`removing` のエントリを除外し、deprecated（`IFA_F_DEPRECATED` / `PreferredLifetime` 切れで valid lifetime 残存）な候補は優先度を下げて保持したうえで、`prefix_source`（`auto` / `dhcpv6_pd` / `ra`）および任意の `prefix_filter` に従って候補リストを組み立てる
 - 問い合わせの契機は、netlink の IPv6 ルート・アドレス・リンクの変化イベントと、30 秒ごとの定期ポーリング
 - プレフィックスが変化・失効した場合にパラメータ再計算・設定更新・クリーンアップを行う
 

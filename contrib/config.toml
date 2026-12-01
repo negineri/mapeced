@@ -35,6 +35,10 @@ tunnel_interface = "mape0"
 # "ra"        : RA（Router Advertisement / NDisc）のみ使用（ひかり電話なし / ONU 直結等）
 # prefix_source = "auto"
 
+# 監視対象 IPv6 プレフィックスの絞り込み CIDR（1〜64 bit、ホストビットは 0）
+# NGN 閉域網プレフィックス等が同時に広告される環境（特に固定 IP モード）で対象を限定する
+# prefix_filter = "240b:250::/31"
+
 # ── v6プラス 固定 IP サービス ─────────────────────────────────────────────
 
 # 指定すると MAP-E を無効にし、固定 IPv4 アドレス用のトンネルを張る

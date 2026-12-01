@@ -26,7 +26,7 @@ use std::net::Ipv6Addr;
 
 use serde::Deserialize;
 
-use crate::config::PrefixSource;
+use crate::config::{Ipv6PrefixFilter, PrefixSource};
 use crate::error::MapEError;
 
 /// Linux の `AF_INET6`
@@ -67,46 +67,66 @@ pub struct PrefixCandidate {
     pub len: u8,
     /// プレフィックスの取得元
     pub origin: PrefixOrigin,
+    /// Preferred lifetime 切れまたは `IFA_F_DEPRECATED`（valid lifetime は残存）
+    pub deprecated: bool,
 }
 
 impl fmt::Display for PrefixCandidate {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}/{} ({})", self.addr, self.len, self.origin)
+        if self.deprecated {
+            write!(
+                f,
+                "{}/{} ({}, deprecated)",
+                self.addr, self.len, self.origin
+            )
+        } else {
+            write!(f, "{}/{} ({})", self.addr, self.len, self.origin)
+        }
     }
 }
 
 /// `DescribeLink` JSON から抽出した有効な IPv6 プレフィックス候補（取得元別）
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct LinkPrefixes {
-    /// DHCPv6 IA_PD 由来の有効なプレフィックス候補（決定的にソート済み）
+    /// DHCPv6 IA_PD 由来の有効なプレフィックス候補（非 deprecated 優先、決定的にソート済み）
     pub dhcpv6_pd: Vec<PrefixCandidate>,
-    /// RA（NDisc）由来の有効なプレフィックス候補（決定的にソート済み）
+    /// RA（NDisc）由来の有効なプレフィックス候補（非 deprecated 優先、決定的にソート済み）
     pub ra: Vec<PrefixCandidate>,
 }
 
 impl LinkPrefixes {
-    /// [`PrefixSource`] の方針に従って候補リストを優先順に返す。
+    /// [`PrefixSource`] と任意の [`Ipv6PrefixFilter`] に従って候補リストを優先順に返す。
     ///
     /// - `Auto`: DHCPv6-PD 候補を先頭、RA 候補を後続に並べる（同一 `(addr, len)` の重複は除外）
     /// - `Dhcpv6Pd`: DHCPv6-PD 候補のみ
     /// - `Ra`: RA 候補のみ
-    pub fn select(&self, source: PrefixSource) -> Vec<PrefixCandidate> {
-        match source {
+    ///
+    /// 各取得元内では非 deprecated が先頭、deprecated（valid lifetime 残存）が後続となる。
+    pub fn select(
+        &self,
+        source: PrefixSource,
+        filter: Option<Ipv6PrefixFilter>,
+    ) -> Vec<PrefixCandidate> {
+        let mut result = match source {
             PrefixSource::Dhcpv6Pd => self.dhcpv6_pd.clone(),
             PrefixSource::Ra => self.ra.clone(),
             PrefixSource::Auto => {
-                let mut result = self.dhcpv6_pd.clone();
+                let mut combined = self.dhcpv6_pd.clone();
                 for candidate in &self.ra {
-                    if !result
+                    if !combined
                         .iter()
                         .any(|c| c.addr == candidate.addr && c.len == candidate.len)
                     {
-                        result.push(*candidate);
+                        combined.push(*candidate);
                     }
                 }
-                result
+                combined
             }
+        };
+        if let Some(f) = filter {
+            result.retain(|c| f.matches(c.addr, c.len));
         }
+        result
     }
 }
 
@@ -267,15 +287,16 @@ pub fn parse_describe_link_at(
         .map_err(|e| MapEError::DbusError(format!("DescribeLink JSON parse failed: {e}")))?;
 
     // 1. DHCPv6-PD (IA_PD)
-    let mut pd_set: BTreeSet<(u8, Ipv6Addr)> = BTreeSet::new();
+    //    ValidLifetime 失効のみ除外し、PreferredLifetime 切れ（valid 残存）は
+    //    deprecated=true として低優先度で保持する（一時的な Renew 失敗時の不要な撤去を防ぐ）。
+    let mut pd_active: BTreeSet<(u8, Ipv6Addr)> = BTreeSet::new();
+    let mut pd_deprecated: BTreeSet<(u8, Ipv6Addr)> = BTreeSet::new();
     if let Some(client) = desc.dhcpv6_client {
         for p in client.prefixes {
             if p.prefix_length == 0 || p.prefix_length > 64 {
                 continue;
             }
-            if is_expired(p.preferred_lifetime_usec, now_boottime_usec)
-                || is_expired(p.valid_lifetime_usec, now_boottime_usec)
-            {
+            if is_expired(p.valid_lifetime_usec, now_boottime_usec) {
                 continue;
             }
             let Some(addr) = parse_ipv6_bytes(&p.prefix) else {
@@ -285,15 +306,22 @@ pub fn parse_describe_link_at(
             if !is_routable_global_prefix(masked) {
                 continue;
             }
-            pd_set.insert((p.prefix_length, masked));
+            if is_expired(p.preferred_lifetime_usec, now_boottime_usec) {
+                pd_deprecated.insert((p.prefix_length, masked));
+            } else {
+                pd_active.insert((p.prefix_length, masked));
+            }
         }
     }
+    let pd_deprecated_only: BTreeSet<(u8, Ipv6Addr)> =
+        pd_deprecated.difference(&pd_active).copied().collect();
 
     // 2. RA (NDisc) — Addresses（UseAutonomousPrefix=yes 時）
-    //    同一プレフィックスに複数の SLAAC アドレス（通常 + 一時アドレス等）がある場合、
-    //    1 つでも有効（非 deprecated）ならプレフィックス自体は有効とみなす。
-    //    全アドレスが deprecated なプレフィックスは deprecated_only に記録し、
-    //    Routes のオンリンク経路から復活しないようにする。
+    //    ValidLifetime 失効のみ除外する。同一プレフィックスに複数の SLAAC アドレス
+    //    （通常 + 一時アドレス等）がある場合、1 つでも非 deprecated ならプレフィックス自体は
+    //    preferred（deprecated=false）とみなす。全アドレスが deprecated なプレフィックスは
+    //    ra_deprecated_only に記録し、Routes のオンリンク経路から非 deprecated へ昇格させない
+    //    （valid lifetime が残っている間は deprecated=true の低優先度候補として保持する）。
     let mut ra_addr_active: BTreeSet<(u8, Ipv6Addr)> = BTreeSet::new();
     let mut ra_addr_deprecated: BTreeSet<(u8, Ipv6Addr)> = BTreeSet::new();
 
@@ -352,14 +380,14 @@ pub fn parse_describe_link_at(
         }
     }
 
-    let deprecated_only: BTreeSet<(u8, Ipv6Addr)> = ra_addr_deprecated
+    let ra_deprecated_only: BTreeSet<(u8, Ipv6Addr)> = ra_addr_deprecated
         .difference(&ra_addr_active)
         .copied()
         .collect();
 
     // 3. RA (NDisc) — オンリンク Routes（UseAutonomousPrefix=no かつ UseOnLinkPrefix=yes 時）
     //    Gateway が付いている経路（デフォルト経路や RFC 4191 RIO）は除外する。
-    let mut ra_set = ra_addr_active;
+    let mut ra_active = ra_addr_active;
     for route in &desc.routes {
         if route.family != Some(AF_INET6) {
             continue;
@@ -390,26 +418,48 @@ pub fn parse_describe_link_at(
             continue;
         }
         let key = (route.destination_prefix_length, masked);
-        if !deprecated_only.contains(&key) {
-            ra_set.insert(key);
+        if !ra_deprecated_only.contains(&key) {
+            ra_active.insert(key);
         }
     }
 
-    let dhcpv6_pd = pd_set
+    let dhcpv6_pd = pd_active
         .into_iter()
         .map(|(len, addr)| PrefixCandidate {
             addr,
             len,
             origin: PrefixOrigin::Dhcpv6Pd,
+            deprecated: false,
         })
+        .chain(
+            pd_deprecated_only
+                .into_iter()
+                .map(|(len, addr)| PrefixCandidate {
+                    addr,
+                    len,
+                    origin: PrefixOrigin::Dhcpv6Pd,
+                    deprecated: true,
+                }),
+        )
         .collect();
-    let ra = ra_set
+    let ra = ra_active
         .into_iter()
         .map(|(len, addr)| PrefixCandidate {
             addr,
             len,
             origin: PrefixOrigin::Ra,
+            deprecated: false,
         })
+        .chain(
+            ra_deprecated_only
+                .into_iter()
+                .map(|(len, addr)| PrefixCandidate {
+                    addr,
+                    len,
+                    origin: PrefixOrigin::Ra,
+                    deprecated: true,
+                }),
+        )
         .collect();
 
     Ok(LinkPrefixes { dhcpv6_pd, ra })
@@ -422,7 +472,7 @@ mod linux {
     use tokio::sync::watch;
 
     use super::{PrefixCandidate, parse_describe_link_at};
-    use crate::config::PrefixSource;
+    use crate::config::{Ipv6PrefixFilter, PrefixSource};
     use crate::error::MapEError;
 
     /// networkd の D-Bus 名・オブジェクトパス・インターフェース
@@ -457,6 +507,7 @@ mod linux {
         conn: &zbus::Connection,
         ifindex: u32,
         source: PrefixSource,
+        filter: Option<Ipv6PrefixFilter>,
     ) -> Result<Vec<PrefixCandidate>, MapEError> {
         let ifindex_i32 = i32::try_from(ifindex)
             .map_err(|_| MapEError::DbusError(format!("ifindex out of range: {ifindex}")))?;
@@ -478,7 +529,7 @@ mod linux {
             .map_err(|e| MapEError::DbusError(format!("DescribeLink reply decode failed: {e}")))?;
 
         let prefixes = parse_describe_link_at(&json, now_boottime_usec())?;
-        Ok(prefixes.select(source))
+        Ok(prefixes.select(source, filter))
     }
 
     /// netlink のルート / アドレス / リンク変化を購読するソケットを作る。
@@ -508,6 +559,7 @@ mod linux {
     pub async fn run_prefix_watcher(
         ifname: &str,
         source: PrefixSource,
+        filter: Option<Ipv6PrefixFilter>,
         tx: watch::Sender<Vec<PrefixCandidate>>,
     ) -> Result<(), MapEError> {
         use netlink_sys::{AsyncSocket, AsyncSocketExt};
@@ -524,7 +576,7 @@ mod linux {
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
         loop {
-            match query_prefixes(&conn, ifindex, source).await {
+            match query_prefixes(&conn, ifindex, source, filter).await {
                 Ok(candidates) => {
                     tx.send_if_modified(|cur| {
                         if *cur == candidates {
@@ -580,6 +632,16 @@ mod tests {
             addr: addr.parse().unwrap(),
             len,
             origin: PrefixOrigin::Dhcpv6Pd,
+            deprecated: false,
+        }
+    }
+
+    fn pd_deprecated(addr: &str, len: u8) -> PrefixCandidate {
+        PrefixCandidate {
+            addr: addr.parse().unwrap(),
+            len,
+            origin: PrefixOrigin::Dhcpv6Pd,
+            deprecated: true,
         }
     }
 
@@ -588,6 +650,16 @@ mod tests {
             addr: addr.parse().unwrap(),
             len,
             origin: PrefixOrigin::Ra,
+            deprecated: false,
+        }
+    }
+
+    fn ra_deprecated(addr: &str, len: u8) -> PrefixCandidate {
+        PrefixCandidate {
+            addr: addr.parse().unwrap(),
+            len,
+            origin: PrefixOrigin::Ra,
+            deprecated: true,
         }
     }
 
@@ -707,9 +779,9 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_ra_excludes_deprecated_even_if_onlink_route_remains() {
-        // PreferredLifetime=0 になった旧プレフィックスは Addresses で deprecated になり、
-        // Routes に ValidLifetime が残っていても除外されること
+    fn test_parse_ra_demotes_deprecated_even_if_onlink_route_remains() {
+        // PreferredLifetime=0 になった旧プレフィックスは Routes に ValidLifetime が残っていても
+        // 非 deprecated には昇格せず、新プレフィックスより低優先度の deprecated 候補として残る
         let old_addr = octets_json("240b:250:1234:5600::1234");
         let old_pfx = octets_json("240b:250:1234:5600::");
         let new_addr = octets_json("240b:250:1234:5700::1234");
@@ -764,7 +836,13 @@ mod tests {
             }}"#
         );
         let parsed = parse_describe_link_at(&json, Some(1_000_000)).unwrap();
-        assert_eq!(parsed.ra, vec![ra_candidate("240b:250:1234:5700::", 64)]);
+        assert_eq!(
+            parsed.ra,
+            vec![
+                ra_candidate("240b:250:1234:5700::", 64),
+                ra_deprecated("240b:250:1234:5600::", 64),
+            ]
+        );
     }
 
     #[test]
@@ -833,31 +911,45 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_excludes_expired_boottime_timestamps() {
-        let pd_exp = octets_json("240b:250:1111:1100::");
+    fn test_parse_boottime_lifetimes_demotes_preferred_and_excludes_valid() {
+        let pd_valid_exp = octets_json("240b:250:0000:1000::");
+        let pd_pref_exp = octets_json("240b:250:1111:1100::");
         let pd_ok = octets_json("240b:250:2222:2200::");
-        let ra_exp = octets_json("240b:250:3333:3300::1");
+        let ra_valid_exp = octets_json("240b:250:2222:3000::1");
+        let ra_pref_exp = octets_json("240b:250:3333:3300::1");
         let ra_ok = octets_json("240b:250:4444:4400::1");
         let json = format!(
             r#"{{
                 "DHCPv6Client": {{
                     "Prefixes": [
-                        {{"Prefix": {pd_exp}, "PrefixLength": 56, "PreferredLifetimeUSec": 1000, "ValidLifetimeUSec": 5000}},
+                        {{"Prefix": {pd_valid_exp}, "PrefixLength": 56, "PreferredLifetimeUSec": 1000, "ValidLifetimeUSec": 2000}},
+                        {{"Prefix": {pd_pref_exp}, "PrefixLength": 56, "PreferredLifetimeUSec": 1000, "ValidLifetimeUSec": 5000}},
                         {{"Prefix": {pd_ok}, "PrefixLength": 56, "PreferredLifetimeUSec": 3000, "ValidLifetimeUSec": 5000}}
                     ]
                 }},
                 "Addresses": [
-                    {{"Family": 10, "Address": {ra_exp}, "PrefixLength": 64, "Scope": 0, "PreferredLifetimeUSec": 2000, "ValidLifetimeUSec": 5000, "ConfigSource": "NDisc"}},
+                    {{"Family": 10, "Address": {ra_valid_exp}, "PrefixLength": 64, "Scope": 0, "PreferredLifetimeUSec": 1000, "ValidLifetimeUSec": 2000, "ConfigSource": "NDisc"}},
+                    {{"Family": 10, "Address": {ra_pref_exp}, "PrefixLength": 64, "Scope": 0, "PreferredLifetimeUSec": 2000, "ValidLifetimeUSec": 5000, "ConfigSource": "NDisc"}},
                     {{"Family": 10, "Address": {ra_ok}, "PrefixLength": 64, "Scope": 0, "PreferredLifetimeUSec": 4000, "ValidLifetimeUSec": 5000, "ConfigSource": "NDisc"}}
                 ]
             }}"#
         );
         let parsed = parse_describe_link_at(&json, Some(2000)).unwrap();
+        // ValidLifetime 失効は除外され、PreferredLifetime のみ失効は deprecated=true で後置される
         assert_eq!(
             parsed.dhcpv6_pd,
-            vec![pd_candidate("240b:250:2222:2200::", 56)]
+            vec![
+                pd_candidate("240b:250:2222:2200::", 56),
+                pd_deprecated("240b:250:1111:1100::", 56),
+            ]
         );
-        assert_eq!(parsed.ra, vec![ra_candidate("240b:250:4444:4400::", 64)]);
+        assert_eq!(
+            parsed.ra,
+            vec![
+                ra_candidate("240b:250:4444:4400::", 64),
+                ra_deprecated("240b:250:3333:3300::", 64),
+            ]
+        );
     }
 
     #[test]
@@ -889,7 +981,7 @@ mod tests {
     }
 
     #[test]
-    fn test_select_prefix_source_modes() {
+    fn test_select_prefix_source_modes_and_filter() {
         let lp = LinkPrefixes {
             dhcpv6_pd: vec![pd_candidate("240b:250:1234:5600::", 56)],
             ra: vec![
@@ -900,7 +992,7 @@ mod tests {
 
         // Auto: PD 優先、RA が後続
         assert_eq!(
-            lp.select(PrefixSource::Auto),
+            lp.select(PrefixSource::Auto, None),
             vec![
                 pd_candidate("240b:250:1234:5600::", 56),
                 ra_candidate("2408:1234:5678:9abc::", 64),
@@ -909,15 +1001,34 @@ mod tests {
         );
         // Dhcpv6Pd: PD のみ
         assert_eq!(
-            lp.select(PrefixSource::Dhcpv6Pd),
+            lp.select(PrefixSource::Dhcpv6Pd, None),
             vec![pd_candidate("240b:250:1234:5600::", 56)]
         );
         // Ra: RA のみ
         assert_eq!(
-            lp.select(PrefixSource::Ra),
+            lp.select(PrefixSource::Ra, None),
             vec![
                 ra_candidate("2408:1234:5678:9abc::", 64),
                 ra_candidate("240b:250:1234:5600::", 64),
+            ]
+        );
+        // prefix_filter で NGN 閉域網プレフィックス (2408:...) を除外
+        let filter: Ipv6PrefixFilter = "240b:250::/31".parse().unwrap();
+        assert_eq!(
+            lp.select(PrefixSource::Ra, Some(filter)),
+            vec![ra_candidate("240b:250:1234:5600::", 64)]
+        );
+
+        // Auto で PD が deprecated でも valid 残存中は RA より優先される
+        let dep_pd = LinkPrefixes {
+            dhcpv6_pd: vec![pd_deprecated("240b:250:1234:5600::", 56)],
+            ra: vec![ra_candidate("240b:250:9999:8800::", 64)],
+        };
+        assert_eq!(
+            dep_pd.select(PrefixSource::Auto, None),
+            vec![
+                pd_deprecated("240b:250:1234:5600::", 56),
+                ra_candidate("240b:250:9999:8800::", 64),
             ]
         );
 
@@ -927,7 +1038,7 @@ mod tests {
             ra: vec![ra_candidate("240b:250:1234:5600::", 64)],
         };
         assert_eq!(
-            dup.select(PrefixSource::Auto),
+            dup.select(PrefixSource::Auto, None),
             vec![pd_candidate("240b:250:1234:5600::", 64)]
         );
     }

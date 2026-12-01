@@ -38,6 +38,7 @@ fn test_config() -> Config {
         ce_calc: CeCalcMethod::Rfc7597,
         p_exclude_max: 1023,
         prefix_source: PrefixSource::Auto,
+        prefix_filter: None,
         fixed_ip: None,
     }
 }

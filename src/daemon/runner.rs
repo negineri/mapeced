@@ -198,8 +198,9 @@ fn spawn_prefix_watcher(
     let (tx, rx) = watch::channel(Vec::new());
     let upstream = config.upstream_interface.clone();
     let source = config.prefix_source;
+    let filter = config.prefix_filter;
     let handle = tokio::spawn(async move {
-        let res = prefix_watcher::run_prefix_watcher(&upstream, source, tx).await;
+        let res = prefix_watcher::run_prefix_watcher(&upstream, source, filter, tx).await;
         if let Err(ref e) = res {
             error!("prefix_watcher error: {e}");
         }
@@ -304,12 +305,6 @@ fn compute_params(
     prefixes: &[PrefixCandidate],
 ) -> Option<(PrefixCandidate, MapeParams)> {
     if let RuleSource::FixedIp(fixed) = config.rule_source() {
-        if prefixes.len() > 1 {
-            warn!(
-                "multiple IPv6 prefixes available in fixed_ip mode [{}], selecting first usable prefix",
-                format_candidates(prefixes)
-            );
-        }
         for candidate in prefixes {
             match MapeParams::fixed_ip(
                 candidate.addr,
@@ -318,27 +313,44 @@ fn compute_params(
                 fixed.br_addr,
                 fixed.interface_id_bits(),
             ) {
-                Ok(params) => return Some((*candidate, params)),
+                Ok(params) => {
+                    // 同一取得元・同一 deprecated 状態の候補が複数ある場合のみ曖昧として警告する。
+                    // 例: auto で PD が選ばれて WAN SLAAC /64 が並存するだけなら debug に留める。
+                    let same_tier_count = prefixes
+                        .iter()
+                        .filter(|c| {
+                            c.origin == candidate.origin && c.deprecated == candidate.deprecated
+                        })
+                        .count();
+                    if same_tier_count > 1 {
+                        warn!(
+                            "multiple {} IPv6 prefixes available in fixed_ip mode [{}], selecting {}; set prefix_filter to select a specific prefix",
+                            candidate.origin,
+                            format_candidates(prefixes),
+                            candidate
+                        );
+                    } else if prefixes.len() > 1 {
+                        debug!(
+                            "multiple IPv6 prefixes present in fixed_ip mode [{}], selected {}",
+                            format_candidates(prefixes),
+                            candidate
+                        );
+                    }
+                    return Some((*candidate, params));
+                }
                 Err(e) => warn!("cannot build fixed IP params from {candidate}: {e}"),
             }
         }
         return None;
     }
 
-    let selected = select_from_candidates(
+    if let Some(selected) = select_from_candidates(
         &state.pending_map_rules,
         prefixes,
         config.p_exclude_max,
         config.ce_calc.use_v6plus(),
-    );
-    if let Some((candidate, params)) = selected {
-        if !ipv6_prefix_matches(params.ce_ipv6_addr, candidate.addr, candidate.len) {
-            warn!(
-                "computed CE IPv6 {} is outside prefix {candidate} because RFC 7597 zeroes subnet ID bits below rule_prefix_len + ea_len",
-                params.ce_ipv6_addr
-            );
-        }
-        return Some((candidate, params));
+    ) {
+        return Some(selected);
     }
 
     warn!(
@@ -348,28 +360,19 @@ fn compute_params(
     None
 }
 
-/// 複数プレフィックス候補（優先度順: DHCPv6-PD → RA）から MAP Rule に一致するものを選択する。
+/// 複数プレフィックス候補（優先度順: DHCPv6-PD → RA、各取得元内では非 deprecated → deprecated）から
+/// MAP Rule に一致し、計算された CE IPv6 アドレスが受信プレフィックス内に収まるものを選択する。
 ///
-/// 同一取得元（`origin`）内に複数のマッチ候補がある場合は、計算された CE IPv6 アドレスが
-/// 受信プレフィックス内に収まるもの（`rule_prefix_len + ea_len`〜64 bit のサブネット ID が 0 のもの）
-/// を優先する。
+/// RFC 7597 は `rule_prefix_len + ea_len`〜64 bit のサブネット ID を 0 埋めするため、
+/// 受信した RA `/64` の該当ビットが非 0 の場合は計算された CE IPv6 が受信 `/64` の外になる。
+/// RA 環境では受信 `/64` 宛てしか到達しないため、そのような候補は警告してスキップする。
 fn select_from_candidates(
     rules: &[MapRule],
     prefixes: &[PrefixCandidate],
     p_exclude_max: u16,
     use_v6plus: bool,
 ) -> Option<(PrefixCandidate, MapeParams)> {
-    let mut fallback: Option<(PrefixCandidate, MapeParams)> = None;
-
     for candidate in prefixes {
-        // より高優先度の取得元（例: DHCPv6-PD）でフォールバック候補が見つかっている場合、
-        // 低優先度の取得元（RA）には降りない。
-        if let Some((prev, _)) = fallback.as_ref()
-            && prev.origin != candidate.origin
-        {
-            return fallback;
-        }
-
         let Some(params) = select_and_compute(
             rules,
             candidate.addr,
@@ -380,16 +383,18 @@ fn select_from_candidates(
             continue;
         };
 
-        if ipv6_prefix_matches(params.ce_ipv6_addr, candidate.addr, candidate.len) {
-            return Some((*candidate, params));
+        if !ipv6_prefix_matches(params.ce_ipv6_addr, candidate.addr, candidate.len) {
+            warn!(
+                "skipping prefix {candidate}: computed CE IPv6 {} is outside the received prefix (subnet ID bits below rule_prefix_len + ea_len must be 0 per RFC 7597)",
+                params.ce_ipv6_addr
+            );
+            continue;
         }
 
-        if fallback.is_none() {
-            fallback = Some((*candidate, params));
-        }
+        return Some((*candidate, params));
     }
 
-    fallback
+    None
 }
 
 /// 最長プレフィックスマッチで MAP Rule を選択し、MapeParams を計算する
@@ -484,6 +489,16 @@ mod tests {
             addr: addr.parse().unwrap(),
             len,
             origin,
+            deprecated: false,
+        }
+    }
+
+    fn deprecated_candidate(addr: &str, len: u8, origin: PrefixOrigin) -> PrefixCandidate {
+        PrefixCandidate {
+            addr: addr.parse().unwrap(),
+            len,
+            origin,
+            deprecated: true,
         }
     }
 
@@ -615,24 +630,33 @@ mod tests {
     }
 
     #[test]
-    fn test_select_from_candidates_falls_back_to_nonzero_subnet_ra_prefix() {
+    fn test_select_from_candidates_rejects_nonzero_subnet_ra_prefix() {
         let rules = vec![v6plus_rule()];
-        // bit 56..63 が非 0 の RA /64 のみ存在する場合でも RFC 7597 準拠で 0 埋めした CE IPv6 を返す
+        // bit 56..63 が非 0 の RA /64 のみ存在する場合、CE IPv6 が受信 /64 の外になるため適用しない
         let prefixes = vec![candidate("240b:250:1234:5601::", 64, PrefixOrigin::Ra)];
+        assert!(select_from_candidates(&rules, &prefixes, 4095, true).is_none());
+    }
 
-        let (selected, params) = select_from_candidates(&rules, &prefixes, 4095, true).unwrap();
-        assert_eq!(selected, prefixes[0]);
-        assert_eq!(
-            params.ce_ipv6_addr,
-            "240b:250:1234:5600:e:a12:3400:5600"
-                .parse::<Ipv6Addr>()
-                .unwrap()
-        );
-        assert!(!ipv6_prefix_matches(
-            params.ce_ipv6_addr,
-            selected.addr,
-            selected.len
-        ));
+    #[test]
+    fn test_select_from_candidates_uses_deprecated_when_no_preferred_exists() {
+        let rules = vec![v6plus_rule()];
+        // 優先プレフィックスが無ければ valid 残存の deprecated プレフィックスを継続使用する
+        let only_deprecated = vec![deprecated_candidate(
+            "240b:250:1234:5600::",
+            56,
+            PrefixOrigin::Dhcpv6Pd,
+        )];
+        let (selected, _) = select_from_candidates(&rules, &only_deprecated, 4095, true).unwrap();
+        assert_eq!(selected, only_deprecated[0]);
+
+        // deprecated PD（valid 残存）と RA が共存する場合は PD 優先を維持する
+        let dep_pd_and_ra = vec![
+            deprecated_candidate("240b:250:1234:5600::", 56, PrefixOrigin::Dhcpv6Pd),
+            candidate("240b:250:9999:8800::", 64, PrefixOrigin::Ra),
+        ];
+        let (selected, _) = select_from_candidates(&rules, &dep_pd_and_ra, 4095, true).unwrap();
+        assert_eq!(selected.origin, PrefixOrigin::Dhcpv6Pd);
+        assert!(selected.deprecated);
     }
 
     #[test]
@@ -646,6 +670,7 @@ mod tests {
             ce_calc: CeCalcMethod::Rfc7597,
             p_exclude_max: 1023,
             prefix_source: PrefixSource::Ra,
+            prefix_filter: None,
             fixed_ip: Some(FixedIpConfig {
                 ipv4_addr: Ipv4Addr::new(203, 0, 113, 10),
                 br_addr: "2404:9200:225:100::65".parse().unwrap(),

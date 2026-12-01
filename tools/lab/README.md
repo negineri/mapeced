@@ -11,7 +11,7 @@ isp はプロファイル（`isp/profile.sh`）を切り替えて、複数の VN
 | `dhcp` | DHCPv6 で MAP ルールを配る ISP | `v6plus` | MAP-E（RFC 7598） |
 | `ocn` | OCN バーチャルコネクト | `ocn` | MAP-E（組み込みの静的ルール、PSID offset 6） |
 | `ra` | v6プラス（RA /64 環境・DHCPv6-PD なし） | `ra-multi` | MAP-E（RA 複数プレフィックス環境での `auto` フォールバック） |
-| `ra-fixed` | v6プラス 固定 IP（RA /64 環境・DHCPv6-PD なし） | `ra` | IPIP（`prefix_source = "ra"` 明示指定） |
+| `ra-fixed` | v6プラス 固定 IP（RA /64 環境・DHCPv6-PD なし） | `ra-multi` | IPIP（`prefix_source = "ra"` + `prefix_filter` による選定） |
 
 ```
  ce                          isp                                      inet
@@ -94,7 +94,7 @@ isp の Kea が `OPTION_S46_CONT_MAPE`（`lab.env` の `MAPE_RULE` / `MAPE_PORTP
 `./lab.sh test-ra` は、ひかり電話なし（ONU 直結）などの RA `/64` 環境を再現して次を確認する。
 
 1. `ra` モード（`ra-multi` プロファイル）: Kea の PD プールを空にし、`radvd` で v6プラスの `/64` に加えて非マッチのグローバル `/64`（NGN 閉域網を模擬）と ULA `/64` を同時広告する。`prefix_source = "auto"`（既定）で RA にフォールバックし、ULA と非マッチプレフィックスを除外して MAP-E 通信および ICMP 変換が通ること
-2. `ra-fixed` モード（`ra` プロファイル）: `prefix_source = "ra"` で固定 IP サービスが動作すること
+2. `ra-fixed` モード（`ra-multi` プロファイル）: 同一の複数プレフィックス環境で `prefix_source = "ra"` と `prefix_filter` により非マッチのグローバル `/64` を除外し、固定 IP サービスが動作すること
 3. `UseOnLinkPrefix=no` + LAN `/64` 経路共存: WAN の drop-in に `UseOnLinkPrefix=no` を設定し、ダミーの `lan0` へ同一 `/64` 経路（metric 100）を向けた状態で MAP-E 通信が通ること、CE IPv6 `/128` が `local` テーブル優先で解決されること、`mapeced` 停止時に WAN の SLAAC `/64` アドレスが削除されないこと
 
 ### ICMP Time Exceeded
