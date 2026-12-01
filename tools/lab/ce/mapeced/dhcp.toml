@@ -1,7 +1,9 @@
 # lab-mode: dhcp
 # MAP ルールを DHCPv6（OPTION_S46_CONT_MAPE）で受け取るモード
 # isp の Kea が lab.env の MAPE_RULE / MAPE_PORTPARAMS / BR_MAPE を配る
-upstream_interface   = "eth0"
+upstream_interface = "eth0"
+
+[mape]
 tunnel_interface     = "mape0"
 ce_calc              = "draft"
 tunnel_mtu           = 1460

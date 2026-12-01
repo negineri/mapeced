@@ -192,21 +192,44 @@ journalctl -u mapeced
 
 デフォルトパス: `/etc/mapeced/config.toml`
 
-最小構成（WAN インターフェースとトンネル名のみ指定）:
+最小構成（DHCPv6 で MAP ルールを取得する単一 MAP-E トンネル）:
 
 ```toml
 upstream_interface = "eth0"
-tunnel_interface   = "mape0"
+
+[mape]
+tunnel_interface = "mape0"
 ```
 
-v6プラス向け典型的な設定:
+v6プラス向け典型的な設定（単一トンネル）:
 
 ```toml
 upstream_interface = "eth0"
-tunnel_interface   = "mape0"
-static_rule        = true
-ce_calc            = "draft"
-tunnel_mtu         = 1460
+
+[mape]
+tunnel_interface = "mape0"
+static_rule      = true
+ce_calc          = "draft"
+tunnel_mtu       = 1460
+```
+
+v6プラス MAP-E と固定 IP サービスの複数トンネル同時併用:
+
+```toml
+upstream_interface = "eth0"
+
+[mape]
+tunnel_interface = "mape0"
+static_rule      = true
+ce_calc          = "draft"
+tunnel_mtu       = 1460
+
+[[fixed_ip]]
+tunnel_interface = "fixip0"
+ipv4_addr        = "203.0.113.10"
+br_addr          = "2404:9200:225:100::65"
+interface_id     = "::12:3456:789a:bc00"
+tunnel_mtu       = 1460
 ```
 
 設定ファイルの全フィールドは [docs/config-format.md](docs/config-format.md) を参照してください。

@@ -8,26 +8,13 @@
 
 ---
 
-## 完全なサンプル
+## 完全なサンプル（MAP-E + 複数固定 IP 併用）
 
 ```toml
-# ── インターフェース設定 ───────────────────────────────────────────────────
+# ── WAN 共通設定 ──────────────────────────────────────────────────────────
 
 # WAN 側インターフェース名（必須）
 upstream_interface = "eth0"
-
-# MAP-E トンネルインターフェース名（必須）
-tunnel_interface = "mape0"
-
-# 静的 MAP ルールを使用するか（デフォルト: false）
-# true  : assets/static_rules.json の埋め込みルールを使用する（v6プラス・OCN VC 等）
-# false : DHCPv6 キャプチャでルールを取得する（RFC 7598 準拠 ISP）
-# static_rule = false
-
-# CE IPv6 アドレスの計算方式（デフォルト: "rfc7597"）
-# "rfc7597" : RFC 7597 標準方式
-# "draft"   : Internet Draft 方式（v6プラス・OCN VC 等）
-# ce_calc = "rfc7597"
 
 # WAN インターフェースからの IPv6 プレフィックス取得方式（デフォルト: "auto"）
 # "auto"      : DHCPv6-PD（IA_PD）を優先し、無ければ RA（NDisc）へフォールバック
@@ -39,164 +26,120 @@ tunnel_interface = "mape0"
 # NGN 閉域網プレフィックス等が同時に広告される環境（特に固定 IP モード）で対象を限定する
 # prefix_filter = "240b:250::/31"
 
-# ── オプション設定 ────────────────────────────────────────────────────────
+# ── MAP-E トンネル（[mape]）───────────────────────────────────────────────
 
-# MAP-E で利用しないポートの最大値（この値以下のポートを含む R ブロックは使わない）
-# デフォルトは well-known ポートを除外する 1023。ISP によっては 4095 などを指定する
-# デフォルト: 1023
-# p_exclude_max = 1023
-
-# トンネルインターフェースの MTU（バイト）
-# IPv6 ヘッダー 40 bytes 分を差し引いた値を推奨
-# 省略時はシステムに依存（ip6tnl デフォルト MTU）
-# 有効範囲: 1280〜65535
-# tunnel_mtu = 1460
-
-# ── DHCPv6 モードの設定 ──────────────────────────────────────────────────
-
-# MAP ルールキャッシュファイルのパス（JSON 形式）
-# static_rule = false（DHCPv6 モード）使用時に有効
-# DHCPv6 で受信したルールを保存し、再起動直後はこのファイルから復元する
-# デフォルト: なし（キャッシュしない）
+[mape]
+tunnel_interface     = "mape0"
+static_rule          = true
+ce_calc              = "draft"
+p_exclude_max        = 1023
+tunnel_mtu           = 1460
 # map_rules_cache_file = "/var/lib/mapeced/rules.cache"
 
-# ── v6プラス 固定 IP サービス ─────────────────────────────────────────────
+# ── 固定 IP トンネル（[[fixed_ip]]、0 本以上・[mape] と併用可能）──────────
 
-# 指定すると MAP-E を無効にし、固定 IPv4 アドレス用のトンネルを張る
-# [fixed_ip]
-# ipv4_addr    = "203.0.113.10"
-# br_addr      = "2404:9200:225:100::65"
-# interface_id = "::12:3456:789a:bc00"
+[[fixed_ip]]
+tunnel_interface = "fixip0"
+ipv4_addr        = "203.0.113.10"
+br_addr          = "2404:9200:225:100::65"
+interface_id     = "::12:3456:789a:bc00"
+tunnel_mtu       = 1460
 ```
 
 ---
 
 ## フィールド一覧
 
-| キー                   | 型      | 必須     | デフォルト                  | 説明                                                                                                         |
-| ---------------------- | ------- | -------- | --------------------------- | ------------------------------------------------------------------------------------------------------------ |
-| `upstream_interface`   | string  | **はい** | なし                        | WAN 側インターフェース名。最大 15 文字、使用可能文字: 英数字・`-`・`_`・`.`                                  |
-| `tunnel_interface`     | string  | **はい** | なし                        | ip6tnl トンネルインターフェース名。最大 15 文字、`upstream_interface` と異なる名前であること                 |
-| `static_rule`          | bool    | いいえ   | `false`                     | `true` のとき `assets/static_rules.json` の埋め込みルールを使用する。`false` のとき DHCPv6 キャプチャを使用 |
-| `ce_calc`              | string  | いいえ   | `"rfc7597"`                 | CE IPv6 アドレスの計算方式。`"rfc7597"` または `"draft"`（Internet Draft 方式）                              |
-| `prefix_source`        | string  | いいえ   | `"auto"`                    | WAN からの IPv6 プレフィックス取得方式。`"auto"`（DHCPv6-PD 優先・無ければ RA へフォールバック）、`"dhcpv6_pd"`（IA_PD のみ）、`"ra"`（RA / NDisc のみ） |
-| `prefix_filter`        | string  | いいえ   | なし（絞り込みなし）        | 監視対象プレフィックスの絞り込み CIDR（例: `"240b:250::/31"`）。プレフィックス長は 1〜64、ホストビットは 0、グローバルユニキャストであること。NGN 閉域網プレフィックス等が混在する環境（特に `[fixed_ip]` モード）で対象を明示するために使用する |
-| `p_exclude_max`        | integer | いいえ   | 1023                        | 除外ポート上限値。この値以下のポートを含む R ブロックを使わない（[ポート割り当て](mape-port-allocation.md)） |
-| `tunnel_mtu`           | integer | いいえ   | なし（システム依存）        | トンネル MTU（バイト）。1280〜65535 の範囲                                                                   |
-| `map_rules_cache_file` | string  | いいえ   | なし（キャッシュしない）    | MAP ルールキャッシュファイルのパス。`static_rule = false`（DHCPv6 モード）使用時に有効。受信したルールを保存し、再起動時に復元する。systemd unit では、停止しても消えない `/var/lib/mapeced/`（StateDirectory）配下を指定する（`/run/mapeced/` は停止時に削除される） |
-| `fixed_ip`             | table   | いいえ   | なし                        | v6プラス 固定 IP サービスの設定（下記）。指定すると MAP-E は無効になる。`static_rule = true` とは併用不可    |
+### トップレベル
 
-### `[fixed_ip]` セクション
+| キー                 | 型     | 必須     | デフォルト           | 説明                                                                                                         |
+| -------------------- | ------ | -------- | -------------------- | ------------------------------------------------------------------------------------------------------------ |
+| `upstream_interface` | string | **はい** | なし                 | WAN 側インターフェース名。最大 15 文字、使用可能文字: 英数字・`-`・`_`・`.`                                  |
+| `prefix_source`      | string | いいえ   | `"auto"`             | WAN からの IPv6 プレフィックス取得方式。`"auto"` / `"dhcpv6_pd"` / `"ra"`                                    |
+| `prefix_filter`      | string | いいえ   | なし（絞り込みなし） | 監視対象プレフィックスの絞り込み CIDR（1〜64 bit、ホストビットは 0、グローバルユニキャスト）                 |
+| `mape`               | table  | いいえ   | なし                 | MAP-E トンネル設定（下記）。`[[fixed_ip]]` と同時指定可能                                                    |
+| `fixed_ip`           | array  | いいえ   | `[]`                 | 固定 IP トンネル設定の配列（下記）。任意の複数本を指定可能                                                   |
 
-| キー        | 型     | 必須     | 説明                                     |
-| ----------- | ------ | -------- | ---------------------------------------- |
-| `ipv4_addr` | string | **はい** | ISP から割り当てられた固定 IPv4 アドレス |
-| `br_addr`   | string | **はい** | 固定 IP サービスの BR の IPv6 アドレス   |
-| `interface_id` | string | **はい** | ISP から通知されたインターフェース ID。IPv6 アドレス表記で、上位 64 bit は 0 にする（例: `"::12:3456:789a:bc00"`） |
+最低 1 本以上のトンネル（`[mape]` または 1 件以上の `[[fixed_ip]]`）が必須。
 
-CE の IPv6 アドレスは、委任プレフィックスの先頭 /64 と `interface_id` を組み合わせたものになる。IPv4 アドレスからは算出しない。
-ポート制限はなく、nftables の SNAT はポート範囲を指定しない。tc によるポート変換も行わない。
+### `[mape]` セクション
 
-> **注意（複数プレフィックス環境での固定 IP モード）**: 固定 IP モードでは MAP ルールによる照合を行わないため、同一取得元（RA 等）に NGN 閉域網プレフィックスなど複数のグローバルプレフィックスが同時に広告される環境では、未指定だと辞書順で先頭のプレフィックスが選ばれます。その場合は `prefix_filter` で事業者のプレフィックス範囲を指定してください。
+| キー                   | 型      | 必須     | デフォルト               | 説明                                                                                         |
+| ---------------------- | ------- | -------- | ------------------------ | -------------------------------------------------------------------------------------------- |
+| `tunnel_interface`     | string  | **はい** | なし                     | ip6tnl トンネルインターフェース名（全インターフェース間で一意）                              |
+| `tunnel_mtu`           | integer | いいえ   | なし（システム依存）     | トンネル MTU（バイト、1280〜65535）                                                          |
+| `static_rule`          | bool    | いいえ   | `false`                  | `true` で `assets/static_rules.json` を使用、`false` で DHCPv6 キャプチャを使用              |
+| `ce_calc`              | string  | いいえ   | `"rfc7597"`              | CE IPv6 計算方式（`"rfc7597"` または `"draft"`）                                             |
+| `p_exclude_max`        | integer | いいえ   | `1023`                   | 除外ポート上限値（[ポート割り当て](mape-port-allocation.md)）                                |
+| `map_rules_cache_file` | string  | いいえ   | なし（キャッシュしない） | DHCPv6 モード時の MAP ルールキャッシュファイルパス（systemd では `/var/lib/mapeced/` 配下）  |
 
----
+### `[[fixed_ip]]` セクション
 
-## インターフェース名バリデーション
+| キー               | 型      | 必須     | デフォルト           | 説明                                                                                         |
+| ------------------ | ------- | -------- | -------------------- | -------------------------------------------------------------------------------------------- |
+| `tunnel_interface` | string  | **はい** | なし                 | ip6tnl トンネルインターフェース名（全インターフェース間で一意）                              |
+| `tunnel_mtu`       | integer | いいえ   | なし（システム依存） | トンネル MTU（バイト、1280〜65535）                                                          |
+| `ipv4_addr`        | string  | **はい** | なし                 | ISP から割り当てられた固定 IPv4 アドレス（`[[fixed_ip]]` 間で重複不可）                      |
+| `br_addr`          | string  | **はい** | なし                 | 固定 IP サービスの BR の IPv6 アドレス                                                       |
+| `interface_id`     | string  | **はい** | なし                 | インターフェース ID（上位 64 bit は 0、`[[fixed_ip]]` 間で重複不可）                         |
 
-`upstream_interface` および `tunnel_interface` は起動時に以下の条件で検証される。
-
-- 空文字列でないこと
-- `.` または `..` でないこと
-- 15 文字以内（Linux の `IFNAMSIZ - 1`）
-- 使用可能文字: ASCII 英数字・ハイフン（`-`）・アンダースコア（`_`）・ドット（`.`）
-- `upstream_interface` と `tunnel_interface` が異なる名前であること
-
-条件を満たさない場合はエラーで起動を中断する。
-
-未知のキーが指定された場合もエラーになる（トップレベル・`[fixed_ip]` セクション共通）。
+CE の IPv6 アドレスは、委任プレフィックスの先頭 `/64` と `interface_id` を組み合わせたものになる。
+ポート制限はなく、nftables の SNAT はポート範囲を指定せず、`tc` によるポート変換も行わない。
 
 ---
 
-## ログレベルの設定
+## バリデーション
 
-ログレベルは設定ファイルではなく CLI の `--log-level` オプションで指定する。
-
-```bash
-mapeced --log-level debug
-mapeced --log-level "mapeced=debug,warn"
-```
-
-デフォルトは `"info"`。tracing の directive 構文（`クレート=レベル` 形式）も使用できる。
+- `upstream_interface` および全トンネルの `tunnel_interface` は 1〜15 文字（ASCII 英数字・`-`・`_`・`.`、`.` / `..` 不可）かつすべて一意であること
+- `[[fixed_ip]]` 間で `interface_id` および `ipv4_addr` が重複していないこと
+- ランタイムでも全トンネル間で CE IPv6 アドレスの衝突がないことを検証し、衝突時は該当トンネルをスキップしてエラーログを出力する
+- 未知のキーが指定された場合はエラーになる（全セクション共通）
 
 ---
 
-## 最小構成例
+## systemd-networkd による経路設定（必須）
 
-```toml
-upstream_interface = "eth0"
-tunnel_interface   = "mape0"
+mapeced はルーティングテーブルに一切関与しないため、各トンネルの経路は `systemd-networkd` で設定する。
+
+### 単一トンネル（`mape0` のみ）
+
+`/etc/systemd/network/30-mape0.network`:
+
+```ini
+[Match]
+Name=mape0
+
+[Network]
+KeepConfiguration=yes
+LinkLocalAddressing=no
+ConfigureWithoutCarrier=yes
+
+[Route]
+Destination=0.0.0.0/0
+
+[Link]
+RequiredForOnline=no
 ```
 
----
+### 複数トンネル（`mape0` + `fixip0`、ポリシールーティング）
 
-## v6プラス向け構成例
+`/etc/systemd/network/30-fixip0.network`（経路表 101）:
 
-```toml
-upstream_interface = "eth0"
-tunnel_interface   = "mape0"
-static_rule        = true
-ce_calc            = "draft"
-tunnel_mtu         = 1460
+```ini
+[Match]
+Name=fixip0
+
+[Network]
+KeepConfiguration=yes
+LinkLocalAddressing=no
+ConfigureWithoutCarrier=yes
+
+[Route]
+Destination=0.0.0.0/0
+Table=101
+
+[Link]
+RequiredForOnline=no
 ```
 
-デフォルトの `prefix_source = "auto"` のまま、DHCPv6-PD（`/56`）環境と RA（`/64`、ひかり電話なし / ONU 直結）環境の両方で動作する。RA のみを使うことを明示したい場合は `prefix_source = "ra"` を指定する。
-
-> **注意（systemd-networkd の RA 設定）**: mapeced は systemd-networkd の `DescribeLink` JSON から `ConfigSource="NDisc"` の RA プレフィックスを取得する。そのため **systemd-networkd 側で `IPv6AcceptRA=yes` を有効にする必要がある**（カーネルの `accept_ra` sysctl 単独による RA 処理は `ConfigSource="foreign"` となり検出されない）。また、`UseOnLinkPrefix=no` を指定していても `UseAutonomousPrefix=yes`（既定）であれば `Addresses` から取得でき、逆に `UseAutonomousPrefix=no` かつ `UseOnLinkPrefix=yes` であれば `Routes` から取得できるが、**両方を同時に `no`** にすると systemd-networkd が PIO を破棄するため取得できない。
-
----
-
-## v6プラス（RA /64 専用指定）向け構成例
-
-```toml
-upstream_interface = "eth0"
-tunnel_interface   = "mape0"
-static_rule        = true
-ce_calc            = "draft"
-prefix_source      = "ra"
-tunnel_mtu         = 1460
-```
-
----
-
-## v6プラス 固定 IP サービス向け構成例
-
-```toml
-upstream_interface = "eth0"
-tunnel_interface   = "mape0"
-tunnel_mtu         = 1460
-
-[fixed_ip]
-ipv4_addr    = "203.0.113.10"
-br_addr      = "2404:9200:225:100::65"
-interface_id = "::12:3456:789a:bc00"
-```
-
-## OCN バーチャルコネクト向け構成例（静的ルール）
-
-```toml
-upstream_interface = "eth0"
-tunnel_interface   = "mape0"
-static_rule        = true
-ce_calc            = "draft"
-tunnel_mtu         = 1460
-```
-
----
-
-## DHCPv6 キャプチャモード構成例（RFC 7598 準拠 ISP 向け）
-
-```toml
-upstream_interface      = "eth0"
-tunnel_interface        = "mape0"
-map_rules_cache_file    = "/var/lib/mapeced/rules.cache"
-```
+LAN 側 `.network` に `[RoutingPolicyRule]`（`From=<サブネット>` + `Table=101` や `FirewallMark=0x100/0x100`）を設定することで、サブネットや fwmark ごとに出口トンネルを切り替えられる（mapeced の `mapeced-mark` は fwmark 下位 8 bit のみ使用するため上位ビットと衝突しない）。

@@ -1,0 +1,15 @@
+# 複数トンネル（dual モード）の固定 IP 側（fixip0）用経路表 101
+[Match]
+Name=fixip0
+
+[Network]
+KeepConfiguration=yes
+LinkLocalAddressing=no
+ConfigureWithoutCarrier=yes
+
+[Route]
+Destination=0.0.0.0/0
+Table=101
+
+[Link]
+RequiredForOnline=no

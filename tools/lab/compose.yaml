@@ -28,6 +28,7 @@ services:
       - ../../contrib/mapeced.service:/etc/systemd/system/mapeced.service:ro
       - ./ce/10-wan.network:/etc/systemd/network/10-wan.network:ro
       - ./ce/30-mape0.network:/etc/systemd/network/30-mape0.network:ro
+      - ./ce/30-fixip0.network:/etc/systemd/network/30-fixip0.network:ro
       - ./ce/mapeced:/etc/mapeced-lab:ro
 
   # ISP: RA（radvd）+ DHCPv6-PD（Kea）+ 疑似 BR（ip6tnl + nftables）

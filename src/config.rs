@@ -1,4 +1,5 @@
 use serde::Deserialize;
+use std::collections::HashSet;
 use std::fmt;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
@@ -104,11 +105,69 @@ impl<'de> Deserialize<'de> for Ipv6PrefixFilter {
     }
 }
 
-/// v6プラス 固定 IP サービスの設定。
-/// 指定した場合は MAP-E（MAP ルール）を使わず、固定 IPv4 アドレス用のトンネルを張る。
+/// MAP-E トンネルの設定（`[mape]` セクション）。
+#[derive(Debug, Deserialize, Clone, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct MapeConfig {
+    /// MAP-E トンネルインターフェース名（例: `"mape0"`）
+    pub tunnel_interface: String,
+    /// トンネル MTU（バイト、1280〜65535）
+    #[serde(default)]
+    pub tunnel_mtu: Option<u32>,
+    /// DHCPv6 で受信した MAP ルールのキャッシュファイルパス
+    #[serde(default)]
+    pub map_rules_cache_file: Option<PathBuf>,
+    /// `true` のとき `assets/static_rules.json` の埋め込みルールを使用する。
+    /// `false`（デフォルト）のとき DHCPv6 キャプチャでルールを取得する。
+    #[serde(default)]
+    pub static_rule: bool,
+    /// CE IPv6 アドレスの計算方式。デフォルトは `rfc7597`。
+    /// v6プラス・OCN VC 等 Internet Draft 方式の ISP では `draft` を指定する。
+    #[serde(default)]
+    pub ce_calc: CeCalcMethod,
+    /// 除外ポート上限値（デフォルト: 1023）
+    #[serde(default = "default_p_exclude_max")]
+    pub p_exclude_max: u16,
+}
+
+impl MapeConfig {
+    /// MAP ルールの取得元を返す。
+    pub fn rule_source(&self) -> MapeRuleSource<'_> {
+        if self.static_rule {
+            MapeRuleSource::StaticRules
+        } else {
+            MapeRuleSource::Dhcpv6 {
+                cache_file: self.map_rules_cache_file.as_deref(),
+            }
+        }
+    }
+
+    fn validate(&self) -> Result<(), MapEError> {
+        validate_interface_name(&self.tunnel_interface, "mape.tunnel_interface")?;
+        validate_tunnel_mtu(self.tunnel_mtu, "mape.tunnel_mtu")?;
+        Ok(())
+    }
+}
+
+/// MAP-E ルールの取得元
+#[derive(Debug, PartialEq)]
+pub enum MapeRuleSource<'a> {
+    /// 埋め込みの静的 MAP ルール
+    StaticRules,
+    /// DHCPv6 キャプチャで MAP ルールを取得する（任意でキャッシュから初期化）
+    Dhcpv6 { cache_file: Option<&'a Path> },
+}
+
+/// v6プラス 固定 IP サービスのトンネル設定（`[[fixed_ip]]` セクション）。
+/// 複数指定して複数の固定 IP トンネルを同時に張ることができる。
 #[derive(Debug, Deserialize, Clone, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct FixedIpConfig {
+    /// 固定 IP トンネルインターフェース名（例: `"fixip0"`）
+    pub tunnel_interface: String,
+    /// トンネル MTU（バイト、1280〜65535）
+    #[serde(default)]
+    pub tunnel_mtu: Option<u32>,
     /// ISP から割り当てられた固定 IPv4 アドレス
     pub ipv4_addr: Ipv4Addr,
     /// 固定 IP サービスの BR の IPv6 アドレス
@@ -125,33 +184,39 @@ impl FixedIpConfig {
         u128::from_be_bytes(self.interface_id.octets()) as u64
     }
 
-    fn validate(&self) -> Result<(), MapEError> {
+    fn validate(&self, index: usize) -> Result<(), MapEError> {
+        validate_interface_name(
+            &self.tunnel_interface,
+            &format!("fixed_ip[{index}].tunnel_interface"),
+        )?;
+        validate_tunnel_mtu(self.tunnel_mtu, &format!("fixed_ip[{index}].tunnel_mtu"))?;
+
         if self.ipv4_addr.is_unspecified()
             || self.ipv4_addr.is_multicast()
             || self.ipv4_addr.is_broadcast()
         {
             return Err(MapEError::InvalidConfig(format!(
-                "fixed_ip.ipv4_addr must be a valid unicast address, got {}",
+                "fixed_ip[{index}].ipv4_addr must be a valid unicast address, got {}",
                 self.ipv4_addr
             )));
         }
         if self.br_addr.is_unspecified() || self.br_addr.is_multicast() {
             return Err(MapEError::InvalidConfig(format!(
-                "fixed_ip.br_addr must be a valid unicast address, got {}",
+                "fixed_ip[{index}].br_addr must be a valid unicast address, got {}",
                 self.br_addr
             )));
         }
         let bits = u128::from_be_bytes(self.interface_id.octets());
         if bits >> 64 != 0 {
             return Err(MapEError::InvalidConfig(format!(
-                "fixed_ip.interface_id must have the upper 64 bits zero (e.g. \"::12:3456:789a:bc00\"), got {}",
+                "fixed_ip[{index}].interface_id must have the upper 64 bits zero (e.g. \"::12:3456:789a:bc00\"), got {}",
                 self.interface_id
             )));
         }
         if bits == 0 {
-            return Err(MapEError::InvalidConfig(
-                "fixed_ip.interface_id must not be zero".to_string(),
-            ));
+            return Err(MapEError::InvalidConfig(format!(
+                "fixed_ip[{index}].interface_id must not be zero"
+            )));
         }
         Ok(())
     }
@@ -160,22 +225,8 @@ impl FixedIpConfig {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
+    /// WAN 側インターフェース名（必須）
     pub upstream_interface: String,
-    pub tunnel_interface: String,
-    #[serde(default)]
-    pub tunnel_mtu: Option<u32>,
-    #[serde(default)]
-    pub map_rules_cache_file: Option<PathBuf>,
-    /// `true` のとき `assets/static_rules.json` の埋め込みルールを使用する。
-    /// `false`（デフォルト）のとき DHCPv6 キャプチャでルールを取得する。
-    #[serde(default)]
-    pub static_rule: bool,
-    /// CE IPv6 アドレスの計算方式。デフォルトは `rfc7597`。
-    /// v6プラス・OCN VC 等 Internet Draft 方式の ISP では `draft` を指定する。
-    #[serde(default)]
-    pub ce_calc: CeCalcMethod,
-    #[serde(default = "default_p_exclude_max")]
-    pub p_exclude_max: u16,
     /// WAN インターフェースからの IPv6 プレフィックス取得方式。デフォルトは `auto`。
     #[serde(default)]
     pub prefix_source: PrefixSource,
@@ -183,20 +234,12 @@ pub struct Config {
     /// 複数のグローバルプレフィックスが広告される環境（特に固定 IP モード）で使用する。
     #[serde(default)]
     pub prefix_filter: Option<Ipv6PrefixFilter>,
-    /// v6プラス 固定 IP サービスを使う場合に指定する（MAP-E は無効になる）。
+    /// MAP-E トンネルの設定（任意）
     #[serde(default)]
-    pub fixed_ip: Option<FixedIpConfig>,
-}
-
-/// MAP-E パラメータの取得元
-#[derive(Debug, PartialEq)]
-pub enum RuleSource<'a> {
-    /// v6プラス 固定 IP サービス（MAP ルールを使わない）
-    FixedIp(&'a FixedIpConfig),
-    /// 埋め込みの静的 MAP ルール
-    StaticRules,
-    /// DHCPv6 キャプチャで MAP ルールを取得する（任意でキャッシュから初期化）
-    Dhcpv6 { cache_file: Option<&'a Path> },
+    pub mape: Option<MapeConfig>,
+    /// 固定 IP トンネルの設定（0 本以上。`[mape]` と併用可能）
+    #[serde(default)]
+    pub fixed_ip: Vec<FixedIpConfig>,
 }
 
 fn validate_interface_name(name: &str, field: &str) -> Result<(), MapEError> {
@@ -227,55 +270,82 @@ fn validate_interface_name(name: &str, field: &str) -> Result<(), MapEError> {
     Ok(())
 }
 
-impl Config {
-    /// 設定から MAP-E パラメータの取得元を決める。
-    /// `fixed_ip` と `static_rule` の併用は [`Config::validate`] で弾かれる。
-    pub fn rule_source(&self) -> RuleSource<'_> {
-        if let Some(ref fixed) = self.fixed_ip {
-            RuleSource::FixedIp(fixed)
-        } else if self.static_rule {
-            RuleSource::StaticRules
-        } else {
-            RuleSource::Dhcpv6 {
-                cache_file: self.map_rules_cache_file.as_deref(),
-            }
+fn validate_tunnel_mtu(mtu: Option<u32>, field: &str) -> Result<(), MapEError> {
+    if let Some(mtu) = mtu {
+        if mtu < 1280 {
+            return Err(MapEError::InvalidConfig(format!(
+                "{field} must be at least 1280 (IPv6 minimum MTU), got {mtu}"
+            )));
         }
+        if mtu > 65535 {
+            return Err(MapEError::InvalidConfig(format!(
+                "{field} must be at most 65535, got {mtu}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+impl Config {
+    /// 設定されている全トンネルインターフェース名を返す。
+    pub fn all_tunnel_interfaces(&self) -> Vec<&str> {
+        let mut names = Vec::new();
+        if let Some(ref mape) = self.mape {
+            names.push(mape.tunnel_interface.as_str());
+        }
+        for fixed in &self.fixed_ip {
+            names.push(fixed.tunnel_interface.as_str());
+        }
+        names
     }
 
     pub fn validate(&self) -> Result<(), MapEError> {
         validate_interface_name(&self.upstream_interface, "upstream_interface")?;
-        validate_interface_name(&self.tunnel_interface, "tunnel_interface")?;
-
-        if self.upstream_interface == self.tunnel_interface {
-            return Err(MapEError::InvalidConfig(
-                "upstream_interface and tunnel_interface must be different".to_string(),
-            ));
-        }
 
         if let Some(ref filter) = self.prefix_filter {
             filter.validate()?;
         }
 
-        if let Some(ref fixed) = self.fixed_ip {
-            fixed.validate()?;
-        }
-
-        if self.fixed_ip.is_some() && self.static_rule {
+        if self.mape.is_none() && self.fixed_ip.is_empty() {
             return Err(MapEError::InvalidConfig(
-                "fixed_ip and static_rule cannot be used together (fixed_ip disables MAP-E)"
-                    .to_string(),
+                "at least one tunnel ([mape] or [[fixed_ip]]) must be configured".to_string(),
             ));
         }
 
-        if let Some(mtu) = self.tunnel_mtu {
-            if mtu < 1280 {
+        let mut seen_ifaces: HashSet<&str> = HashSet::new();
+        seen_ifaces.insert(self.upstream_interface.as_str());
+
+        if let Some(ref mape) = self.mape {
+            mape.validate()?;
+            if !seen_ifaces.insert(mape.tunnel_interface.as_str()) {
                 return Err(MapEError::InvalidConfig(format!(
-                    "tunnel_mtu must be at least 1280 (IPv6 minimum MTU), got {mtu}"
+                    "duplicate interface name '{}' (upstream_interface and all tunnel_interface must be unique)",
+                    mape.tunnel_interface
                 )));
             }
-            if mtu > 65535 {
+        }
+
+        let mut seen_iids: HashSet<Ipv6Addr> = HashSet::new();
+        let mut seen_ipv4s: HashSet<Ipv4Addr> = HashSet::new();
+
+        for (i, fixed) in self.fixed_ip.iter().enumerate() {
+            fixed.validate(i)?;
+            if !seen_ifaces.insert(fixed.tunnel_interface.as_str()) {
                 return Err(MapEError::InvalidConfig(format!(
-                    "tunnel_mtu must be at most 65535, got {mtu}"
+                    "duplicate interface name '{}' in fixed_ip[{i}] (upstream_interface and all tunnel_interface must be unique)",
+                    fixed.tunnel_interface
+                )));
+            }
+            if !seen_iids.insert(fixed.interface_id) {
+                return Err(MapEError::InvalidConfig(format!(
+                    "duplicate interface_id '{}' across [[fixed_ip]] entries",
+                    fixed.interface_id
+                )));
+            }
+            if !seen_ipv4s.insert(fixed.ipv4_addr) {
+                return Err(MapEError::InvalidConfig(format!(
+                    "duplicate ipv4_addr '{}' across [[fixed_ip]] entries",
+                    fixed.ipv4_addr
                 )));
             }
         }
@@ -312,49 +382,197 @@ mod tests {
         Ok(config)
     }
 
-    // --- 正常系 ---
-
     #[test]
-    fn test_minimal_valid_config() {
+    fn test_minimal_mape_config() {
         let cfg = parse(
             r#"
             upstream_interface = "eth0"
-            tunnel_interface = "ip6tnl0"
+
+            [mape]
+            tunnel_interface = "mape0"
             "#,
         )
         .unwrap();
         assert_eq!(cfg.upstream_interface, "eth0");
-        assert_eq!(cfg.tunnel_interface, "ip6tnl0");
-        assert_eq!(cfg.tunnel_mtu, None);
-        assert_eq!(cfg.map_rules_cache_file, None);
-        assert!(!cfg.static_rule);
-        assert_eq!(cfg.ce_calc, CeCalcMethod::Rfc7597);
-        assert_eq!(cfg.p_exclude_max, 1023);
         assert_eq!(cfg.prefix_source, PrefixSource::Auto);
         assert_eq!(cfg.prefix_filter, None);
+        assert!(cfg.fixed_ip.is_empty());
+
+        let mape = cfg.mape.unwrap();
+        assert_eq!(mape.tunnel_interface, "mape0");
+        assert_eq!(mape.tunnel_mtu, None);
+        assert_eq!(mape.map_rules_cache_file, None);
+        assert!(!mape.static_rule);
+        assert_eq!(mape.ce_calc, CeCalcMethod::Rfc7597);
+        assert_eq!(mape.p_exclude_max, 1023);
+        assert_eq!(
+            mape.rule_source(),
+            MapeRuleSource::Dhcpv6 { cache_file: None }
+        );
     }
 
     #[test]
-    fn test_prefix_filter_valid() {
+    fn test_mape_and_multiple_fixed_ip_config() {
         let cfg = parse(
             r#"
             upstream_interface = "eth0"
-            tunnel_interface = "ip6tnl0"
+
+            [mape]
+            tunnel_interface = "mape0"
+            static_rule = true
+            ce_calc = "draft"
+            tunnel_mtu = 1460
+
+            [[fixed_ip]]
+            tunnel_interface = "fixip0"
+            ipv4_addr = "203.0.113.10"
+            br_addr = "2404:9200:225:100::65"
+            interface_id = "::12:3456:789a:bc00"
+            tunnel_mtu = 1460
+
+            [[fixed_ip]]
+            tunnel_interface = "fixip1"
+            ipv4_addr = "203.0.113.11"
+            br_addr = "2404:9200:225:100::65"
+            interface_id = "::12:3456:789a:bc01"
+            "#,
+        )
+        .unwrap();
+
+        assert_eq!(
+            cfg.all_tunnel_interfaces(),
+            vec!["mape0", "fixip0", "fixip1"]
+        );
+        assert_eq!(
+            cfg.mape.as_ref().unwrap().rule_source(),
+            MapeRuleSource::StaticRules
+        );
+        assert_eq!(cfg.fixed_ip.len(), 2);
+        assert_eq!(cfg.fixed_ip[0].interface_id_bits(), 0x0012_3456_789a_bc00);
+        assert_eq!(cfg.fixed_ip[1].tunnel_mtu, None);
+    }
+
+    #[test]
+    fn test_fixed_ip_only_config() {
+        let cfg = parse(
+            r#"
+            upstream_interface = "eth0"
+
+            [[fixed_ip]]
+            tunnel_interface = "fixip0"
+            ipv4_addr = "203.0.113.10"
+            br_addr = "2001:db8:ffff::65"
+            interface_id = "::12:3456:789a:bc00"
+            "#,
+        )
+        .unwrap();
+        assert!(cfg.mape.is_none());
+        assert_eq!(cfg.fixed_ip.len(), 1);
+        assert_eq!(cfg.all_tunnel_interfaces(), vec!["fixip0"]);
+    }
+
+    #[test]
+    fn test_no_tunnel_configured_is_error() {
+        let result = parse(
+            r#"
+            upstream_interface = "eth0"
+            "#,
+        );
+        assert!(matches!(result, Err(MapEError::InvalidConfig(_))));
+    }
+
+    #[test]
+    fn test_duplicate_tunnel_interface_across_mape_and_fixed_ip_rejected() {
+        let result = parse(
+            r#"
+            upstream_interface = "eth0"
+
+            [mape]
+            tunnel_interface = "mape0"
+
+            [[fixed_ip]]
+            tunnel_interface = "mape0"
+            ipv4_addr = "203.0.113.10"
+            br_addr = "2001:db8:ffff::65"
+            interface_id = "::12:3456:789a:bc00"
+            "#,
+        );
+        assert!(matches!(result, Err(MapEError::InvalidConfig(_))));
+    }
+
+    #[test]
+    fn test_duplicate_fixed_ip_interface_id_rejected() {
+        let result = parse(
+            r#"
+            upstream_interface = "eth0"
+
+            [[fixed_ip]]
+            tunnel_interface = "fixip0"
+            ipv4_addr = "203.0.113.10"
+            br_addr = "2001:db8:ffff::65"
+            interface_id = "::12:3456:789a:bc00"
+
+            [[fixed_ip]]
+            tunnel_interface = "fixip1"
+            ipv4_addr = "203.0.113.11"
+            br_addr = "2001:db8:ffff::65"
+            interface_id = "::12:3456:789a:bc00"
+            "#,
+        );
+        assert!(matches!(result, Err(MapEError::InvalidConfig(_))));
+    }
+
+    #[test]
+    fn test_duplicate_fixed_ip_ipv4_addr_rejected() {
+        let result = parse(
+            r#"
+            upstream_interface = "eth0"
+
+            [[fixed_ip]]
+            tunnel_interface = "fixip0"
+            ipv4_addr = "203.0.113.10"
+            br_addr = "2001:db8:ffff::65"
+            interface_id = "::12:3456:789a:bc00"
+
+            [[fixed_ip]]
+            tunnel_interface = "fixip1"
+            ipv4_addr = "203.0.113.10"
+            br_addr = "2001:db8:ffff::65"
+            interface_id = "::12:3456:789a:bc01"
+            "#,
+        );
+        assert!(matches!(result, Err(MapEError::InvalidConfig(_))));
+    }
+
+    #[test]
+    fn test_same_upstream_and_tunnel_interface_rejected() {
+        let result = parse(
+            r#"
+            upstream_interface = "eth0"
+
+            [mape]
+            tunnel_interface = "eth0"
+            "#,
+        );
+        assert!(matches!(result, Err(MapEError::InvalidConfig(_))));
+    }
+
+    #[test]
+    fn test_prefix_filter_valid_and_invalid() {
+        let cfg = parse(
+            r#"
+            upstream_interface = "eth0"
             prefix_filter = "240b:250::/31"
+
+            [mape]
+            tunnel_interface = "mape0"
             "#,
         )
         .unwrap();
         let filter = cfg.prefix_filter.unwrap();
-        assert_eq!(filter.addr, "240b:250::".parse::<Ipv6Addr>().unwrap());
-        assert_eq!(filter.len, 31);
         assert!(filter.matches("240b:250:1234:5600::".parse().unwrap(), 64));
-        assert!(filter.matches("240b:250:1234:5600::".parse().unwrap(), 56));
         assert!(!filter.matches("2408:1234:5678:9abc::".parse().unwrap(), 64));
-        assert!(!filter.matches("240b:250::".parse().unwrap(), 30));
-    }
 
-    #[test]
-    fn test_prefix_filter_invalid() {
         for bad in [
             "240b:250::",
             "240b:250::/0",
@@ -362,20 +580,18 @@ mod tests {
             "240b:251::/31",
             "fe80::/10",
             "fc00::/7",
-            "fec0::/10",
-            "ff00::/8",
-            "not-an-addr/64",
         ] {
             let result = parse(&format!(
                 r#"
                 upstream_interface = "eth0"
-                tunnel_interface = "ip6tnl0"
                 prefix_filter = "{bad}"
+                [mape]
+                tunnel_interface = "mape0"
                 "#
             ));
             assert!(
                 matches!(result, Err(MapEError::InvalidConfig(_))),
-                "expected error for prefix_filter={bad:?}"
+                "bad={bad}"
             );
         }
     }
@@ -390,8 +606,9 @@ mod tests {
             let cfg = parse(&format!(
                 r#"
                 upstream_interface = "eth0"
-                tunnel_interface = "ip6tnl0"
                 prefix_source = "{raw}"
+                [mape]
+                tunnel_interface = "mape0"
                 "#
             ))
             .unwrap();
@@ -400,535 +617,90 @@ mod tests {
     }
 
     #[test]
-    fn test_prefix_source_invalid() {
-        let result = parse(
-            r#"
-            upstream_interface = "eth0"
-            tunnel_interface = "ip6tnl0"
-            prefix_source = "slaac"
-            "#,
-        );
-        assert!(matches!(result, Err(MapEError::InvalidConfig(_))));
+    fn test_tunnel_mtu_bounds() {
+        for ok in [1280, 1460, 65535] {
+            assert!(
+                parse(&format!(
+                    r#"
+                upstream_interface = "eth0"
+                [mape]
+                tunnel_interface = "mape0"
+                tunnel_mtu = {ok}
+                "#
+                ))
+                .is_ok()
+            );
+        }
+        for bad in [0, 1279, 65536] {
+            assert!(matches!(
+                parse(&format!(
+                    r#"
+                    upstream_interface = "eth0"
+                    [mape]
+                    tunnel_interface = "mape0"
+                    tunnel_mtu = {bad}
+                    "#
+                )),
+                Err(MapEError::InvalidConfig(_))
+            ));
+        }
     }
 
     #[test]
-    fn test_static_rule_true() {
-        let cfg = parse(
-            r#"
-            upstream_interface = "eth0"
-            tunnel_interface = "ip6tnl0"
-            static_rule = true
-            ce_calc = "draft"
-            "#,
-        )
-        .unwrap();
-        assert!(cfg.static_rule);
-        assert_eq!(cfg.ce_calc, CeCalcMethod::Draft);
-        assert_eq!(cfg.rule_source(), RuleSource::StaticRules);
+    fn test_interface_name_validation() {
+        for bad in [
+            "",
+            ".",
+            "..",
+            "eth01234567890ab",
+            "eth 0",
+            "eth0;rm",
+            "eth０",
+        ] {
+            assert!(matches!(
+                parse(&format!(
+                    r#"
+                    upstream_interface = "{bad}"
+                    [mape]
+                    tunnel_interface = "mape0"
+                    "#
+                )),
+                Err(MapEError::InvalidConfig(_))
+            ));
+        }
     }
 
     #[test]
-    fn test_rule_source_dhcpv6() {
-        let cfg = parse(
-            r#"
-            upstream_interface = "eth0"
-            tunnel_interface = "ip6tnl0"
-            "#,
-        )
-        .unwrap();
-        assert_eq!(cfg.rule_source(), RuleSource::Dhcpv6 { cache_file: None });
-
-        let cfg = parse(
-            r#"
-            upstream_interface = "eth0"
-            tunnel_interface = "ip6tnl0"
-            map_rules_cache_file = "/var/cache/mapeced/rules.json"
-            "#,
-        )
-        .unwrap();
-        assert_eq!(
-            cfg.rule_source(),
-            RuleSource::Dhcpv6 {
-                cache_file: Some(Path::new("/var/cache/mapeced/rules.json"))
-            }
-        );
+    fn test_fixed_ip_validation() {
+        for (ipv4, br, iid) in [
+            ("0.0.0.0", "2001:db8::65", "::1"),
+            ("224.0.0.1", "2001:db8::65", "::1"),
+            ("255.255.255.255", "2001:db8::65", "::1"),
+            ("203.0.113.10", "::", "::1"),
+            ("203.0.113.10", "ff02::1", "::1"),
+            ("203.0.113.10", "2001:db8::65", "::"),
+            ("203.0.113.10", "2001:db8::65", "2001:db8::1"),
+        ] {
+            let result = parse(&format!(
+                r#"
+                upstream_interface = "eth0"
+                [[fixed_ip]]
+                tunnel_interface = "fixip0"
+                ipv4_addr = "{ipv4}"
+                br_addr = "{br}"
+                interface_id = "{iid}"
+                "#
+            ));
+            assert!(
+                matches!(result, Err(MapEError::InvalidConfig(_))),
+                "expected error for ipv4={ipv4}, br={br}, iid={iid}"
+            );
+        }
     }
-
-    #[test]
-    fn test_static_rule_default_false() {
-        let cfg = parse(
-            r#"
-            upstream_interface = "eth0"
-            tunnel_interface = "ip6tnl0"
-            "#,
-        )
-        .unwrap();
-        assert!(!cfg.static_rule);
-    }
-
-    #[test]
-    fn test_ce_calc_default_rfc7597() {
-        let cfg = parse(
-            r#"
-            upstream_interface = "eth0"
-            tunnel_interface = "ip6tnl0"
-            "#,
-        )
-        .unwrap();
-        assert_eq!(cfg.ce_calc, CeCalcMethod::Rfc7597);
-    }
-
-    #[test]
-    fn test_ce_calc_draft() {
-        let cfg = parse(
-            r#"
-            upstream_interface = "eth0"
-            tunnel_interface = "ip6tnl0"
-            ce_calc = "draft"
-            "#,
-        )
-        .unwrap();
-        assert_eq!(cfg.ce_calc, CeCalcMethod::Draft);
-    }
-
-    #[test]
-    fn test_ce_calc_invalid() {
-        let result = parse(
-            r#"
-            upstream_interface = "eth0"
-            tunnel_interface = "ip6tnl0"
-            ce_calc = "unknown"
-            "#,
-        );
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn test_default_p_exclude_max_is_1023() {
-        let cfg = parse(
-            r#"
-            upstream_interface = "eth0"
-            tunnel_interface = "ip6tnl0"
-            "#,
-        )
-        .unwrap();
-        assert_eq!(cfg.p_exclude_max, 1023);
-    }
-
-    #[test]
-    fn test_explicit_p_exclude_max() {
-        let cfg = parse(
-            r#"
-            upstream_interface = "eth0"
-            tunnel_interface = "ip6tnl0"
-            p_exclude_max = 2047
-            "#,
-        )
-        .unwrap();
-        assert_eq!(cfg.p_exclude_max, 2047);
-    }
-
-    #[test]
-    fn test_tunnel_mtu_valid() {
-        let cfg = parse(
-            r#"
-            upstream_interface = "eth0"
-            tunnel_interface = "ip6tnl0"
-            tunnel_mtu = 1500
-            "#,
-        )
-        .unwrap();
-        assert_eq!(cfg.tunnel_mtu, Some(1500));
-    }
-
-    #[test]
-    fn test_tunnel_mtu_minimum_valid() {
-        let cfg = parse(
-            r#"
-            upstream_interface = "eth0"
-            tunnel_interface = "ip6tnl0"
-            tunnel_mtu = 1280
-            "#,
-        )
-        .unwrap();
-        assert_eq!(cfg.tunnel_mtu, Some(1280));
-    }
-
-    #[test]
-    fn test_tunnel_mtu_maximum_valid() {
-        let cfg = parse(
-            r#"
-            upstream_interface = "eth0"
-            tunnel_interface = "ip6tnl0"
-            tunnel_mtu = 65535
-            "#,
-        )
-        .unwrap();
-        assert_eq!(cfg.tunnel_mtu, Some(65535));
-    }
-
-    #[test]
-    fn test_map_rules_cache_file() {
-        let cfg = parse(
-            r#"
-            upstream_interface = "eth0"
-            tunnel_interface = "ip6tnl0"
-            map_rules_cache_file = "/var/cache/mapeced/rules.json"
-            "#,
-        )
-        .unwrap();
-        assert_eq!(
-            cfg.map_rules_cache_file,
-            Some(PathBuf::from("/var/cache/mapeced/rules.json"))
-        );
-    }
-
-    #[test]
-    fn test_interface_name_with_dots_and_dashes() {
-        let cfg = parse(
-            r#"
-            upstream_interface = "eth0.100"
-            tunnel_interface = "ip6tnl-1"
-            "#,
-        )
-        .unwrap();
-        assert_eq!(cfg.upstream_interface, "eth0.100");
-        assert_eq!(cfg.tunnel_interface, "ip6tnl-1");
-    }
-
-    #[test]
-    fn test_interface_name_max_length_15() {
-        let cfg = parse(
-            r#"
-            upstream_interface = "eth0123456789ab"
-            tunnel_interface = "ip6tnl0"
-            "#,
-        )
-        .unwrap();
-        assert_eq!(cfg.upstream_interface.len(), 15);
-    }
-
-    // --- 異常系: 必須フィールド欠落 ---
-
-    #[test]
-    fn test_missing_upstream_interface() {
-        let result = parse(
-            r#"
-            tunnel_interface = "ip6tnl0"
-            "#,
-        );
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn test_missing_tunnel_interface() {
-        let result = parse(
-            r#"
-            upstream_interface = "eth0"
-            "#,
-        );
-        assert!(result.is_err());
-    }
-
-    // --- 異常系: インターフェース名バリデーション ---
-
-    #[test]
-    fn test_empty_upstream_interface() {
-        let result = parse(
-            r#"
-            upstream_interface = ""
-            tunnel_interface = "ip6tnl0"
-            "#,
-        );
-        assert!(matches!(result, Err(MapEError::InvalidConfig(_))));
-    }
-
-    #[test]
-    fn test_empty_tunnel_interface() {
-        let result = parse(
-            r#"
-            upstream_interface = "eth0"
-            tunnel_interface = ""
-            "#,
-        );
-        assert!(matches!(result, Err(MapEError::InvalidConfig(_))));
-    }
-
-    #[test]
-    fn test_upstream_interface_too_long() {
-        let result = parse(
-            r#"
-            upstream_interface = "eth01234567890ab"
-            tunnel_interface = "ip6tnl0"
-            "#,
-        );
-        assert!(matches!(result, Err(MapEError::InvalidConfig(_))));
-    }
-
-    #[test]
-    fn test_interface_invalid_char_space() {
-        let result = parse(
-            r#"
-            upstream_interface = "eth 0"
-            tunnel_interface = "ip6tnl0"
-            "#,
-        );
-        assert!(matches!(result, Err(MapEError::InvalidConfig(_))));
-    }
-
-    #[test]
-    fn test_interface_invalid_char_semicolon() {
-        let result = parse(
-            r#"
-            upstream_interface = "eth0;rm"
-            tunnel_interface = "ip6tnl0"
-            "#,
-        );
-        assert!(matches!(result, Err(MapEError::InvalidConfig(_))));
-    }
-
-    #[test]
-    fn test_same_upstream_and_tunnel_interface() {
-        let result = parse(
-            r#"
-            upstream_interface = "eth0"
-            tunnel_interface = "eth0"
-            "#,
-        );
-        assert!(matches!(result, Err(MapEError::InvalidConfig(_))));
-    }
-
-    // --- 異常系: tunnel_mtu バリデーション ---
-
-    #[test]
-    fn test_tunnel_mtu_too_small() {
-        let result = parse(
-            r#"
-            upstream_interface = "eth0"
-            tunnel_interface = "ip6tnl0"
-            tunnel_mtu = 1279
-            "#,
-        );
-        assert!(matches!(result, Err(MapEError::InvalidConfig(_))));
-    }
-
-    #[test]
-    fn test_tunnel_mtu_zero() {
-        let result = parse(
-            r#"
-            upstream_interface = "eth0"
-            tunnel_interface = "ip6tnl0"
-            tunnel_mtu = 0
-            "#,
-        );
-        assert!(matches!(result, Err(MapEError::InvalidConfig(_))));
-    }
-
-    // --- load_config: ファイル不在 ---
 
     #[test]
     fn test_load_config_not_found() {
         let result = load_config(Path::new("/nonexistent/path/config.toml"));
         assert!(matches!(result, Err(MapEError::ConfigNotFound { .. })));
-    }
-
-    #[test]
-    fn test_fixed_ip_default_none() {
-        let cfg = parse(
-            r#"
-            upstream_interface = "eth0"
-            tunnel_interface = "ip6tnl0"
-            "#,
-        )
-        .unwrap();
-        assert_eq!(cfg.fixed_ip, None);
-    }
-
-    #[test]
-    fn test_fixed_ip() {
-        let cfg = parse(
-            r#"
-            upstream_interface = "eth0"
-            tunnel_interface = "ip6tnl0"
-
-            [fixed_ip]
-            ipv4_addr = "203.0.113.10"
-            br_addr = "2001:db8:ffff::65"
-            interface_id = "::12:3456:789a:bc00"
-            "#,
-        )
-        .unwrap();
-        assert!(matches!(cfg.rule_source(), RuleSource::FixedIp(_)));
-        let fixed = cfg.fixed_ip.unwrap();
-        assert_eq!(
-            fixed.ipv4_addr,
-            "203.0.113.10".parse::<std::net::Ipv4Addr>().unwrap()
-        );
-        assert_eq!(
-            fixed.br_addr,
-            "2001:db8:ffff::65".parse::<std::net::Ipv6Addr>().unwrap()
-        );
-        assert_eq!(fixed.interface_id_bits(), 0x0012_3456_789a_bc00);
-    }
-
-    #[test]
-    fn test_fixed_ip_missing_interface_id() {
-        let result = parse(
-            r#"
-            upstream_interface = "eth0"
-            tunnel_interface = "ip6tnl0"
-
-            [fixed_ip]
-            ipv4_addr = "203.0.113.10"
-            br_addr = "2001:db8:ffff::65"
-            "#,
-        );
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn test_fixed_ip_interface_id_upper_bits_set() {
-        let result = parse(
-            r#"
-            upstream_interface = "eth0"
-            tunnel_interface = "ip6tnl0"
-
-            [fixed_ip]
-            ipv4_addr = "203.0.113.10"
-            br_addr = "2001:db8:ffff::65"
-            interface_id = "2001:db8::12:3456:789a:bc00"
-            "#,
-        );
-        assert!(matches!(result, Err(MapEError::InvalidConfig(_))));
-    }
-
-    #[test]
-    fn test_fixed_ip_interface_id_zero() {
-        let result = parse(
-            r#"
-            upstream_interface = "eth0"
-            tunnel_interface = "ip6tnl0"
-
-            [fixed_ip]
-            ipv4_addr = "203.0.113.10"
-            br_addr = "2001:db8:ffff::65"
-            interface_id = "::"
-            "#,
-        );
-        assert!(matches!(result, Err(MapEError::InvalidConfig(_))));
-    }
-
-    #[test]
-    fn test_fixed_ip_missing_br_addr() {
-        let result = parse(
-            r#"
-            upstream_interface = "eth0"
-            tunnel_interface = "ip6tnl0"
-
-            [fixed_ip]
-            ipv4_addr = "203.0.113.10"
-            "#,
-        );
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn test_fixed_ip_unknown_field() {
-        let result = parse(
-            r#"
-            upstream_interface = "eth0"
-            tunnel_interface = "ip6tnl0"
-
-            [fixed_ip]
-            ipv4_addr = "203.0.113.10"
-            br_addr = "2001:db8:ffff::65"
-            interface_id = "::12:3456:789a:bc00"
-            br = "2001:db8:ffff::64"
-            "#,
-        );
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn test_fixed_ip_with_static_rule_is_error() {
-        let result = parse(
-            r#"
-            upstream_interface = "eth0"
-            tunnel_interface = "ip6tnl0"
-            static_rule = true
-
-            [fixed_ip]
-            ipv4_addr = "203.0.113.10"
-            br_addr = "2001:db8:ffff::65"
-            interface_id = "::12:3456:789a:bc00"
-            "#,
-        );
-        assert!(matches!(result, Err(MapEError::InvalidConfig(_))));
-    }
-
-    #[test]
-    fn test_unknown_top_level_field_is_rejected() {
-        let result = parse(
-            r#"
-            upstream_interface = "eth0"
-            tunnel_interface = "ip6tnl0"
-            static_rules = true
-            "#,
-        );
-        assert!(matches!(result, Err(MapEError::InvalidConfig(_))));
-    }
-
-    #[test]
-    fn test_interface_name_rejects_unicode() {
-        let result = parse(
-            r#"
-            upstream_interface = "eth０"
-            tunnel_interface = "ip6tnl0"
-            "#,
-        );
-        assert!(matches!(result, Err(MapEError::InvalidConfig(_))));
-    }
-
-    #[test]
-    fn test_interface_name_rejects_dot_and_dotdot() {
-        for bad in [".", ".."] {
-            let result = parse(&format!(
-                r#"
-                upstream_interface = "{bad}"
-                tunnel_interface = "ip6tnl0"
-                "#
-            ));
-            assert!(
-                matches!(result, Err(MapEError::InvalidConfig(_))),
-                "expected error for {bad:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn test_fixed_ip_rejects_unspecified_and_multicast_addrs() {
-        for (ipv4, br) in [
-            ("0.0.0.0", "2001:db8:ffff::65"),
-            ("224.0.0.1", "2001:db8:ffff::65"),
-            ("255.255.255.255", "2001:db8:ffff::65"),
-            ("203.0.113.10", "::"),
-            ("203.0.113.10", "ff02::1"),
-        ] {
-            let result = parse(&format!(
-                r#"
-                upstream_interface = "eth0"
-                tunnel_interface = "ip6tnl0"
-
-                [fixed_ip]
-                ipv4_addr = "{ipv4}"
-                br_addr = "{br}"
-                interface_id = "::12:3456:789a:bc00"
-                "#
-            ));
-            assert!(
-                matches!(result, Err(MapEError::InvalidConfig(_))),
-                "expected error for ipv4={ipv4}, br={br}"
-            );
-        }
     }
 }

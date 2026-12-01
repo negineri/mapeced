@@ -62,40 +62,80 @@ fn is_table_missing(stderr: &str) -> bool {
     stderr.contains("No such file or directory") || stderr.contains("No such table")
 }
 
-/// ルールセット文字列を生成する（副作用なし・テスト可能）。
+/// `generate_ruleset_multi` / `apply_ruleset_multi` に渡す 1 トンネル分の定義
+pub struct TunnelNftRule<'a> {
+    pub tunnel_iface: &'a str,
+    pub params: &'a MapeParams,
+}
+
+/// 複数トンネル分の nftables ルールセット文字列を生成する（副作用なし・テスト可能）。
 ///
 /// 先頭に `table ip mapeced` と `flush table ip mapeced` を含め、`nft -f -` の
 /// 単一トランザクションでテーブル作成・置換を原子的に行う。
-/// `psid_offset == 0`（固定 IP 等、tc 未使用）のときは `mapeced-mark` チェインを
-/// 生成せず、不要な fwmark の書き換えを避ける。
-pub fn generate_ruleset(params: &MapeParams, tunnel_iface: &str) -> String {
-    let ce_ipv4 = params.ipv4_addr;
-    let table = TABLE_NAME;
-    // 固定 IP（ポート制限なし）では送信元ポートをできるだけ保つためポート範囲を付けない
-    let snat_to = if params.is_unrestricted() {
-        format!("{ce_ipv4}")
-    } else {
-        format!("{ce_ipv4}:{}-{}", params.port_start, params.port_end)
-    };
+/// - `mapeced-clamp`: 全トンネルの `iifname` / `oifname` に対する TCP MSS クランプ
+/// - `mapeced-mark`: `psid_offset > 0`（tc 使用）のトンネルが 1 つ以上ある場合のみ生成し、
+///   該当トンネルの `oifname` のみに fwmark 下位 8 bit を付与する
+/// - `mapeced-snat`: トンネルごとに `oifname` 単位で SNAT（MAP-E はポート範囲つき、固定 IP 等はポート範囲なし）
+///
+/// `tunnels` が空の場合は空文字列を返す（[`apply_ruleset_multi`] はテーブルを削除する）。
+pub fn generate_ruleset_multi(tunnels: &[TunnelNftRule<'_>]) -> String {
+    if tunnels.is_empty() {
+        return String::new();
+    }
 
-    let mark_chain = if params.psid_offset > 0 {
-        let (tcp, udp, icmp) = (
-            mark::EGRESS_TCP,
-            mark::EGRESS_UDP,
-            mark::EGRESS_ICMP_ECHO_REQUEST,
-        );
-        // IHL == 5（IP オプションなし・20 バイト）かつ非フラグメント（offset == 0）のみマークする。
-        // 2 番目以降のフラグメントや IP オプション付きパケットを tc pedit が offset 20/24 で誤書き換えしないため。
+    let table = TABLE_NAME;
+    let mut clamp_rules = String::new();
+    let mut mark_rules = String::new();
+    let mut snat_rules = String::new();
+
+    let (tcp, udp, icmp) = (
+        mark::EGRESS_TCP,
+        mark::EGRESS_UDP,
+        mark::EGRESS_ICMP_ECHO_REQUEST,
+    );
+
+    for t in tunnels {
+        let iface = t.tunnel_iface;
+        let params = t.params;
+
+        clamp_rules.push_str(&format!(
+            "\t\tiifname \"{iface}\" counter tcp flags syn tcp option maxseg size set rt mtu\n\
+            \t\toifname \"{iface}\" counter tcp flags syn tcp option maxseg size set rt mtu\n"
+        ));
+
+        if params.psid_offset > 0 {
+            // IHL == 5（IP オプションなし・20 バイト）かつ非フラグメント（offset == 0）のみマークする。
+            // 2 番目以降のフラグメントや IP オプション付きパケットを tc pedit が offset 20/24 で誤書き換えしないため。
+            mark_rules.push_str(&format!(
+                "\t\toifname \"{iface}\" ip hdrlength 5 ip frag-off & 0x1fff == 0 meta l4proto tcp mark set mark & 0xffffff00 | {tcp:#04x} counter\n\
+                \t\toifname \"{iface}\" ip hdrlength 5 ip frag-off & 0x1fff == 0 meta l4proto udp mark set mark & 0xffffff00 | {udp:#04x} counter\n\
+                \t\toifname \"{iface}\" ip hdrlength 5 ip frag-off & 0x1fff == 0 ip protocol icmp icmp type {{ echo-request }} mark set mark & 0xffffff00 | {icmp:#04x} counter\n"
+            ));
+        }
+
+        // 固定 IP 等（ポート制限なし）では送信元ポートをできるだけ保つためポート範囲を付けない
+        let snat_to = if params.is_unrestricted() {
+            format!("{}", params.ipv4_addr)
+        } else {
+            format!(
+                "{}:{}-{}",
+                params.ipv4_addr, params.port_start, params.port_end
+            )
+        };
+        snat_rules.push_str(&format!(
+            "\t\toifname \"{iface}\" meta l4proto {{ tcp, udp, icmp }} counter snat to {snat_to}\n"
+        ));
+    }
+
+    let mark_chain = if mark_rules.is_empty() {
+        String::new()
+    } else {
         format!(
             "\tchain {table}-mark {{\n\
             \t\ttype filter hook postrouting priority filter - 5; policy accept;\n\
-            \t\toifname \"{tunnel_iface}\" ip hdrlength 5 ip frag-off & 0x1fff == 0 meta l4proto tcp mark set mark & 0xffffff00 | {tcp:#04x} counter\n\
-            \t\toifname \"{tunnel_iface}\" ip hdrlength 5 ip frag-off & 0x1fff == 0 meta l4proto udp mark set mark & 0xffffff00 | {udp:#04x} counter\n\
-            \t\toifname \"{tunnel_iface}\" ip hdrlength 5 ip frag-off & 0x1fff == 0 ip protocol icmp icmp type {{ echo-request }} mark set mark & 0xffffff00 | {icmp:#04x} counter\n\
+            {mark_rules}\
             \t}}\n"
         )
-    } else {
-        String::new()
     };
 
     format!(
@@ -104,24 +144,44 @@ pub fn generate_ruleset(params: &MapeParams, tunnel_iface: &str) -> String {
         table ip {table} {{\n\
         \tchain {table}-clamp {{\n\
         \t\ttype filter hook forward priority mangle - 5; policy accept;\n\
-        \t\tiifname \"{tunnel_iface}\" counter tcp flags syn tcp option maxseg size set rt mtu\n\
-        \t\toifname \"{tunnel_iface}\" counter tcp flags syn tcp option maxseg size set rt mtu\n\
+        {clamp_rules}\
         \t}}\n\
         {mark_chain}\
         \tchain {table}-snat {{\n\
         \t\ttype nat hook postrouting priority srcnat - 5; policy accept;\n\
-        \t\toifname \"{tunnel_iface}\" meta l4proto {{ tcp, udp, icmp }} counter snat to {snat_to}\n\
+        {snat_rules}\
         \t}}\n\
         }}\n"
     )
 }
 
-/// nft -f - でルールセットを原子的に適用する（既存テーブルがあれば 1 トランザクションで置換）。
-pub async fn apply_ruleset(params: &MapeParams, tunnel_iface: &str) -> Result<(), MapEError> {
-    let ruleset = generate_ruleset(params, tunnel_iface);
+/// 単一トンネル用のルールセット文字列を生成する（[`generate_ruleset_multi`] のラッパー）。
+pub fn generate_ruleset(params: &MapeParams, tunnel_iface: &str) -> String {
+    generate_ruleset_multi(&[TunnelNftRule {
+        tunnel_iface,
+        params,
+    }])
+}
+
+/// 複数トンネル分のルールセットを `nft -f -` で原子的に適用する。
+/// `tunnels` が空の場合は `table ip mapeced` を削除する。
+pub async fn apply_ruleset_multi(tunnels: &[TunnelNftRule<'_>]) -> Result<(), MapEError> {
+    if tunnels.is_empty() {
+        return delete_table().await;
+    }
+    let ruleset = generate_ruleset_multi(tunnels);
     run_cmd("nft", &["-f", "-"], Some(ruleset.as_bytes()))
         .await
         .map_err(|e| MapEError::NftError(format!("nft -f failed: {e}")))
+}
+
+/// 単一トンネル用のルールセットを `nft -f -` で原子的に適用する。
+pub async fn apply_ruleset(params: &MapeParams, tunnel_iface: &str) -> Result<(), MapEError> {
+    apply_ruleset_multi(&[TunnelNftRule {
+        tunnel_iface,
+        params,
+    }])
+    .await
 }
 
 /// テーブルを削除する。テーブルが存在しない場合は成功とみなす。
@@ -713,6 +773,48 @@ mod tests {
             !ruleset.contains("mapeced-mark"),
             "psid_offset == 0 should not generate mapeced-mark chain:\n{ruleset}"
         );
+    }
+
+    #[test]
+    fn test_generate_ruleset_multi_mape_and_fixed_ip() {
+        let mape = make_v6plus_params(5, 1);
+        let fixed = MapeParams::fixed_ip(
+            "2001:db8:1:2300::".parse().unwrap(),
+            56,
+            Ipv4Addr::new(203, 0, 113, 10),
+            "2001:db8:ffff::65".parse().unwrap(),
+            0x0012_3456_789a_bc00,
+        )
+        .unwrap();
+
+        let ruleset = generate_ruleset_multi(&[
+            TunnelNftRule {
+                tunnel_iface: "mape0",
+                params: &mape,
+            },
+            TunnelNftRule {
+                tunnel_iface: "fixip0",
+                params: &fixed,
+            },
+        ]);
+
+        // 両トンネルとも MSS clamp と SNAT がある
+        assert!(ruleset.contains("iifname \"mape0\" counter tcp flags syn"));
+        assert!(ruleset.contains("oifname \"mape0\" counter tcp flags syn"));
+        assert!(ruleset.contains("iifname \"fixip0\" counter tcp flags syn"));
+        assert!(ruleset.contains("oifname \"fixip0\" counter tcp flags syn"));
+        assert!(ruleset.contains("oifname \"mape0\" meta l4proto { tcp, udp, icmp } counter snat to 192.0.2.1:32784-33023\n"));
+        assert!(ruleset.contains(
+            "oifname \"fixip0\" meta l4proto { tcp, udp, icmp } counter snat to 203.0.113.10\n"
+        ));
+
+        // mapeced-mark は mape0 にのみ生成され、fixip0 には生成されない
+        assert!(ruleset.contains("chain mapeced-mark"));
+        assert!(ruleset.contains("oifname \"mape0\" ip hdrlength 5"));
+        assert!(!ruleset.contains("oifname \"fixip0\" ip hdrlength 5"));
+
+        // 空の場合は空文字列
+        assert!(generate_ruleset_multi(&[]).is_empty());
     }
 
     // ─── tc テスト ─────────────────────────────────────────────────────

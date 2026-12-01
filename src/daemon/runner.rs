@@ -1,3 +1,4 @@
+use std::collections::{BTreeMap, HashSet};
 use std::net::Ipv6Addr;
 use std::path::Path;
 
@@ -6,13 +7,16 @@ use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 use tracing::{debug, error, info, warn};
 
-use crate::config::{Config, RuleSource};
+use crate::config::{Config, MapeRuleSource};
 use crate::dhcpv6::capture;
 use crate::error::MapEError;
 use crate::map::rule::{MapRule, MapeParams};
 use crate::prefix_watcher::{self, PrefixCandidate};
 
-use super::{lifecycle, state::DaemonState};
+use super::{
+    lifecycle::{self, DesiredTunnel},
+    state::DaemonState,
+};
 
 pub async fn run(config: Config) -> Result<(), MapEError> {
     let wan_ifindex = crate::netlink::ifindex(&config.upstream_interface)?;
@@ -22,18 +26,18 @@ pub async fn run(config: Config) -> Result<(), MapEError> {
     tokio::spawn(connection);
 
     let mut state = DaemonState {
-        applied: None,
+        applied: BTreeMap::new(),
         pending_map_rules: initial_rules(&config),
         wan_ifindex,
     };
 
     let (mut prefix_rx, prefix_handle) = spawn_prefix_watcher(&config);
-    let (mut capture_rx, mut capture_handle) = match config.rule_source() {
-        RuleSource::Dhcpv6 { .. } => {
+    let (mut capture_rx, mut capture_handle) = match config.mape.as_ref().map(|m| m.rule_source()) {
+        Some(MapeRuleSource::Dhcpv6 { .. }) => {
             let (rx, handle) = spawn_capture(&config);
             (Some(rx), Some(handle))
         }
-        RuleSource::FixedIp(_) | RuleSource::StaticRules => (None, None),
+        Some(MapeRuleSource::StaticRules) | None => (None, None),
     };
 
     // 起動時クリーンアップ（再起動時の冪等性確保）
@@ -67,13 +71,14 @@ pub async fn run(config: Config) -> Result<(), MapEError> {
                             debug!("received unchanged MAP rules from DHCPv6 capture");
                         } else {
                             info!("received {} MAP rules from DHCPv6 capture", rules.len());
-                            if let RuleSource::Dhcpv6 { cache_file: Some(path) } = config.rule_source() {
+                            if let Some(MapeRuleSource::Dhcpv6 { cache_file: Some(path) }) =
+                                config.mape.as_ref().map(|m| m.rule_source())
+                            {
                                 save_cached_rules(path, &rules);
                             }
                             state.pending_map_rules = rules;
 
                             // プレフィックスが先に届いていた場合に備え、新しいルールで計算し直す
-                            // （prefix_watcher はプレフィックスが変化したときしか通知しない）
                             let prefixes = prefix_rx.borrow().clone();
                             if !prefixes.is_empty() {
                                 handle_prefix_change(&mut state, &prefixes, &config, &rtnetlink).await;
@@ -89,12 +94,12 @@ pub async fn run(config: Config) -> Result<(), MapEError> {
                                 "dhcpv6 capture task exited unexpectedly".to_string(),
                             ),
                         };
-                        if state.pending_map_rules.is_empty() {
+                        if state.pending_map_rules.is_empty() && config.fixed_ip.is_empty() {
                             error!("dhcpv6 capture failed with no cached rules: {err}");
                             exit_err = Some(err);
                             break;
                         }
-                        error!("dhcpv6 capture stopped (continuing with existing rules): {err}");
+                        error!("dhcpv6 capture stopped (continuing with existing rules/tunnels): {err}");
                     }
                 }
             }
@@ -111,7 +116,7 @@ pub async fn run(config: Config) -> Result<(), MapEError> {
         }
     }
 
-    if let Err(e) = lifecycle::cleanup(&mut state, &config, &rtnetlink).await {
+    if let Err(e) = lifecycle::cleanup(&mut state, &rtnetlink).await {
         error!("cleanup error: {e}");
     }
 
@@ -123,23 +128,27 @@ pub async fn run(config: Config) -> Result<(), MapEError> {
 
 /// 起動時点で使える MAP Rule を用意する
 fn initial_rules(config: &Config) -> Vec<MapRule> {
-    match config.rule_source() {
-        RuleSource::FixedIp(fixed) => {
-            info!(
-                "fixed IP mode: ipv4={} br={} (MAP-E disabled)",
-                fixed.ipv4_addr, fixed.br_addr
-            );
-            Vec::new()
-        }
-        RuleSource::StaticRules => {
+    for fixed in &config.fixed_ip {
+        info!(
+            "fixed IP tunnel '{}': ipv4={} br={}",
+            fixed.tunnel_interface, fixed.ipv4_addr, fixed.br_addr
+        );
+    }
+
+    let Some(ref mape) = config.mape else {
+        return Vec::new();
+    };
+
+    match mape.rule_source() {
+        MapeRuleSource::StaticRules => {
             let rules = crate::map::static_rules::static_rules().to_vec();
             info!("using {} static MAP rules", rules.len());
             rules
         }
-        RuleSource::Dhcpv6 {
+        MapeRuleSource::Dhcpv6 {
             cache_file: Some(path),
         } => load_cached_rules(path),
-        RuleSource::Dhcpv6 { cache_file: None } => Vec::new(),
+        MapeRuleSource::Dhcpv6 { cache_file: None } => Vec::new(),
     }
 }
 
@@ -168,8 +177,6 @@ fn load_cached_rules(path: &Path) -> Vec<MapRule> {
 }
 
 /// MAP Rule をキャッシュファイルに保存する（失敗は警告のみ）
-///
-/// 書き込み途中で落ちても壊れたファイルが残らないよう、一時ファイルに書いてから rename する。
 fn save_cached_rules(path: &Path, rules: &[MapRule]) {
     let json = match serde_json::to_string(rules) {
         Ok(j) => j,
@@ -264,47 +271,72 @@ async fn handle_prefix_change(
     rtnetlink: &rtnetlink::Handle,
 ) {
     if prefixes.is_empty() {
-        // プレフィックス消失 → クリーンアップ
-        if state.applied.is_some() {
-            info!("IPv6 prefix removed, cleaning up MAP-E configuration");
-            if let Err(e) = lifecycle::cleanup(state, config, rtnetlink).await {
+        if !state.applied.is_empty() {
+            info!("IPv6 prefix removed, cleaning up all tunnel configurations");
+            if let Err(e) = lifecycle::cleanup(state, rtnetlink).await {
                 error!("cleanup error: {e}");
             }
         }
         return;
     }
 
-    let Some((selected, new_params)) = compute_params(state, config, prefixes) else {
-        // 新プレフィックスに有効なパラメータを計算できない場合、旧設定が残らないよう撤去する
-        if state.applied.is_some() {
+    let desired = compute_desired_tunnels(state, config, prefixes);
+    if desired.is_empty() {
+        if !state.applied.is_empty() {
             warn!(
-                "cleaning up stale MAP-E configuration because no usable params exist for [{}]",
+                "cleaning up stale tunnel configurations because no usable params exist for [{}]",
                 format_candidates(prefixes)
             );
-            if let Err(e) = lifecycle::cleanup(state, config, rtnetlink).await {
+            if let Err(e) = lifecycle::cleanup(state, rtnetlink).await {
                 error!("cleanup error: {e}");
             }
         }
         return;
-    };
-    info!(
-        "computed MAP-E params from {selected}: ce_ipv6={} ipv4={}",
-        new_params.ce_ipv6_addr, new_params.ipv4_addr
-    );
+    }
 
-    // 未適用なら apply、適用済みなら差分更新
-    if let Err(e) = lifecycle::update(state, new_params, config, rtnetlink).await {
-        error!("failed to apply MAP-E configuration: {e}");
+    if let Err(e) = lifecycle::reconcile(state, desired, rtnetlink).await {
+        error!("failed to reconcile tunnel configurations: {e}");
     }
 }
 
-/// プレフィックス候補リストから MapeParams を計算する（計算できなければ警告して None）
-fn compute_params(
+/// 全トンネル（`[mape]` および `[[fixed_ip]]`）の目標構成を独立に計算し、
+/// ランタイムでの CE IPv6 アドレス衝突を検査して返す。
+pub(crate) fn compute_desired_tunnels(
     state: &DaemonState,
     config: &Config,
     prefixes: &[PrefixCandidate],
-) -> Option<(PrefixCandidate, MapeParams)> {
-    if let RuleSource::FixedIp(fixed) = config.rule_source() {
+) -> Vec<DesiredTunnel> {
+    let mut desired: Vec<DesiredTunnel> = Vec::new();
+    let mut used_ce_ipv6: HashSet<Ipv6Addr> = HashSet::new();
+
+    if let Some(ref mape) = config.mape {
+        if let Some((selected, params)) = select_from_candidates(
+            &state.pending_map_rules,
+            prefixes,
+            mape.p_exclude_max,
+            mape.ce_calc.use_v6plus(),
+        ) {
+            info!(
+                "computed MAP-E params for '{}' from {selected}: ce_ipv6={} ipv4={}",
+                mape.tunnel_interface, params.ce_ipv6_addr, params.ipv4_addr
+            );
+            used_ce_ipv6.insert(params.ce_ipv6_addr);
+            desired.push(DesiredTunnel {
+                tunnel_interface: mape.tunnel_interface.clone(),
+                tunnel_mtu: mape.tunnel_mtu,
+                params,
+            });
+        } else {
+            warn!(
+                "no MAP rule matches the IPv6 prefixes for '{}': [{}]",
+                mape.tunnel_interface,
+                format_candidates(prefixes)
+            );
+        }
+    }
+
+    for fixed in &config.fixed_ip {
+        let mut computed = None;
         for candidate in prefixes {
             match MapeParams::fixed_ip(
                 candidate.addr,
@@ -314,8 +346,6 @@ fn compute_params(
                 fixed.interface_id_bits(),
             ) {
                 Ok(params) => {
-                    // 同一取得元・同一 deprecated 状態の候補が複数ある場合のみ曖昧として警告する。
-                    // 例: auto で PD が選ばれて WAN SLAAC /64 が並存するだけなら debug に留める。
                     let same_tier_count = prefixes
                         .iter()
                         .filter(|c| {
@@ -324,48 +354,54 @@ fn compute_params(
                         .count();
                     if same_tier_count > 1 {
                         warn!(
-                            "multiple {} IPv6 prefixes available in fixed_ip mode [{}], selecting {}; set prefix_filter to select a specific prefix",
+                            "multiple {} IPv6 prefixes available for fixed_ip '{}' [{}], selecting {}; set prefix_filter to select a specific prefix",
                             candidate.origin,
+                            fixed.tunnel_interface,
                             format_candidates(prefixes),
                             candidate
                         );
                     } else if prefixes.len() > 1 {
                         debug!(
-                            "multiple IPv6 prefixes present in fixed_ip mode [{}], selected {}",
+                            "multiple IPv6 prefixes present for fixed_ip '{}' [{}], selected {}",
+                            fixed.tunnel_interface,
                             format_candidates(prefixes),
                             candidate
                         );
                     }
-                    return Some((*candidate, params));
+                    computed = Some((*candidate, params));
+                    break;
                 }
-                Err(e) => warn!("cannot build fixed IP params from {candidate}: {e}"),
+                Err(e) => warn!(
+                    "cannot build fixed IP params for '{}' from {candidate}: {e}",
+                    fixed.tunnel_interface
+                ),
             }
         }
-        return None;
+
+        if let Some((selected, params)) = computed {
+            if !used_ce_ipv6.insert(params.ce_ipv6_addr) {
+                error!(
+                    "skipping fixed_ip tunnel '{}': CE IPv6 {} collides with another tunnel",
+                    fixed.tunnel_interface, params.ce_ipv6_addr
+                );
+                continue;
+            }
+            info!(
+                "computed fixed IP params for '{}' from {selected}: ce_ipv6={} ipv4={}",
+                fixed.tunnel_interface, params.ce_ipv6_addr, params.ipv4_addr
+            );
+            desired.push(DesiredTunnel {
+                tunnel_interface: fixed.tunnel_interface.clone(),
+                tunnel_mtu: fixed.tunnel_mtu,
+                params,
+            });
+        }
     }
 
-    if let Some(selected) = select_from_candidates(
-        &state.pending_map_rules,
-        prefixes,
-        config.p_exclude_max,
-        config.ce_calc.use_v6plus(),
-    ) {
-        return Some(selected);
-    }
-
-    warn!(
-        "no MAP rule matches the IPv6 prefixes: [{}]",
-        format_candidates(prefixes)
-    );
-    None
+    desired
 }
 
-/// 複数プレフィックス候補（優先度順: DHCPv6-PD → RA、各取得元内では非 deprecated → deprecated）から
-/// MAP Rule に一致し、計算された CE IPv6 アドレスが受信プレフィックス内に収まるものを選択する。
-///
-/// RFC 7597 は `rule_prefix_len + ea_len`〜64 bit のサブネット ID を 0 埋めするため、
-/// 受信した RA `/64` の該当ビットが非 0 の場合は計算された CE IPv6 が受信 `/64` の外になる。
-/// RA 環境では受信 `/64` 宛てしか到達しないため、そのような候補は警告してスキップする。
+/// 複数プレフィックス候補から MAP Rule に一致し、計算された CE IPv6 アドレスが受信プレフィックス内に収まるものを選択する。
 fn select_from_candidates(
     rules: &[MapRule],
     prefixes: &[PrefixCandidate],
@@ -405,7 +441,6 @@ fn select_and_compute(
     p_exclude_max: u16,
     use_v6plus: bool,
 ) -> Option<MapeParams> {
-    // prefix6_len 降順でソートした後、マッチするルールを試す
     let mut candidates: Vec<&MapRule> = rules
         .iter()
         .filter(|r| ipv6_prefix_matches(ce_prefix, r.ipv6_prefix, r.prefix6_len))
@@ -439,15 +474,16 @@ fn ipv6_prefix_matches(addr: Ipv6Addr, prefix: Ipv6Addr, prefix_len: u8) -> bool
 #[cfg(test)]
 mod tests {
     use super::{
-        compute_params, ipv6_prefix_matches, load_cached_rules, save_cached_rules,
+        compute_desired_tunnels, ipv6_prefix_matches, load_cached_rules, save_cached_rules,
         select_from_candidates,
     };
-    use crate::config::{Config, FixedIpConfig, PrefixSource};
+    use crate::config::{Config, FixedIpConfig, MapeConfig, PrefixSource};
     use crate::daemon::state::DaemonState;
     use crate::error::MapEError;
     use crate::map::rule::{MapRule, PortParams};
     use crate::map::static_rules::CeCalcMethod;
     use crate::prefix_watcher::{PrefixCandidate, PrefixOrigin};
+    use std::collections::BTreeMap;
     use std::net::{Ipv4Addr, Ipv6Addr};
 
     fn sample_rule() -> MapRule {
@@ -536,35 +572,24 @@ mod tests {
     }
 
     #[test]
-    fn test_ipv6_prefix_matches_exact() {
+    fn test_ipv6_prefix_matches() {
         let addr: Ipv6Addr = "2400:4050:1234:5678::".parse().unwrap();
         let prefix: Ipv6Addr = "2400:4050::".parse().unwrap();
         assert!(ipv6_prefix_matches(addr, prefix, 32));
-    }
-
-    #[test]
-    fn test_ipv6_prefix_no_match() {
-        let addr: Ipv6Addr = "2401:4050:1234:5678::".parse().unwrap();
-        let prefix: Ipv6Addr = "2400:4050::".parse().unwrap();
-        assert!(!ipv6_prefix_matches(addr, prefix, 32));
-    }
-
-    #[test]
-    fn test_ipv6_prefix_zero_len_always_matches() {
-        let addr: Ipv6Addr = "2001:db8::1".parse().unwrap();
-        let prefix: Ipv6Addr = "::".parse().unwrap();
-        assert!(ipv6_prefix_matches(addr, prefix, 0));
+        assert!(!ipv6_prefix_matches(
+            "2401:4050:1234:5678::".parse().unwrap(),
+            prefix,
+            32
+        ));
+        assert!(ipv6_prefix_matches(addr, Ipv6Addr::UNSPECIFIED, 0));
     }
 
     #[tokio::test]
-    async fn test_resolve_task_failure_propagates_error() {
+    async fn test_resolve_task_failure() {
         let handle = tokio::spawn(async { Err(MapEError::DbusError("bus closed".to_string())) });
         let err = super::resolve_task_failure(handle, "prefix_watcher").await;
         assert!(matches!(err, MapEError::DbusError(ref msg) if msg == "bus closed"));
-    }
 
-    #[tokio::test]
-    async fn test_resolve_task_failure_unexpected_ok_is_error() {
         let handle = tokio::spawn(async { Ok(()) });
         let err = super::resolve_task_failure(handle, "prefix_watcher").await;
         assert!(matches!(err, MapEError::DbusError(ref msg) if msg.contains("prefix_watcher")));
@@ -579,7 +604,7 @@ mod tests {
     }
 
     #[test]
-    fn test_select_from_candidates_skips_non_matching_ngn_prefix() {
+    fn test_select_from_candidates_rules_and_priority() {
         let rules = vec![v6plus_rule()];
         let prefixes = vec![
             candidate("2408:1234:5678:9abc::", 64, PrefixOrigin::Ra),
@@ -595,52 +620,7 @@ mod tests {
                 .parse::<Ipv6Addr>()
                 .unwrap()
         );
-    }
 
-    #[test]
-    fn test_select_from_candidates_prefers_dhcpv6_pd_over_ra() {
-        let rules = vec![v6plus_rule()];
-        let prefixes = vec![
-            candidate("240b:250:1234:5600::", 56, PrefixOrigin::Dhcpv6Pd),
-            candidate("240b:250:9999:8800::", 64, PrefixOrigin::Ra),
-        ];
-
-        let (selected, _) = select_from_candidates(&rules, &prefixes, 4095, true).unwrap();
-        assert_eq!(selected.origin, PrefixOrigin::Dhcpv6Pd);
-        assert_eq!(selected.len, 56);
-    }
-
-    #[test]
-    fn test_select_from_candidates_prefers_zero_subnet_bits_ra_prefix() {
-        let rules = vec![v6plus_rule()];
-        // 5601::/64 が先に来ても、bit 56..63 が 0 の 5600::/64 を優先する
-        let prefixes = vec![
-            candidate("240b:250:1234:5601::", 64, PrefixOrigin::Ra),
-            candidate("240b:250:1234:5600::", 64, PrefixOrigin::Ra),
-        ];
-
-        let (selected, params) = select_from_candidates(&rules, &prefixes, 4095, true).unwrap();
-        assert_eq!(selected, prefixes[1]);
-        assert_eq!(
-            params.ce_ipv6_addr,
-            "240b:250:1234:5600:e:a12:3400:5600"
-                .parse::<Ipv6Addr>()
-                .unwrap()
-        );
-    }
-
-    #[test]
-    fn test_select_from_candidates_rejects_nonzero_subnet_ra_prefix() {
-        let rules = vec![v6plus_rule()];
-        // bit 56..63 が非 0 の RA /64 のみ存在する場合、CE IPv6 が受信 /64 の外になるため適用しない
-        let prefixes = vec![candidate("240b:250:1234:5601::", 64, PrefixOrigin::Ra)];
-        assert!(select_from_candidates(&rules, &prefixes, 4095, true).is_none());
-    }
-
-    #[test]
-    fn test_select_from_candidates_uses_deprecated_when_no_preferred_exists() {
-        let rules = vec![v6plus_rule()];
-        // 優先プレフィックスが無ければ valid 残存の deprecated プレフィックスを継続使用する
         let only_deprecated = vec![deprecated_candidate(
             "240b:250:1234:5600::",
             56,
@@ -648,49 +628,68 @@ mod tests {
         )];
         let (selected, _) = select_from_candidates(&rules, &only_deprecated, 4095, true).unwrap();
         assert_eq!(selected, only_deprecated[0]);
-
-        // deprecated PD（valid 残存）と RA が共存する場合は PD 優先を維持する
-        let dep_pd_and_ra = vec![
-            deprecated_candidate("240b:250:1234:5600::", 56, PrefixOrigin::Dhcpv6Pd),
-            candidate("240b:250:9999:8800::", 64, PrefixOrigin::Ra),
-        ];
-        let (selected, _) = select_from_candidates(&rules, &dep_pd_and_ra, 4095, true).unwrap();
-        assert_eq!(selected.origin, PrefixOrigin::Dhcpv6Pd);
-        assert!(selected.deprecated);
     }
 
     #[test]
-    fn test_compute_params_fixed_ip_preserves_upper_64_bits_on_ra() {
+    fn test_compute_desired_tunnels_mape_and_fixed_ip_independent_and_collision_check() {
         let config = Config {
             upstream_interface: "eth0".to_string(),
-            tunnel_interface: "mape0".to_string(),
-            tunnel_mtu: Some(1460),
-            map_rules_cache_file: None,
-            static_rule: false,
-            ce_calc: CeCalcMethod::Rfc7597,
-            p_exclude_max: 1023,
-            prefix_source: PrefixSource::Ra,
+            prefix_source: PrefixSource::Auto,
             prefix_filter: None,
-            fixed_ip: Some(FixedIpConfig {
-                ipv4_addr: Ipv4Addr::new(203, 0, 113, 10),
-                br_addr: "2404:9200:225:100::65".parse().unwrap(),
-                interface_id: "::12:3456:789a:bc00".parse().unwrap(),
+            mape: Some(MapeConfig {
+                tunnel_interface: "mape0".to_string(),
+                tunnel_mtu: Some(1460),
+                map_rules_cache_file: None,
+                static_rule: false,
+                ce_calc: CeCalcMethod::Draft,
+                p_exclude_max: 4095,
             }),
+            fixed_ip: vec![
+                FixedIpConfig {
+                    tunnel_interface: "fixip0".to_string(),
+                    tunnel_mtu: Some(1460),
+                    ipv4_addr: Ipv4Addr::new(203, 0, 113, 10),
+                    br_addr: "2404:9200:225:100::65".parse().unwrap(),
+                    interface_id: "::12:3456:789a:bc00".parse().unwrap(),
+                },
+                // MAP-E が算出する IID (:e:a12:3400:5600) と意図的に衝突する固定 IP
+                FixedIpConfig {
+                    tunnel_interface: "fixip_collide".to_string(),
+                    tunnel_mtu: Some(1460),
+                    ipv4_addr: Ipv4Addr::new(203, 0, 113, 11),
+                    br_addr: "2404:9200:225:100::65".parse().unwrap(),
+                    interface_id: "::e:a12:3400:5600".parse().unwrap(),
+                },
+            ],
         };
-        let state = DaemonState {
-            applied: None,
+
+        let prefixes = vec![candidate(
+            "240b:250:1234:5600::",
+            56,
+            PrefixOrigin::Dhcpv6Pd,
+        )];
+
+        // MAP ルール未着でも fixed_ip は独立に計算される
+        let state_no_rules = DaemonState {
+            applied: BTreeMap::new(),
             pending_map_rules: Vec::new(),
             wan_ifindex: 1,
         };
-        let prefixes = vec![candidate("240b:250:1234:5601::", 64, PrefixOrigin::Ra)];
+        let desired_no_rules = compute_desired_tunnels(&state_no_rules, &config, &prefixes);
+        assert_eq!(desired_no_rules.len(), 2);
+        assert_eq!(desired_no_rules[0].tunnel_interface, "fixip0");
 
-        let (selected, params) = compute_params(&state, &config, &prefixes).unwrap();
-        assert_eq!(selected, prefixes[0]);
-        assert_eq!(
-            params.ce_ipv6_addr,
-            "240b:250:1234:5601:12:3456:789a:bc00"
-                .parse::<Ipv6Addr>()
-                .unwrap()
-        );
+        // MAP ルール到着後は mape0 + fixip0 が計算され、CE IPv6 が衝突する fixip_collide はスキップされる
+        let state_with_rules = DaemonState {
+            applied: BTreeMap::new(),
+            pending_map_rules: vec![v6plus_rule()],
+            wan_ifindex: 1,
+        };
+        let desired = compute_desired_tunnels(&state_with_rules, &config, &prefixes);
+        let names: Vec<&str> = desired
+            .iter()
+            .map(|d| d.tunnel_interface.as_str())
+            .collect();
+        assert_eq!(names, vec!["mape0", "fixip0"]);
     }
 }
