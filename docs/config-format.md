@@ -84,10 +84,10 @@ tunnel_mtu       = 1460
 | `interface_id`     | string  | **はい** | なし                 | インターフェース ID（上位 64 bit は 0、`[[fixed_ip]]` 間で重複不可）                         |
 
 CE の IPv6 アドレスは、委任プレフィックスの先頭 `/64` と `interface_id` を組み合わせたものになる。
-ポート制限はなく、`tc` によるポート変換は行わない。
+ポート制限はなく、SNAT・TCP MSS クランプは利用者の `nftables`（[contrib/nftables-example.conf](../contrib/nftables-example.conf)）に委ねるため、`mapeced` は固定 IP トンネルに対して `nftables` / `tc` ルールを生成しない。
 
-- **IP1（`/32`）契約**: `ipv4_addr` を指定すると、トンネルに `/32` を付与し、ポート範囲なしの SNAT と MSS クランプを適用する。
-- **IP8（`/29`）〜 IP64（`/26`）契約**: `ipv4_addr` を省略するとアンナンバードトンネルとして作成し、SNAT は生成せず MSS クランプのみを適用する（グローバル IPv4 サブネットの LAN 側割り当て・経路・必要に応じた SNAT は `systemd-networkd` / 利用者の `nftables` で構成する）。
+- **IP1（`/32`）契約**: `ipv4_addr` を指定するとトンネルに `/32` を付与する。LAN 側を NAT する場合は利用者側 `nftables` で `oifname "fixip0" masquerade`（または `snat to <ipv4_addr>`）を設定する。
+- **IP8（`/29`）〜 IP64（`/26`）契約**: `ipv4_addr` を省略するとアンナンバードトンネルとして作成する。グローバル IPv4 サブネットの LAN 側割り当てと経路は `systemd-networkd` で構成する。
 
 ---
 

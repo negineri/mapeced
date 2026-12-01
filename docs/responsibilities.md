@@ -4,7 +4,7 @@
 
 本ドキュメントは、mapeced が担うべき責務と、systemd-networkd など外部コンポーネントとの境界を定義する。
 
-**基本方針**: mapeced は **「`systemd-networkd` 単体では実現できない IPv4 over IPv6 固有の処理だけを補う」** ためのデーモンとして位置づける。リンク管理・アドレス/プレフィックス取得・ルーティング（デフォルトルート・経路表・VRF・ポリシールーティング）など `systemd-networkd` で実現できる処理はすべて `systemd-networkd` 側へ委譲し、設定の二重管理を避ける。
+**基本方針**: mapeced は **「`systemd-networkd` と静的な `nftables`（`/etc/nftables.conf`）だけでは実現できない、動的な IPv4 over IPv6 固有の処理だけを補う」** ためのデーモンとして位置づける。リンク管理・アドレス/プレフィックス取得・ルーティングは `systemd-networkd` へ、ファイアウォール・TCP MSS クランプ・ポート制限のない通常の SNAT/Masquerade は利用者の `nftables` へ委譲し、設定の二重管理を避ける。
 
 ---
 
@@ -79,10 +79,10 @@ WAN で取得した有効な IPv6 プレフィックス候補（DHCPv6-PD また
 MAP-E では利用できるポート番号が PSID によって制限される。
 nftables は SNAT に非連続なポートレンジを指定できないため、複数のブロックに分かれた MAP-E のポート集合をそのままでは指定できない。
 そこで nftables で同数の連続ポートへ SNAT したのち、tc pedit で MAP-E のポート集合へ全単射に変換する。
-nftables では SNAT のほか、tc で使うパケットマークの付与と TCP MSS クランプも行う。
+nftables では SNAT と tc で使うパケットマークの付与のみを行う（TCP MSS クランプは静的設定で済むため利用者の `nftables` の責務）。
 詳細は [mape-port-allocation.md](mape-port-allocation.md) を参照すること。
 
-固定 IP サービスではポート制限がないため、SNAT はポート範囲を指定せず、tc による変換も行わない。
+固定 IP サービスなどポート制限がないトンネルでは、SNAT（`masquerade` / `snat`）も利用者の `nftables` で静的に記述できるため、`mapeced` は `table ip mapeced` にも `tc` にもルールを生成しない（ポート制限付き MAP-E トンネルが 1 本もない場合、`table ip mapeced` 自体を作成しない）。
 
 **入力**: PSID offset、PSID length、PSID、`p_exclude_max`、トンネルインターフェース名、CE IPv4 アドレス
 **出力**: nftables ルールセット（`table ip mapeced`）と tc フィルタ（トンネルインターフェースの clsact qdisc）
@@ -150,7 +150,7 @@ Linux ネットワークスタック ◄─────────────�
 | DHCPv4 / DHCPv6 サーバー                   | systemd-networkd の責務                                            |
 | DNS / mDNS                                 | systemd-resolved の責務                                            |
 | WAN 側リンクの物理管理                     | systemd-networkd の責務                                            |
-| ファイアウォール（MAP-E 以外）             | 別途 nftables / firewalld で管理                                   |
+| ファイアウォール・TCP MSS クランプ・通常 NAT（固定 IP / DS-Lite） | 利用者の `nftables`（`/etc/nftables.conf`）で静的に記述可能（[nftables-example.conf](../contrib/nftables-example.conf)） |
 | IPv6 RA 送出・RA リレー・NDP Proxy（LAN）  | systemd-networkd / odhcpd / radvd + ndppd 等外部コンポーネントの責務 |
 
 ---

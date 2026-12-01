@@ -16,7 +16,7 @@ mapeced は、Linux のネットワーク管理を **`systemd-networkd` に委�
 1. DHCPv6（RFC 7598 `OPTION_S46_CONT_MAPE`）または組み込み静的ルールから MAP ルールを取得
 2. 委任プレフィックス（DHCPv6-PD / RA）から EA-bits・PSID・ポートセット・CE IPv6/IPv4 アドレスを計算
 3. Linux Netlink を通じて CE IPv6/IPv4 アドレスと `ip6tnl` トンネルを作成・更新・削除（経路テーブルには一切関与しない）
-4. nftables（SNAT・MSS クランプ）と tc（非連続ポート集合の変換）を設定したうえでトンネルを UP にする
+4. ポート制限付き MAP-E トンネルに対してのみ、動的ポート範囲の nftables（SNAT・マーク）と tc（非連続ポート集合の変換）を設定したうえでトンネルを UP にする（TCP MSS クランプや固定 IP 向けの通常 NAT は利用者の `nftables` に委譲。設定例: [contrib/nftables-example.conf](contrib/nftables-example.conf)）
 
 詳細な責務分担は [docs/responsibilities.md](docs/responsibilities.md) を参照してください。
 

@@ -100,8 +100,8 @@ async fn nft_01_apply_creates_table_and_chains() {
 
     let output = nft_list_table();
     assert!(
-        output.contains("mapeced-clamp"),
-        "clamp chain should exist: {output}"
+        !output.contains("mapeced-clamp"),
+        "clamp chain is delegated to user nftables: {output}"
     );
     assert!(
         output.contains("mapeced-mark"),

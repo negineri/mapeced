@@ -356,15 +356,15 @@ async fn lc_07_multi_tunnel_mape_and_fixed_ip() {
     assert_tunnel_applied(&handle, TNL_NAME, &mape, mape_idx).await;
     assert_tunnel_applied(&handle, FIXIP_NAME, &fixed, fixip_idx).await;
 
-    // nftables: 両トンネル分の SNAT と mape のみの mark がある
+    // nftables: ポート制限ありの mape のみが table ip mapeced に含まれ、fixip は含まれない
     let ruleset = std::process::Command::new("nft")
         .args(["list", "table", "ip", "mapeced"])
         .output()
         .expect("nft list failed");
     let ruleset = String::from_utf8_lossy(&ruleset.stdout);
     assert!(ruleset.contains(&format!("oifname \"{TNL_NAME}\"")));
-    assert!(ruleset.contains(&format!("oifname \"{FIXIP_NAME}\"")));
-    assert!(ruleset.contains("snat to 203.0.113.10\n"));
+    assert!(!ruleset.contains(&format!("oifname \"{FIXIP_NAME}\"")));
+    assert!(!ruleset.contains("mapeced-clamp"));
 
     // tc: mape には clsact あり、fixip には clsact なし
     let tc_mape = std::process::Command::new("tc")
