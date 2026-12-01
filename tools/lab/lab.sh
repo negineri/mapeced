@@ -2,10 +2,11 @@
 # mapeced 疑似 ISP 環境の操作スクリプト
 #
 #   ./lab.sh up              ビルドして起動し、veth で配線して mapeced を v6plus モードで起動する
-#   ./lab.sh mode <v6plus|fixed|dhcp|ocn>
+#   ./lab.sh mode <v6plus|fixed|dhcp|ocn|ra|ra-fixed>
 #                            mapeced の設定（と必要なら isp のプロファイル）を切り替えて再起動する
 #   ./lab.sh test            現在のモードで疎通・アドレス・ポートを検査する
 #   ./lab.sh test-dhcp       DHCPv6 で MAP ルールを受け取る流れとキャッシュを検査する
+#   ./lab.sh test-ra         RA のみ（DHCPv6-PD なし）環境での MAP-E / 固定 IP / LAN /64 経路共存を検査する
 #   ./lab.sh test-icmp       ICMP Time Exceeded の埋め込みポートが変換されることを検査する
 #   ./lab.sh test-all        すべてのモードを検査する
 #   ./lab.sh logs [svc]      ログを表示する（ce は mapeced の journal）
@@ -69,32 +70,93 @@ wait_for() {
     fail "timed out waiting for $desc"
 }
 
-MODES="v6plus | fixed | dhcp | ocn"
+MODES="v6plus | fixed | dhcp | ocn | ra | ra-fixed"
 
 # CE のモードに対応する isp のプロファイル（isp/profile.sh）
 isp_profile_for() {
     case "$1" in
         ocn) echo ocn ;;
+        ra) echo ra-multi ;;
+        ra-fixed) echo ra ;;
         *) echo v6plus ;;
     esac
 }
 
-# isp のプロファイルを切り替え、CE に新しい委任プレフィックスを受け取らせる
+# CE 側 10-wan.network の drop-in を切り替える（dhcpv6 | ra | ra-no-onlink）
+configure_ce_wan_network() {
+    local kind=$1
+    case "$kind" in
+        dhcpv6)
+            ce rm -f /run/systemd/network/10-wan.network.d/ra.conf
+            ;;
+        ra)
+            ce mkdir -p /run/systemd/network/10-wan.network.d
+            ce sh -c 'cat > /run/systemd/network/10-wan.network.d/ra.conf <<EOF
+[Network]
+DHCP=no
+IPv6AcceptRA=yes
+
+[IPv6AcceptRA]
+UseOnLinkPrefix=yes
+UseAutonomousPrefix=yes
+EOF'
+            ;;
+        ra-no-onlink)
+            ce mkdir -p /run/systemd/network/10-wan.network.d
+            ce sh -c 'cat > /run/systemd/network/10-wan.network.d/ra.conf <<EOF
+[Network]
+DHCP=no
+IPv6AcceptRA=yes
+
+[IPv6AcceptRA]
+UseOnLinkPrefix=no
+UseAutonomousPrefix=yes
+EOF'
+            ;;
+        *) fail "unknown CE WAN network kind: $kind" ;;
+    esac
+    ce networkctl reload
+}
+
+# isp のプロファイルを切り替え、CE に新しいプレフィックス（DHCPv6-PD または RA）を受け取らせる
 switch_isp_profile() {
-    local profile=$1 pd
+    local profile=$1 pd ra_match ngn_match
     # 前回の実行が SIGKILL 等で中断され Kea が停止したまま残っていても復旧させる
     isp pkill -CONT -x kea-dhcp6 2>/dev/null || true
     [ "$(isp cat /run/lab-profile)" = "$profile" ] && return
     isp /etc/lab/profile.sh "$profile"
     case "$profile" in
-        ocn) pd="${OCN_PD_PREFIX}/${OCN_PD_LEN}" ;;
-        *) pd="${PD_PREFIX}/${PD_LEN}" ;;
+        ocn | v6plus)
+            case "$profile" in
+                ocn) pd="${OCN_PD_PREFIX}/${OCN_PD_LEN}" ;;
+                *) pd="${PD_PREFIX}/${PD_LEN}" ;;
+            esac
+            configure_ce_wan_network dhcpv6
+            # networkd に DHCPv6 をやり直させる。networkd は委任プレフィックスに unreachable ルートを張る
+            ce networkctl reconfigure eth0
+            wait_for "delegated prefix ${pd} on ce" 60 \
+                sh -c "${COMPOSE[*]} exec -T ce ip -6 route show proto dhcp | grep -qF '${pd}'"
+            log "isp profile: ${profile} (delegated prefix ${pd})"
+            ;;
+        ra | ra-multi)
+            ra_match="${RA_PREFIX%::}:"
+            ngn_match="${RA_NGN_PREFIX%::}:"
+            configure_ce_wan_network ra
+            ce networkctl reconfigure eth0
+            wait_for "RA SLAAC address in ${RA_PREFIX}/${RA_LEN} on ce" 60 \
+                sh -c "${COMPOSE[*]} exec -T ce ip -6 addr show dev eth0 scope global | grep -qE 'inet6 ${ra_match}[^ ]+/${RA_LEN} '"
+            if [ "$profile" = ra-multi ]; then
+                wait_for "RA NGN dummy address in ${RA_NGN_PREFIX}/64 on ce" 60 \
+                    sh -c "${COMPOSE[*]} exec -T ce ip -6 addr show dev eth0 scope global | grep -qE 'inet6 ${ngn_match}[^ ]+/64 '"
+            else
+                if ce ip -6 addr show dev eth0 scope global | grep -qE "inet6 ${ngn_match}[^ ]+/64 "; then
+                    fail "[ra] stale NGN dummy prefix ${RA_NGN_PREFIX}/64 still present on eth0"
+                fi
+            fi
+            log "isp profile: ${profile} (RA ${RA_PREFIX}/${RA_LEN})"
+            ;;
+        *) fail "unknown isp profile: $profile" ;;
     esac
-    # networkd に DHCPv6 をやり直させる。networkd は委任プレフィックスに unreachable ルートを張る
-    ce networkctl reconfigure eth0
-    wait_for "delegated prefix ${pd} on ce" 60 \
-        sh -c "${COMPOSE[*]} exec -T ce ip -6 route show proto dhcp | grep -qF '${pd}'"
-    log "isp profile: ${profile} (delegated prefix ${pd})"
 }
 
 set_mode() {
@@ -142,7 +204,7 @@ cmd_test() {
     local mode expect_v6 expect_v4 psid="" psid_offset psid_len port_min out addr port
     mode=$(current_mode)
     case "$mode" in
-        fixed)
+        fixed | ra-fixed)
             # ポート制限なし
             expect_v6=$FIXED_CE_IPV6
             expect_v4=$FIXED_IPV4
@@ -155,8 +217,8 @@ cmd_test() {
             psid_len=$OCN_PSID_LEN
             port_min=$OCN_PORT_MIN
             ;;
-        v6plus | dhcp)
-            # v6plus（静的ルール）も dhcp（DHCPv6 で受け取るルール）も同じルールなので期待値は同じ
+        v6plus | dhcp | ra)
+            # v6plus（静的ルール）、dhcp（DHCPv6 で受け取るルール）、ra（RA /64）はいずれも同じルールなので期待値は同じ
             expect_v6=$EXPECTED_MAPE_CE_IPV6
             expect_v4=$EXPECTED_MAPE_IPV4
             psid=$EXPECTED_PSID
@@ -255,7 +317,8 @@ ICMP_TEST_PORT=33434
 cmd_test_icmp() {
     local mode ok invalid i
     mode=$(current_mode)
-    [ "$mode" != fixed ] || fail "test-icmp needs a MAP-E mode (fixed IP has no port translation)"
+    [ "$mode" != fixed ] && [ "$mode" != ra-fixed ] \
+        || fail "test-icmp needs a MAP-E mode (fixed IP has no port translation)"
     log "[$mode] ICMP time exceeded for UDP to ${CORE_INET}:${ICMP_TEST_PORT}"
 
     ce nft delete table ip labicmp >/dev/null 2>&1 || true
@@ -292,6 +355,69 @@ EOF
     log "[$mode] ICMP time exceeded: ok"
 }
 
+# RA のみ（DHCPv6-PD なし）環境の検査
+#   1. 複数グローバル /64（非マッチ NGN プレフィックス + v6プラス）および ULA 混在環境で
+#      prefix_source = "auto" が RA へ自動フォールバックし、MAP-E 通信・ICMP 変換できること
+#   2. prefix_source = "ra" で固定 IP サービスが動作すること
+#   3. UseOnLinkPrefix=no + LAN 側 /64 ルート共存構成（NDP Proxy 構成相当）で CE IPv6 /128 が
+#      local テーブル優先で正常通信でき、mapeced 停止時に SLAAC /64 アドレスが消えないこと
+cmd_test_ra() {
+    local ra_match="${RA_PREFIX%::}:"
+
+    log "[ra] testing MAP-E over RA-only multi-prefix (auto fallback)"
+    set_mode ra
+    if ce ip -6 route show proto dhcp | grep -q .; then
+        fail "[ra] unexpected DHCPv6-PD route present in RA-only mode"
+    fi
+    cmd_test
+    cmd_test_icmp
+
+    log "[ra-fixed] testing fixed IP over RA-only (prefix_source = ra)"
+    set_mode ra-fixed
+    cmd_test
+
+    log "[ra] testing UseOnLinkPrefix=no + LAN /64 route coexistence"
+    trap 'ce ip link del lan0 2>/dev/null || true; configure_ce_wan_network ra 2>/dev/null || true' EXIT
+    ce systemctl stop mapeced
+    configure_ce_wan_network ra-no-onlink
+    ce networkctl reconfigure eth0
+    wait_for "RA SLAAC address (UseOnLinkPrefix=no) on ce" 60 \
+        sh -c "${COMPOSE[*]} exec -T ce ip -6 addr show dev eth0 scope global | grep -qE 'inet6 ${ra_match}[^ ]+/${RA_LEN} '"
+    if ce ip -6 route show dev eth0 | grep -qF "${RA_PREFIX}/${RA_LEN}"; then
+        fail "[ra] unexpected on-link ${RA_PREFIX}/${RA_LEN} route on eth0 with UseOnLinkPrefix=no"
+    fi
+    log "[ra] UseOnLinkPrefix=no verified (SLAAC /64 present without WAN on-link /64 route): ok"
+
+    ce ip link del lan0 2>/dev/null || true
+    ce ip link add lan0 type dummy
+    ce ip link set lan0 up
+    ce ip -6 route replace "${RA_PREFIX}/${RA_LEN}" dev lan0 metric 100
+
+    ce cp /etc/mapeced-lab/ra.toml /etc/mapeced/config.toml
+    ce systemctl start mapeced
+    cmd_test
+
+    ce ip -6 route get "${EXPECTED_MAPE_CE_IPV6}" | grep -q '^local ' \
+        || fail "[ra] CE IPv6 ${EXPECTED_MAPE_CE_IPV6} did not resolve to local table"
+    ce ip -6 route get "${RA_PREFIX}9999" | grep -q 'dev lan0' \
+        || fail "[ra] LAN host in ${RA_PREFIX}/${RA_LEN} did not route to lan0"
+    log "[ra] CE /128 local route + LAN /64 route coexistence: ok"
+
+    # mapeced 停止時に CE /128 のみ削除され、WAN の SLAAC /64 が残ること
+    ce systemctl stop mapeced
+    if ce ip -6 addr show dev eth0 | grep -q " ${EXPECTED_MAPE_CE_IPV6}/128"; then
+        fail "[ra] CE IPv6 /128 remained after mapeced stop"
+    fi
+    ce ip -6 addr show dev eth0 scope global | grep -qE "inet6 ${ra_match}[^ ]+/${RA_LEN} " \
+        || fail "[ra] SLAAC /64 address was unexpectedly deleted on mapeced stop"
+    log "[ra] SLAAC /64 preserved after mapeced stop: ok"
+
+    ce ip link del lan0
+    configure_ce_wan_network ra
+    trap - EXIT
+    log "[ra] ALL RA CHECKS PASS"
+}
+
 cmd_test_all() {
     set_mode v6plus
     cmd_test
@@ -302,6 +428,7 @@ cmd_test_all() {
     set_mode ocn
     cmd_test
     cmd_test_icmp
+    cmd_test_ra
     set_mode v6plus
     log "ALL PASS"
 }
@@ -321,9 +448,10 @@ case "${1:-}" in
     mode) set_mode "${2:?mode required ($MODES)}" ;;
     test) cmd_test ;;
     test-dhcp) cmd_test_dhcp ;;
+    test-ra) cmd_test_ra ;;
     test-icmp) cmd_test_icmp ;;
     test-all) cmd_test_all ;;
     logs) cmd_logs "${2:-}" ;;
     shell) "${COMPOSE[@]}" exec "${2:?service required}" bash ;;
-    *) sed -n '2,15p' "$0"; exit 1 ;;
+    *) sed -n '2,16p' "$0"; exit 1 ;;
 esac
