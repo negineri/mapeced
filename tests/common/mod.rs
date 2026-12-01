@@ -6,10 +6,10 @@ use mapeced::map::rule::{MapRule, MapeParams, PortParams};
 #[allow(dead_code)]
 pub fn dummy_map_rule() -> MapRule {
     MapRule {
-        ipv4_prefix: Ipv4Addr::new(106, 73, 0, 0),
+        ipv4_prefix: Ipv4Addr::new(106, 72, 0, 0),
         prefix4_len: 15,
-        ipv6_prefix: "2404:9200:225:100::".parse::<Ipv6Addr>().unwrap(),
-        prefix6_len: 64,
+        ipv6_prefix: "2404:9200:225::".parse::<Ipv6Addr>().unwrap(),
+        prefix6_len: 48,
         ea_len: 16,
         port_params: PortParams {
             psid_offset: 4,
@@ -28,7 +28,7 @@ pub fn dummy_mape_params() -> MapeParams {
     dummy_map_rule()
         .try_compute(
             "2404:9200:225:100::".parse::<Ipv6Addr>().unwrap(),
-            80,
+            64,
             1023,
             false,
         )
