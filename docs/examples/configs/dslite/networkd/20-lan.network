@@ -1,0 +1,21 @@
+# LAN（IPv4 DHCP サーバー + IPv6 RA / DHCPv6-PD 配分）
+[Match]
+Name=lan0
+
+[Network]
+Address=192.168.1.1/24
+DHCPServer=yes
+IPv6SendRA=yes
+DHCPPrefixDelegation=yes
+IPv4Forwarding=yes
+IPv6Forwarding=yes
+
+[DHCPServer]
+PoolOffset=100
+PoolSize=100
+EmitDNS=yes
+DNS=192.168.1.1
+
+[DHCPPrefixDelegation]
+UplinkInterface=eth0
+SubnetId=0x1

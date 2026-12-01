@@ -1,0 +1,7 @@
+# LAN VLAN 10（MAP-E 出口向けサブネット）
+[NetDev]
+Name=vlan10
+Kind=vlan
+
+[VLAN]
+Id=10

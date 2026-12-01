@@ -1,0 +1,52 @@
+# Debian 13（trixie）HGW 設定例集
+
+WAN / LAN の 2 NIC を持つ Debian 13（trixie）マシンをホームゲートウェイ（HGW / ルーター）として構成する際の、`systemd-networkd`・`nftables`・`mapeced` の設定例をまとめています。
+
+すべての設定ファイル実体は [`configs/`](configs/) 配下に配置されており、疑似 ISP 環境（[`tools/lab`](../../tools/lab/README.md) の `./lab.sh test-examples`）で実際に Debian 13 コンテナ上での読み込み・構文検査・LAN 側からの E2E 通信を自動検証しています。
+
+## 前提環境
+
+- **OS**: Debian 13 (trixie)
+- **NIC 構成（2 NIC）**:
+  - `eth0`: WAN 側（ONU / NGN 接続。実際の環境に合わせて `enp1s0` 等へ読み替える）
+  - `lan0`: LAN 側（L2 スイッチ / 宅内ネットワーク接続。実際の環境に合わせて `enp2s0` 等へ読み替える）
+- **責務分担**:
+  - `systemd-networkd`: WAN/LAN リンク管理、VLAN 作成、DHCPv6-PD / RA、LAN DHCPv4、**全経路管理（`[Route]`・経路表・`[RoutingPolicyRule]`）**
+  - `nftables`（`/etc/nftables.conf`）: ファイアウォール、**TCP MSS クランプ**、**ポート制限のない通常 NAT**（固定 IP `/32` の `masquerade`。DS-Lite は AFTR が NAPT を行うため B4 での NAT は不要）
+  - `mapeced`: IPv6 プレフィックス / WAN IPv6 / AFTR FQDN の監視・解決、`ip6tnl` トンネル管理、**ポート制限付き MAP-E 専用の動的 SNAT + `tc` ポート変換**
+
+## Debian 13 共通の初期セットアップ
+
+```bash
+# 必要パッケージのインストール
+sudo apt-get update
+sudo apt-get install -y nftables iproute2
+
+# systemd-networkd と nftables の有効化（ifupdown / NetworkManager と併用しないこと）
+sudo systemctl enable --now systemd-networkd nftables
+```
+
+各設定ファイルを配置した後は以下で反映します。
+
+```bash
+# systemd-networkd の設定反映
+sudo networkctl reload
+sudo networkctl reconfigure eth0 lan0
+
+# nftables の構文チェックと反映
+sudo nft -c -f /etc/nftables.conf
+sudo systemctl reload nftables
+
+# mapeced の起動・確認
+sudo systemctl enable --now mapeced
+sudo journalctl -u mapeced -n 50 --no-pager
+```
+
+## シナリオ一覧
+
+| シナリオ | ドキュメント | 実ファイル | 概要 |
+| --- | --- | --- | --- |
+| **v6プラス MAP-E（単一）** | [v6plus-mape.md](v6plus-mape.md) | [`configs/v6plus-mape/`](configs/v6plus-mape/) | DHCPv6-PD `/56` + 単一 MAP-E トンネル（`mape0`） |
+| **v6プラス 固定 IP（単一）** | [v6plus-fixed-ip.md](v6plus-fixed-ip.md) | [`configs/v6plus-fixed-ip/`](configs/v6plus-fixed-ip/) | IP1（`/32`）および IP8〜IP64（`/29`〜`/26`）向け設定 |
+| **複数トンネル + LAN VLAN 分割** | [multi-tunnel-vlan.md](multi-tunnel-vlan.md) | [`configs/multi-tunnel-vlan/`](configs/multi-tunnel-vlan/) | `lan0` に VLAN 10（MAP-E）と VLAN 20（固定 IP）を切って出口を分離 |
+| **DS-Lite** | [dslite.md](dslite.md) | [`configs/dslite/`](configs/dslite/) | transix / クロスパス / v6 コネクト向け DS-Lite トンネル（`dslite0`） |

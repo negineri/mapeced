@@ -1,0 +1,59 @@
+# 設定例: 複数トンネル併用（MAP-E + 固定 IP、LAN 側 VLAN 分割）
+
+実ファイル: [`configs/multi-tunnel-vlan/`](configs/multi-tunnel-vlan/)
+
+LAN 側 NIC（`lan0`）をトランクポートとして 2 つの VLAN を切り、VLAN ごとに出口トンネル（MAP-E / 固定 IP）を切り替える構成です。
+
+```text
+                           ┌─ mape0  (Table 100) ◄── [vlan10: 192.168.10.0/24] ┐
+ISP (NGN) ──[eth0]── HGW ──┤                                                   ├─[lan0 trunk]── L2 Switch
+                           └─ fixip0 (Table 101) ◄── [vlan20: 192.168.20.0/24] ┘
+```
+
+| VLAN | サブネット | 経路表 | 出口トンネル | NAT 担当 |
+| --- | --- | --- | --- | --- |
+| `vlan10` (ID 10) | `192.168.10.0/24` | `100` | `mape0`（MAP-E） | `mapeced`（`table ip mapeced` + `tc`） |
+| `vlan20` (ID 20) | `192.168.20.0/24` | `101` | `fixip0`（固定 IP） | `/etc/nftables.conf`（`table ip hgw_nat`） |
+
+## 1. `systemd-networkd`
+
+- `/etc/systemd/network/10-wan.network` → [`10-wan.network`](configs/multi-tunnel-vlan/networkd/10-wan.network)
+- `/etc/systemd/network/15-vlan10.netdev` → [`15-vlan10.netdev`](configs/multi-tunnel-vlan/networkd/15-vlan10.netdev)
+- `/etc/systemd/network/15-vlan20.netdev` → [`15-vlan20.netdev`](configs/multi-tunnel-vlan/networkd/15-vlan20.netdev)
+- `/etc/systemd/network/20-lan.network` → [`20-lan.network`](configs/multi-tunnel-vlan/networkd/20-lan.network)
+- `/etc/systemd/network/21-vlan10.network` → [`21-vlan10.network`](configs/multi-tunnel-vlan/networkd/21-vlan10.network)
+- `/etc/systemd/network/22-vlan20.network` → [`22-vlan20.network`](configs/multi-tunnel-vlan/networkd/22-vlan20.network)
+- `/etc/systemd/network/30-mape0.network` → [`30-mape0.network`](configs/multi-tunnel-vlan/networkd/30-mape0.network)
+- `/etc/systemd/network/30-fixip0.network` → [`30-fixip0.network`](configs/multi-tunnel-vlan/networkd/30-fixip0.network)
+
+`21-vlan10.network` に `SuppressPrefixLength=0`（Priority 1000）を置くことで、HGW 宛てやサブネット間のローカル経路を優先しつつ、デフォルト経路だけを VLAN ごとの経路表（100 / 101）へ振り分けます。
+
+## 2. `nftables`
+
+- `/etc/nftables.conf` → [`nftables.conf`](configs/multi-tunnel-vlan/nftables.conf)
+
+- `forward` チェインで `vlan10 → mape0`・`vlan20 → fixip0` のみを許可し、両トンネルに TCP MSS クランプを適用します。
+- `table ip hgw_nat` には固定 IP 側（`oifname "fixip0" masquerade`）のみを記述します（`mape0` のポート制限付き SNAT は `mapeced` が `table ip mapeced` で自動管理します）。
+- 固定 IP が IP8（`/29`）〜 IP64（`/26`）契約で `vlan20` にグローバル IPv4 サブネットを直接割り当てる場合は、`table ip hgw_nat` を削除し `mapeced.toml` の `ipv4_addr` を省略してください。
+
+## 3. `mapeced`
+
+- `/etc/mapeced/config.toml` → [`mapeced.toml`](configs/multi-tunnel-vlan/mapeced.toml)
+
+```toml
+upstream_interface = "eth0"
+
+[mape]
+tunnel_interface = "mape0"
+static_rule      = true
+ce_calc          = "draft"
+tunnel_mtu       = 1460
+p_exclude_max    = 4095
+
+[[fixed_ip]]
+tunnel_interface = "fixip0"
+tunnel_mtu       = 1460
+ipv4_addr        = "203.0.113.10"
+br_addr          = "2404:9200:225:100::65"
+interface_id     = "::12:3456:789a:bc00"
+```

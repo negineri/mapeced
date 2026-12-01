@@ -1,0 +1,17 @@
+# MAP-E トンネル（経路表 100）
+# ※ HGW 自身の通信も mape0 から出したい場合は main にも default を入れるか Table=100 を省略する
+[Match]
+Name=mape0
+
+[Network]
+KeepConfiguration=yes
+LinkLocalAddressing=no
+IPv4Forwarding=yes
+
+[Route]
+Destination=0.0.0.0/0
+Table=100
+
+[Link]
+ActivationPolicy=manual
+RequiredForOnline=no

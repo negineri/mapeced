@@ -1,0 +1,16 @@
+# 固定 IP トンネル（経路表 101）
+[Match]
+Name=fixip0
+
+[Network]
+KeepConfiguration=yes
+LinkLocalAddressing=no
+IPv4Forwarding=yes
+
+[Route]
+Destination=0.0.0.0/0
+Table=101
+
+[Link]
+ActivationPolicy=manual
+RequiredForOnline=no

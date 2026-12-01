@@ -1,0 +1,22 @@
+# WAN（DS-Lite 向け: SLAAC または DHCPv6 IA_NA で WAN グローバル IPv6 を取得）
+[Match]
+Name=eth0
+
+[Network]
+DHCP=ipv6
+IPv6AcceptRA=yes
+LinkLocalAddressing=ipv6
+KeepConfiguration=dhcp-on-stop
+
+[DHCPv6]
+WithoutRA=solicit
+UseAddress=yes
+UseDelegatedPrefix=yes
+# OPTION_AFTR_NAME（RFC 6334）を DHCPv6 で自動取得する場合は ORO で 64 を要求する
+RequestOptions=64
+SendHostname=no
+RapidCommit=no
+DUIDType=link-layer
+
+[Link]
+RequiredForOnline=no

@@ -1,0 +1,36 @@
+# 設定例: DS-Lite（transix / クロスパス / v6 コネクト）
+
+実ファイル: [`configs/dslite/`](configs/dslite/)
+
+```text
+ISP (NGN) ──[eth0]── Debian 13 HGW (dslite0) ──[lan0: 192.168.1.1/24]── LAN
+```
+
+DS-Lite では NAPT を AFTR 側で行うため、`mapeced` は AFTR FQDN の名前解決（または DHCPv6 `OPTION_AFTR_NAME` 取得）・WAN IPv6 アドレス変化の追従・`ip6tnl` トンネル管理と B4 アドレス（`192.0.0.2/32`）付与のみを担います。
+
+## 1. `systemd-networkd`
+
+- `/etc/systemd/network/10-wan.network` → [`10-wan.network`](configs/dslite/networkd/10-wan.network)
+  - `aftr` を省略して DHCPv6 `OPTION_AFTR_NAME`（RFC 6334）から取得する場合は、`[DHCPv6]` に `RequestOptions=64` を含めて ORO で要求します（設定例には記載済み）。
+- `/etc/systemd/network/20-lan.network` → [`20-lan.network`](configs/dslite/networkd/20-lan.network)
+- `/etc/systemd/network/30-dslite0.network` → [`30-dslite0.network`](configs/dslite/networkd/30-dslite0.network)
+
+## 2. `nftables`
+
+- `/etc/nftables.conf` → [`nftables.conf`](configs/dslite/nftables.conf)
+
+DS-Lite（RFC 6333）では NAPT を AFTR 側で行うため、B4（HGW）側では LAN 向けの NAT（`masquerade`）を設定する必要はなく、ファイアウォールと TCP MSS クランプのみ記述します。
+
+## 3. `mapeced`
+
+- `/etc/mapeced/config.toml` → [`mapeced.toml`](configs/dslite/mapeced.toml)
+
+```toml
+upstream_interface = "eth0"
+
+[dslite]
+tunnel_interface = "dslite0"
+tunnel_mtu       = 1460
+# AFTR FQDN（省略時は DHCPv6 OPTION_AFTR_NAME から自動取得）
+aftr = "gw.transix.jp"
+```

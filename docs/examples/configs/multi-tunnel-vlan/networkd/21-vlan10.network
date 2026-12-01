@@ -1,0 +1,32 @@
+# VLAN 10: MAP-E（mape0 / 経路表 100）へルーティング
+[Match]
+Name=vlan10
+
+[Network]
+Address=192.168.10.1/24
+DHCPServer=yes
+IPv6SendRA=yes
+DHCPPrefixDelegation=yes
+IPv4Forwarding=yes
+IPv6Forwarding=yes
+
+[DHCPServer]
+PoolOffset=100
+PoolSize=100
+EmitDNS=yes
+DNS=192.168.10.1
+
+[DHCPPrefixDelegation]
+UplinkInterface=eth0
+SubnetId=0x10
+
+# ローカル・サブネット間通信は main の接続経路で処理（default は無視）
+[RoutingPolicyRule]
+Table=main
+SuppressPrefixLength=0
+Priority=1000
+
+[RoutingPolicyRule]
+From=192.168.10.0/24
+Table=100
+Priority=1100

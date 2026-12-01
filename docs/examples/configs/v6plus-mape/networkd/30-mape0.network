@@ -1,0 +1,15 @@
+# MAP-E トンネルの経路管理（systemd-networkd 委譲）
+[Match]
+Name=mape0
+
+[Network]
+KeepConfiguration=yes
+LinkLocalAddressing=no
+IPv4Forwarding=yes
+
+[Route]
+Destination=0.0.0.0/0
+
+[Link]
+ActivationPolicy=manual
+RequiredForOnline=no

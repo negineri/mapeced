@@ -1,0 +1,8 @@
+# LAN 物理 NIC（トランクポートとして VLAN 10 / 20 を収容）
+[Match]
+Name=lan0
+
+[Network]
+LinkLocalAddressing=no
+VLAN=vlan10
+VLAN=vlan20

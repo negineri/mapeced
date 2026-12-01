@@ -17,6 +17,7 @@ services:
     network_mode: none
     extra_hosts:
       - "aftr.lab.example:2404:8e00:ffff::100"
+      - "gw.transix.jp:2404:8e00:ffff::100"
     tmpfs:
       - /run
       - /run/lock
@@ -32,6 +33,7 @@ services:
       - ./ce/30-mape0.network:/etc/systemd/network/30-mape0.network:ro
       - ./ce/30-fixip0.network:/etc/systemd/network/30-fixip0.network:ro
       - ./ce/mapeced:/etc/mapeced-lab:ro
+      - ../../docs/examples/configs:/etc/mapeced-examples:ro
 
   # ISP: RA（radvd）+ DHCPv6-PD（Kea）+ 疑似 BR（ip6tnl + nftables）
   isp:

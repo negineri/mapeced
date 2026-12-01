@@ -1,0 +1,26 @@
+# VLAN 20: 固定 IP（fixip0 / 経路表 101）へルーティング
+[Match]
+Name=vlan20
+
+[Network]
+Address=192.168.20.1/24
+DHCPServer=yes
+IPv6SendRA=yes
+DHCPPrefixDelegation=yes
+IPv4Forwarding=yes
+IPv6Forwarding=yes
+
+[DHCPServer]
+PoolOffset=100
+PoolSize=100
+EmitDNS=yes
+DNS=192.168.20.1
+
+[DHCPPrefixDelegation]
+UplinkInterface=eth0
+SubnetId=0x20
+
+[RoutingPolicyRule]
+From=192.168.20.0/24
+Table=101
+Priority=1101

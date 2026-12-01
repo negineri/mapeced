@@ -1,0 +1,15 @@
+upstream_interface = "eth0"
+
+[mape]
+tunnel_interface = "mape0"
+static_rule      = true
+ce_calc          = "draft"
+tunnel_mtu       = 1460
+p_exclude_max    = 4095
+
+[[fixed_ip]]
+tunnel_interface = "fixip0"
+tunnel_mtu       = 1460
+ipv4_addr        = "203.0.113.10"
+br_addr          = "2404:9200:225:100::65"
+interface_id     = "::12:3456:789a:bc00"

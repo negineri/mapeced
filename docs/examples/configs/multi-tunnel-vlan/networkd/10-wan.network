@@ -1,0 +1,21 @@
+# WAN（ONU / HGW 直結・DHCPv6-PD /56）
+[Match]
+Name=eth0
+
+[Network]
+DHCP=ipv6
+IPv6AcceptRA=yes
+LinkLocalAddressing=ipv6
+KeepConfiguration=dhcp-on-stop
+
+[DHCPv6]
+WithoutRA=solicit
+PrefixDelegationHint=::/56
+UseDelegatedPrefix=yes
+UseAddress=no
+SendHostname=no
+RapidCommit=no
+DUIDType=link-layer
+
+[Link]
+RequiredForOnline=no

@@ -1,0 +1,7 @@
+# LAN VLAN 20（固定 IP 出口向けサブネット）
+[NetDev]
+Name=vlan20
+Kind=vlan
+
+[VLAN]
+Id=20

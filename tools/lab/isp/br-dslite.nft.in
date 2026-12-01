@@ -8,8 +8,8 @@ table inet br {
 
 	chain forward {
 		type filter hook forward priority filter; policy accept;
-		# B4 アドレス（192.0.0.2）からの送信のみ許可
-		iifname "br-dslite" ip saddr != ${DSLITE_B4_IPV4} counter drop comment "dslite-bad-saddr"
+		# B4 アドレス（192.0.0.2）および B4 配下 LAN（NAT なし転送）からの送信のみ許可
+		iifname "br-dslite" ip saddr != { ${DSLITE_B4_IPV4}, 192.168.0.0/16 } counter drop comment "dslite-bad-saddr"
 	}
 
 	chain postrouting {

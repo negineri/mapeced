@@ -9,6 +9,7 @@
 #   ./lab.sh test-ra         RA のみ（DHCPv6-PD なし）環境での MAP-E / 固定 IP / LAN /64 経路共存を検査する
 #   ./lab.sh test-dual       MAP-E（mape0）+ 固定 IP（fixip0）の複数トンネル同時併用を検査する
 #   ./lab.sh test-dslite     DS-Lite（静的 AFTR FQDN・DHCPv6 OPTION_AFTR_NAME）を検査する
+#   ./lab.sh test-examples   docs/examples/configs/ の Debian 13 HGW 設定例（LAN/VLAN 転送含む）を検査する
 #   ./lab.sh test-icmp       ICMP Time Exceeded の埋め込みポートが変換されることを検査する
 #   ./lab.sh test-all        すべてのモードを検査する
 #   ./lab.sh logs [svc]      ログを表示する（ce は mapeced の journal）
@@ -562,6 +563,185 @@ cmd_test_dslite() {
     log "[dslite] ALL DS-LITE CHECKS PASS"
 }
 
+# docs/examples/configs/ の設定例検証用ヘルパー
+examples_reset_ce() {
+    ce systemctl stop mapeced >/dev/null 2>&1 || true
+    ce nft delete table inet hgw >/dev/null 2>&1 || true
+    ce nft delete table ip hgw_nat >/dev/null 2>&1 || true
+    ce ip netns del lanclient >/dev/null 2>&1 || true
+    ce ip link del vlan10 >/dev/null 2>&1 || true
+    ce ip link del vlan20 >/dev/null 2>&1 || true
+    ce ip link del lan0 >/dev/null 2>&1 || true
+    ce rm -f \
+        /run/systemd/network/15-*.netdev \
+        /run/systemd/network/20-*.network \
+        /run/systemd/network/21-*.network \
+        /run/systemd/network/22-*.network \
+        /run/systemd/network/25-example-*.network
+    ce networkctl reload >/dev/null 2>&1 || true
+}
+
+# /etc/mapeced-examples/<scenario>/networkd/ の設定を /run/systemd/network/ に配置する
+# （30-*.network は /etc/systemd/network/30-*.network より先にマッチするよう 25-example-* として配置）
+install_example_networkd() {
+    local scenario=$1
+    ce sh -c "
+        set -e
+        dir=/etc/mapeced-examples/${scenario}/networkd
+        for f in \"\$dir\"/15-*.netdev \"\$dir\"/20-*.network \"\$dir\"/21-*.network \"\$dir\"/22-*.network; do
+            [ -f \"\$f\" ] && cp \"\$f\" /run/systemd/network/
+        done
+        for f in \"\$dir\"/30-*.network; do
+            [ -f \"\$f\" ] && cp \"\$f\" \"/run/systemd/network/25-example-\$(basename \"\$f\")\"
+        done
+    "
+    ce networkctl reload
+}
+
+# ce 内に LAN 側 veth（lan0 <-> lanclient:eth0）を作成する
+setup_example_lan() {
+    ce ip netns add lanclient
+    ce ip link add lan0 type veth peer name eth0 netns lanclient
+    ce ip netns exec lanclient ip link set lo up
+    ce ip netns exec lanclient ip link set eth0 up
+    ce ip link set lan0 up
+    ce networkctl reconfigure lan0
+}
+
+# lanclient からの HTTP 疎通と送信元 IP（および MAP-E の場合は PSID ポート）を検査する
+verify_lanclient_http() {
+    local label=$1 expect_v4=$2 psid=${3:-} psid_offset=${4:-0} psid_len=${5:-0} port_min=${6:-0}
+    local i out addr port m
+    for i in 1 2 3; do
+        out=$(ce ip netns exec lanclient curl -4 -sS -m 5 "http://${CORE_INET}/") \
+            || fail "[examples:${label}] HTTP from lanclient to ${CORE_INET}"
+        addr=${out%:*}
+        port=${out##*:}
+        [ "$addr" = "$expect_v4" ] \
+            || fail "[examples:${label}] source address ${addr}, expected ${expect_v4}"
+        if [ -n "$psid" ]; then
+            m=$((16 - psid_offset - psid_len))
+            if ((port < port_min || ((port >> m) & ((1 << psid_len) - 1)) != psid)); then
+                fail "[examples:${label}] source port ${port} is outside PSID ${psid}"
+            fi
+        fi
+        log "[examples:${label}] LAN HTTP #$i seen from ${out}: ok"
+    done
+}
+
+# docs/examples/configs/ の Debian 13 HGW 設定例（systemd-networkd + nftables + mapeced）の検証
+cmd_test_examples() {
+    local scenario
+    trap 'examples_reset_ce; set_mode v6plus >/dev/null 2>&1 || true' EXIT
+
+    # 1. 全 4 シナリオの nftables.conf 構文検証
+    for scenario in v6plus-mape v6plus-fixed-ip multi-tunnel-vlan dslite; do
+        ce nft -c -f "/etc/mapeced-examples/${scenario}/nftables.conf" \
+            || fail "[examples] nft syntax check failed for ${scenario}/nftables.conf"
+        log "[examples] nft -c -f ${scenario}/nftables.conf: ok"
+    done
+
+    # 2. v6plus-mape（単一 MAP-E トンネル + LAN 転送）
+    log "[examples:v6plus-mape] testing Debian 13 HGW example"
+    examples_reset_ce
+    switch_isp_profile v6plus
+    install_example_networkd v6plus-mape
+    setup_example_lan
+    wait_for "lan0 IPv4 192.168.1.1/24" 30 \
+        sh -c "${COMPOSE[*]} exec -T ce ip -4 addr show dev lan0 | grep -q ' 192.168.1.1/24'"
+    ce nft -f /etc/mapeced-examples/v6plus-mape/nftables.conf
+    ce cp /etc/mapeced-examples/v6plus-mape/mapeced.toml /etc/mapeced/config.toml
+    ce systemctl start mapeced
+    wait_for "mapeced apply (v6plus-mape)" 60 since_start 'configuration applied'
+    wait_for "default route via mape0" 30 \
+        sh -c "${COMPOSE[*]} exec -T ce ip -4 route show default dev mape0 | grep -q ."
+    ce ip netns exec lanclient ip addr replace 192.168.1.10/24 dev eth0
+    ce ip netns exec lanclient ip route replace default via 192.168.1.1 dev eth0
+    verify_lanclient_http "v6plus-mape" "$EXPECTED_MAPE_IPV4" \
+        "$EXPECTED_PSID" "$V6PLUS_PSID_OFFSET" "$V6PLUS_PSID_LEN" "$V6PLUS_PORT_MIN"
+
+    # 3. v6plus-fixed-ip（固定 IP IP1 /32 + nftables masquerade + LAN 転送）
+    log "[examples:v6plus-fixed-ip] testing Debian 13 HGW example"
+    examples_reset_ce
+    switch_isp_profile v6plus
+    install_example_networkd v6plus-fixed-ip
+    setup_example_lan
+    wait_for "lan0 IPv4 192.168.1.1/24" 30 \
+        sh -c "${COMPOSE[*]} exec -T ce ip -4 addr show dev lan0 | grep -q ' 192.168.1.1/24'"
+    ce nft -f /etc/mapeced-examples/v6plus-fixed-ip/nftables.conf
+    ce cp /etc/mapeced-examples/v6plus-fixed-ip/mapeced.toml /etc/mapeced/config.toml
+    ce systemctl start mapeced
+    wait_for "mapeced apply (v6plus-fixed-ip)" 60 since_start 'configuration applied'
+    wait_for "default route via fixip0" 30 \
+        sh -c "${COMPOSE[*]} exec -T ce ip -4 route show default dev fixip0 | grep -q ."
+    ce ip netns exec lanclient ip addr replace 192.168.1.10/24 dev eth0
+    ce ip netns exec lanclient ip route replace default via 192.168.1.1 dev eth0
+    verify_lanclient_http "v6plus-fixed-ip" "$FIXED_IPV4"
+
+    # 4. multi-tunnel-vlan（MAP-E mape0 + 固定 IP fixip0、LAN VLAN 10 / 20 振り分け）
+    log "[examples:multi-tunnel-vlan] testing Debian 13 HGW multi-tunnel + VLAN 10/20 example"
+    examples_reset_ce
+    switch_isp_profile v6plus
+    install_example_networkd multi-tunnel-vlan
+    setup_example_lan
+    wait_for "vlan10 IPv4 192.168.10.1/24" 30 \
+        sh -c "${COMPOSE[*]} exec -T ce ip -4 addr show dev vlan10 | grep -q ' 192.168.10.1/24'"
+    wait_for "vlan20 IPv4 192.168.20.1/24" 30 \
+        sh -c "${COMPOSE[*]} exec -T ce ip -4 addr show dev vlan20 | grep -q ' 192.168.20.1/24'"
+    ce nft -f /etc/mapeced-examples/multi-tunnel-vlan/nftables.conf
+    ce cp /etc/mapeced-examples/multi-tunnel-vlan/mapeced.toml /etc/mapeced/config.toml
+    ce systemctl start mapeced
+    wait_for "mapeced apply (multi-tunnel-vlan)" 60 since_start 'configuration applied'
+    wait_for "table 100 default route via mape0" 30 \
+        sh -c "${COMPOSE[*]} exec -T ce ip -4 route show table 100 default dev mape0 | grep -q ."
+    wait_for "table 101 default route via fixip0" 30 \
+        sh -c "${COMPOSE[*]} exec -T ce ip -4 route show table 101 default dev fixip0 | grep -q ."
+    wait_for "policy rule for VLAN 10 (table 100)" 30 \
+        sh -c "${COMPOSE[*]} exec -T ce ip -4 rule show | grep -q 'from 192.168.10.0/24 lookup 100'"
+    wait_for "policy rule for VLAN 20 (table 101)" 30 \
+        sh -c "${COMPOSE[*]} exec -T ce ip -4 rule show | grep -q 'from 192.168.20.0/24 lookup 101'"
+    log "[examples:multi-tunnel-vlan] vlan10/vlan20 + table 100/101 + policy rules: ok"
+
+    ce ip netns exec lanclient ip link add link eth0 name eth0.10 type vlan id 10
+    ce ip netns exec lanclient ip link add link eth0 name eth0.20 type vlan id 20
+    ce ip netns exec lanclient ip link set eth0.10 up
+    ce ip netns exec lanclient ip link set eth0.20 up
+    ce ip netns exec lanclient ip addr replace 192.168.10.10/24 dev eth0.10
+    ce ip netns exec lanclient ip addr replace 192.168.20.10/24 dev eth0.20
+
+    # VLAN 10 → mape0（MAP-E、PSID ポート制限あり）
+    ce ip netns exec lanclient ip route replace default via 192.168.10.1 dev eth0.10
+    verify_lanclient_http "multi-tunnel-vlan/vlan10" "$EXPECTED_MAPE_IPV4" \
+        "$EXPECTED_PSID" "$V6PLUS_PSID_OFFSET" "$V6PLUS_PSID_LEN" "$V6PLUS_PORT_MIN"
+
+    # VLAN 20 → fixip0（固定 IP）
+    ce ip netns exec lanclient ip route replace default via 192.168.20.1 dev eth0.20
+    verify_lanclient_http "multi-tunnel-vlan/vlan20" "$FIXED_IPV4"
+
+    # 5. dslite（DS-Lite dslite0 + B4 NAT なし LAN 転送、AFTR 側で CGNAT）
+    log "[examples:dslite] testing Debian 13 HGW DS-Lite example"
+    examples_reset_ce
+    switch_isp_profile dslite
+    install_example_networkd dslite
+    setup_example_lan
+    wait_for "lan0 IPv4 192.168.1.1/24" 30 \
+        sh -c "${COMPOSE[*]} exec -T ce ip -4 addr show dev lan0 | grep -q ' 192.168.1.1/24'"
+    ce nft -f /etc/mapeced-examples/dslite/nftables.conf
+    ce cp /etc/mapeced-examples/dslite/mapeced.toml /etc/mapeced/config.toml
+    ce systemctl start mapeced
+    wait_for "mapeced apply (dslite)" 60 since_start 'configuration applied'
+    wait_for "default route via dslite0" 30 \
+        sh -c "${COMPOSE[*]} exec -T ce ip -4 route show default dev dslite0 | grep -q ."
+    ce ip netns exec lanclient ip addr replace 192.168.1.10/24 dev eth0
+    ce ip netns exec lanclient ip route replace default via 192.168.1.1 dev eth0
+    verify_lanclient_http "dslite" "$DSLITE_AFTR_PUBLIC_IPV4"
+
+    examples_reset_ce
+    trap - EXIT
+    set_mode v6plus
+    log "[examples] ALL DEBIAN 13 HGW EXAMPLES PASS"
+}
+
 cmd_test_all() {
     cmd_test_ordering
     set_mode v6plus
@@ -576,6 +756,7 @@ cmd_test_all() {
     cmd_test_ra
     cmd_test_dual
     cmd_test_dslite
+    cmd_test_examples
     set_mode v6plus
     log "ALL PASS"
 }
@@ -598,10 +779,11 @@ case "${1:-}" in
     test-ra) cmd_test_ra ;;
     test-dual) cmd_test_dual ;;
     test-dslite) cmd_test_dslite ;;
+    test-examples) cmd_test_examples ;;
     test-icmp) cmd_test_icmp ;;
     test-ordering) cmd_test_ordering ;;
     test-all) cmd_test_all ;;
     logs) cmd_logs "${2:-}" ;;
     shell) "${COMPOSE[@]}" exec "${2:?service required}" bash ;;
-    *) sed -n '2,16p' "$0"; exit 1 ;;
+    *) sed -n '2,17p' "$0"; exit 1 ;;
 esac

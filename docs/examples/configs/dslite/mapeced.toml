@@ -1,0 +1,8 @@
+upstream_interface = "eth0"
+
+[dslite]
+tunnel_interface = "dslite0"
+tunnel_mtu       = 1460
+# AFTR FQDN（例: transix = "gw.transix.jp", クロスパス = "dgw.xpass.jp", v6 コネクト = "dslite.v6connect.net"）
+# 省略すると DHCPv6 OPTION_AFTR_NAME（RFC 6334）から自動取得する
+aftr = "gw.transix.jp"
