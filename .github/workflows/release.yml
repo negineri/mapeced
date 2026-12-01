@@ -7,8 +7,6 @@ on:
   pull_request:
     paths:
       - ".github/workflows/release.yml"
-      - "Cargo.toml"
-      - "Cargo.lock"
       - "contrib/**"
   workflow_dispatch:
 
@@ -153,9 +151,10 @@ jobs:
           path: dist/*
           if-no-files-found: error
 
-  # ビルド済み musl 成果物（.deb 内バイナリ）を疑似 ISP 環境で E2E 検証
+  # ビルド済み musl 成果物（.deb 内バイナリ）を疑似 ISP 環境で E2E 検証（PR では ci.yml の lab と重複するためスキップ）
   lab:
     name: release-lab
+    if: github.event_name != 'pull_request'
     needs: build
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -223,7 +222,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          EXISTS="$(gh api "repos/${GITHUB_REPOSITORY}/releases?per_page=100" --jq --arg tag "${GITHUB_REF_NAME}" 'any(.[]; .tag_name == $tag)')"
+          EXISTS="$(gh api "repos/${GITHUB_REPOSITORY}/releases?per_page=100" | jq -r --arg tag "${GITHUB_REF_NAME}" 'any(.[]; .tag_name == $tag)')"
           echo "exists=${EXISTS}" >> "${GITHUB_OUTPUT}"
           echo "Existing release for ${GITHUB_REF_NAME}: ${EXISTS}"
 
