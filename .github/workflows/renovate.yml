@@ -54,6 +54,16 @@ jobs:
           client-id: ${{ secrets.RENOVATE_APP_CLIENT_ID }}
           private-key: ${{ secrets.RENOVATE_APP_PRIVATE_KEY }}
 
+      - name: Record main HEAD before Renovate
+        id: main-before
+        if: inputs.dry_run == '' || inputs.dry_run == 'none'
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+        run: |
+          BEFORE_SHA="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/heads/main" --jq .object.sha)"
+          echo "main before Renovate: ${BEFORE_SHA}"
+          echo "sha=${BEFORE_SHA}" >> "${GITHUB_OUTPUT}"
+
       - name: Restore Renovate cache
         id: cache-restore
         if: inputs.repo_cache != 'disabled' && inputs.repo_cache != 'reset'
@@ -92,3 +102,135 @@ jobs:
         with:
           path: ${{ env.CACHE_DIR }}
           key: renovate-cache-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Check for Renovate Cargo automerge
+        id: check-release
+        if: inputs.dry_run == '' || inputs.dry_run == 'none'
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          BEFORE_SHA: ${{ steps.main-before.outputs.sha }}
+          APP_SLUG: ${{ steps.app-token.outputs.app-slug }}
+        run: |
+          AFTER_SHA="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/heads/main" --jq .object.sha)"
+          echo "main after Renovate:  ${AFTER_SHA}"
+          if [ "${BEFORE_SHA}" = "${AFTER_SHA}" ]; then
+            echo "No new commits on main; skipping patch release."
+            echo "should_release=false" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+
+          BOT_LOGIN="${APP_SLUG}[bot]"
+          export AFTER_SHA BOT_LOGIN
+          BOT_SHAS="$(gh api "repos/${GITHUB_REPOSITORY}/compare/${BEFORE_SHA}...${AFTER_SHA}" | python3 -c '
+          import json, os, sys
+          data = json.load(sys.stdin)
+          before = os.environ["BEFORE_SHA"]
+          after = os.environ["AFTER_SHA"]
+          bot = os.environ["BOT_LOGIN"]
+          by_sha = {c["sha"]: c for c in data.get("commits", [])}
+          cur = after
+          seen = set()
+          while cur and cur != before and cur not in seen:
+              seen.add(cur)
+              c = by_sha.get(cur)
+              if not c:
+                  break
+              author = (c.get("author") or {}).get("login") or ""
+              if author == bot:
+                  print(cur)
+              parents = c.get("parents") or []
+              cur = parents[0]["sha"] if parents else ""
+          ')"
+
+          SHOULD_RELEASE="false"
+          for sha in ${BOT_SHAS}; do
+            CHANGED_FILES="$(gh api "repos/${GITHUB_REPOSITORY}/commits/${sha}" --jq '(.files // [])[].filename')"
+            if grep -Eq '^(Cargo\.toml|Cargo\.lock)$' <<< "${CHANGED_FILES}"; then
+              echo "Detected Renovate Cargo automerge commit: ${sha}"
+              SHOULD_RELEASE="true"
+              break
+            fi
+          done
+          echo "should_release=${SHOULD_RELEASE}" >> "${GITHUB_OUTPUT}"
+
+      - name: Checkout main for patch release
+        if: steps.check-release.outputs.should_release == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          fetch-depth: 0
+          token: ${{ steps.app-token.outputs.token }}
+          persist-credentials: true
+
+      - name: Bump patch version, tag, and push
+        if: steps.check-release.outputs.should_release == 'true'
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          APP_SLUG: ${{ steps.app-token.outputs.app-slug }}
+        run: |
+          CURRENT_VERSION="$(python3 -c '
+          import pathlib, tomllib
+          print(tomllib.loads(pathlib.Path("Cargo.toml").read_text(encoding="utf-8"))["package"]["version"])
+          ')"
+          echo "Current Cargo.toml version: ${CURRENT_VERSION}"
+
+          if [[ ! "${CURRENT_VERSION}" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
+            echo "::warning::Skipping automatic patch release because Cargo.toml version (${CURRENT_VERSION}) is not a stable X.Y.Z version."
+            exit 0
+          fi
+
+          if ! git rev-parse -q --verify "refs/tags/v${CURRENT_VERSION}" >/dev/null; then
+            echo "::notice::Skipping automatic patch release because tag v${CURRENT_VERSION} does not exist yet (version already bumped ahead of latest release)."
+            exit 0
+          fi
+
+          NEXT_VERSION="${BASH_REMATCH[1]}.${BASH_REMATCH[2]}.$((10#${BASH_REMATCH[3]} + 1))"
+          TAG="v${NEXT_VERSION}"
+          echo "Next patch version: ${NEXT_VERSION} (tag: ${TAG})"
+
+          if git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null; then
+            echo "::error::Tag ${TAG} already exists."
+            exit 1
+          fi
+
+          export CURRENT_VERSION NEXT_VERSION
+          python3 - <<'PY'
+          import os, pathlib, re, tomllib
+
+          current = os.environ["CURRENT_VERSION"]
+          next_ver = os.environ["NEXT_VERSION"]
+
+          toml_path = pathlib.Path("Cargo.toml")
+          toml_text = toml_path.read_text(encoding="utf-8")
+          pkg_pattern = re.compile(
+              r'(?m)(^\[package\]\n(?:(?!^\[)[\s\S])*?^version\s*=\s*")' + re.escape(current) + r'(")'
+          )
+          new_toml, n1 = pkg_pattern.subn(rf'\g<1>{next_ver}\g<2>', toml_text, count=1)
+          assert n1 == 1, f"Failed to update Cargo.toml [package].version (matches={n1})"
+          assert tomllib.loads(new_toml)["package"]["version"] == next_ver
+          toml_path.write_text(new_toml, encoding="utf-8")
+
+          lock_path = pathlib.Path("Cargo.lock")
+          lock_text = lock_path.read_text(encoding="utf-8")
+          lock_pattern = re.compile(
+              r'(?m)(^\[\[package\]\]\nname\s*=\s*"mapeced"\nversion\s*=\s*")' + re.escape(current) + r'(")'
+          )
+          new_lock, n2 = lock_pattern.subn(rf'\g<1>{next_ver}\g<2>', lock_text, count=1)
+          assert n2 == 1, f"Failed to update Cargo.lock mapeced version (matches={n2})"
+          matched = [p for p in tomllib.loads(new_lock)["package"] if p["name"] == "mapeced"]
+          assert len(matched) == 1 and matched[0]["version"] == next_ver
+          lock_path.write_text(new_lock, encoding="utf-8")
+          PY
+
+          git diff --stat
+          APP_USER_ID="$(gh api "users/${APP_SLUG}%5Bbot%5D" --jq .id)"
+          git config user.name "${APP_SLUG}[bot]"
+          git config user.email "${APP_USER_ID}+${APP_SLUG}[bot]@users.noreply.github.com"
+
+          git add Cargo.toml Cargo.lock
+          git commit -m "chore(release): ${TAG}"
+          git tag -a "${TAG}" -m "Release ${TAG}"
+
+          # release.yml はタグ対象コミットが main 上にあることを検証するため、先に main を push する
+          git push origin HEAD:main
+          git push origin "refs/tags/${TAG}"
