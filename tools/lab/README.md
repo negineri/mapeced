@@ -13,6 +13,8 @@ isp はプロファイル（`isp/profile.sh`）を切り替えて、複数の VN
 | `ra` | v6プラス（RA /64 環境・DHCPv6-PD なし） | `ra-multi` | MAP-E（RA 複数プレフィックス環境での `auto` フォールバック） |
 | `ra-fixed` | v6プラス 固定 IP（RA /64 環境・DHCPv6-PD なし） | `ra-multi` | IPIP（`prefix_source = "ra"` + `prefix_filter` による選定） |
 | `dual` | v6プラス MAP-E + 固定 IP 同時併用 | `v6plus` | 複数トンネル（`mape0` + `fixip0`、経路表 101） |
+| `dslite` | DS-Lite（transix / クロスパス / v6 コネクト等） | `dslite` | DS-Lite（静的 AFTR FQDN の名前解決） |
+| `dslite-dhcp` | DS-Lite（RFC 6334） | `dslite` | DS-Lite（DHCPv6 `OPTION_AFTR_NAME` から AFTR FQDN 取得） |
 
 ```
  ce                          isp                                      inet
@@ -45,11 +47,12 @@ cd tools/lab
 | コマンド | 内容 |
 |---|---|
 | `./lab.sh up` | イメージをビルドして起動し、veth で配線する。mapeced を v6plus モードで起動する |
-| `./lab.sh mode <v6plus\|fixed\|dhcp\|ocn\|ra\|ra-fixed\|dual>` | mapeced の設定を切り替えて再起動する。isp のプロファイルが変わる場合は切り替え、CE に新しいプレフィックス（DHCPv6-PD または RA）を受け取らせる |
+| `./lab.sh mode <v6plus\|fixed\|dhcp\|ocn\|ra\|ra-fixed\|dual\|dslite\|dslite-dhcp>` | mapeced の設定を切り替えて再起動する。isp のプロファイルが変わる場合は切り替え、CE に新しいプレフィックス（DHCPv6-PD または RA）または WAN IPv6 アドレスを受け取らせる |
 | `./lab.sh test` | 現在のモードを検査する |
 | `./lab.sh test-dhcp` | DHCPv6 で MAP ルールを受け取るモード（dhcp）を検査する（下記） |
 | `./lab.sh test-ra` | RA のみ（DHCPv6-PD なし）環境での MAP-E・固定 IP・LAN `/64` 経路共存を検査する（下記） |
 | `./lab.sh test-dual` | MAP-E（`mape0`）と固定 IP（`fixip0`）の複数トンネル同時併用を検査する |
+| `./lab.sh test-dslite` | DS-Lite（静的 AFTR FQDN・DHCPv6 `OPTION_AFTR_NAME`・停止時の WAN IPv6 保持）を検査する |
 | `./lab.sh test-icmp` | ICMP Time Exceeded の埋め込みポートが変換されることを検査する（下記） |
 | `./lab.sh test-all` | すべてのモードを検査する（v6plus・ocn・ra は ICMP を含む） |
 | `./lab.sh logs [ce\|isp\|inet]` | ログを表示する（ce は mapeced と networkd の journal） |

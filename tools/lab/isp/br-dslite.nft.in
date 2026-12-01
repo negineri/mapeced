@@ -1,0 +1,20 @@
+# DS-Lite 疑似 AFTR の検査と CGNAT
+table inet br {
+	chain input {
+		type filter hook input priority filter; policy accept;
+		# Destination Options ヘッダー（Tunnel Encapsulation Limit）付きを破棄する
+		ip6 daddr ${DSLITE_AFTR_IPV6} ip6 nexthdr 60 counter drop comment "encap-limit"
+	}
+
+	chain forward {
+		type filter hook forward priority filter; policy accept;
+		# B4 アドレス（192.0.0.2）からの送信のみ許可
+		iifname "br-dslite" ip saddr != ${DSLITE_B4_IPV4} counter drop comment "dslite-bad-saddr"
+	}
+
+	chain postrouting {
+		type nat hook postrouting priority srcnat; policy accept;
+		# AFTR 側の CGNAT（B4 アドレス → AFTR グローバル IPv4）
+		iifname "br-dslite" oifname "core0" snat ip to ${DSLITE_AFTR_PUBLIC_IPV4}
+	}
+}

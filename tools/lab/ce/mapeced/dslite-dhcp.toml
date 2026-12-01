@@ -1,0 +1,7 @@
+# lab-mode: dslite-dhcp
+# AFTR FQDN を DHCPv6 OPTION_AFTR_NAME（RFC 6334）から取得する
+upstream_interface = "eth0"
+
+[dslite]
+tunnel_interface = "mape0"
+tunnel_mtu       = 1460

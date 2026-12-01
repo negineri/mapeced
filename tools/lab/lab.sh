@@ -2,12 +2,13 @@
 # mapeced 疑似 ISP 環境の操作スクリプト
 #
 #   ./lab.sh up              ビルドして起動し、veth で配線して mapeced を v6plus モードで起動する
-#   ./lab.sh mode <v6plus|fixed|dhcp|ocn|ra|ra-fixed|dual>
+#   ./lab.sh mode <v6plus|fixed|dhcp|ocn|ra|ra-fixed|dual|dslite|dslite-dhcp>
 #                            mapeced の設定（と必要なら isp のプロファイル）を切り替えて再起動する
 #   ./lab.sh test            現在のモードで疎通・アドレス・ポートを検査する
 #   ./lab.sh test-dhcp       DHCPv6 で MAP ルールを受け取る流れとキャッシュを検査する
 #   ./lab.sh test-ra         RA のみ（DHCPv6-PD なし）環境での MAP-E / 固定 IP / LAN /64 経路共存を検査する
 #   ./lab.sh test-dual       MAP-E（mape0）+ 固定 IP（fixip0）の複数トンネル同時併用を検査する
+#   ./lab.sh test-dslite     DS-Lite（静的 AFTR FQDN・DHCPv6 OPTION_AFTR_NAME）を検査する
 #   ./lab.sh test-icmp       ICMP Time Exceeded の埋め込みポートが変換されることを検査する
 #   ./lab.sh test-all        すべてのモードを検査する
 #   ./lab.sh logs [svc]      ログを表示する（ce は mapeced の journal）
@@ -71,18 +72,19 @@ wait_for() {
     fail "timed out waiting for $desc"
 }
 
-MODES="v6plus | fixed | dhcp | ocn | ra | ra-fixed | dual"
+MODES="v6plus | fixed | dhcp | ocn | ra | ra-fixed | dual | dslite | dslite-dhcp"
 
 # CE のモードに対応する isp のプロファイル（isp/profile.sh）
 isp_profile_for() {
     case "$1" in
         ocn) echo ocn ;;
         ra | ra-fixed) echo ra-multi ;;
+        dslite | dslite-dhcp) echo dslite ;;
         *) echo v6plus ;;
     esac
 }
 
-# CE 側 10-wan.network の drop-in を切り替える（dhcpv6 | ra | ra-no-onlink）
+# CE 側 10-wan.network の drop-in を切り替える（dhcpv6 | ra | ra-no-onlink | dslite）
 configure_ce_wan_network() {
     local kind=$1
     case "$kind" in
@@ -111,6 +113,19 @@ IPv6AcceptRA=yes
 [IPv6AcceptRA]
 UseOnLinkPrefix=no
 UseAutonomousPrefix=yes
+EOF'
+            ;;
+        dslite)
+            ce mkdir -p /run/systemd/network/10-wan.network.d
+            ce sh -c 'cat > /run/systemd/network/10-wan.network.d/ra.conf <<EOF
+[Network]
+DHCP=ipv6
+IPv6AcceptRA=yes
+
+[DHCPv6]
+WithoutRA=solicit
+UseAddress=yes
+UseDelegatedPrefix=no
 EOF'
             ;;
         *) fail "unknown CE WAN network kind: $kind" ;;
@@ -154,6 +169,13 @@ switch_isp_profile() {
                 fi
             fi
             log "isp profile: ${profile} (RA ${RA_PREFIX}/${RA_LEN})"
+            ;;
+        dslite)
+            configure_ce_wan_network dslite
+            ce networkctl reconfigure eth0
+            wait_for "DS-Lite WAN IPv6 ${DSLITE_CE_IPV6} on ce" 60 \
+                sh -c "${COMPOSE[*]} exec -T ce ip -6 addr show dev eth0 scope global | grep -qF ' ${DSLITE_CE_IPV6}/'"
+            log "isp profile: ${profile} (WAN ${DSLITE_CE_IPV6}, AFTR ${DSLITE_AFTR_IPV6})"
             ;;
         *) fail "unknown isp profile: $profile" ;;
     esac
@@ -209,6 +231,11 @@ cmd_test() {
             expect_v6=$FIXED_CE_IPV6
             expect_v4=$FIXED_IPV4
             ;;
+        dslite | dslite-dhcp)
+            # DS-Lite: トンネルには B4 アドレス、inet には AFTR の CGNAT 後の IPv4 が見える
+            expect_v6=$DSLITE_CE_IPV6
+            expect_v4=$DSLITE_B4_IPV4
+            ;;
         ocn)
             expect_v6=$EXPECTED_OCN_CE_IPV6
             expect_v4=$EXPECTED_OCN_IPV4
@@ -244,12 +271,17 @@ cmd_test() {
     ce ping -4 -c 2 -W 2 "$CORE_INET" >/dev/null || fail "[$mode] ping ${CORE_INET}"
     log "[$mode] ping ${CORE_INET}: ok"
 
+    local expect_http_v4=$expect_v4
+    if [ "$mode" = dslite ] || [ "$mode" = dslite-dhcp ]; then
+        expect_http_v4=$DSLITE_AFTR_PUBLIC_IPV4
+    fi
+
     local i
     for i in 1 2 3 4 5; do
         out=$(ce curl -4 -sS -m 5 "http://${CORE_INET}/") || fail "[$mode] HTTP to ${CORE_INET}"
         addr=${out%:*}
         port=${out##*:}
-        [ "$addr" = "$expect_v4" ] || fail "[$mode] source address ${addr}, expected ${expect_v4}"
+        [ "$addr" = "$expect_http_v4" ] || fail "[$mode] source address ${addr}, expected ${expect_http_v4}"
         # ポート = R (psid_offset ビット) | PSID (psid_len ビット) | j
         if [ -n "$psid" ]; then
             local m=$((16 - psid_offset - psid_len))
@@ -312,8 +344,8 @@ ICMP_TEST_PORT=33434
 cmd_test_icmp() {
     local mode ok invalid i
     mode=$(current_mode)
-    [ "$mode" != fixed ] && [ "$mode" != ra-fixed ] \
-        || fail "test-icmp needs a MAP-E mode (fixed IP has no port translation)"
+    [ "$mode" != fixed ] && [ "$mode" != ra-fixed ] && [ "$mode" != dslite ] && [ "$mode" != dslite-dhcp ] \
+        || fail "test-icmp needs a MAP-E mode (fixed IP / DS-Lite have no port translation)"
     log "[$mode] ICMP time exceeded for UDP to ${CORE_INET}:${ICMP_TEST_PORT}"
 
     ce nft delete table ip labicmp >/dev/null 2>&1 || true
@@ -493,6 +525,41 @@ cmd_test_dual() {
     log "[dual] ALL DUAL-TUNNEL CHECKS PASS"
 }
 
+# DS-Lite の検査（静的 AFTR FQDN + DHCPv6 OPTION_AFTR_NAME + 停止時 WAN IPv6 保持）
+cmd_test_dslite() {
+    trap 'set_mode v6plus >/dev/null 2>&1 || true' EXIT
+
+    log "[dslite] testing DS-Lite with static AFTR FQDN (${DSLITE_AFTR_FQDN})"
+    set_mode dslite
+    cmd_test
+
+    # tc clsact が設定されていないこと、nftables に mapeced-mark がないこと
+    if ce tc qdisc show dev mape0 | grep -q clsact; then
+        fail "[dslite] unexpected tc clsact on mape0"
+    fi
+    if ce nft list table ip mapeced | grep -q mapeced-mark; then
+        fail "[dslite] unexpected mapeced-mark chain in nftables"
+    fi
+    log "[dslite] no tc clsact / no mapeced-mark: ok"
+
+    log "[dslite-dhcp] testing DS-Lite with DHCPv6 OPTION_AFTR_NAME (RFC 6334)"
+    set_mode dslite-dhcp
+    # Kea の T1 は 20 秒なので、Renew/Reply で OPTION_AFTR_NAME が届くのを待つ
+    wait_for "AFTR name from DHCPv6 (Renew/Reply)" 60 \
+        since_start "received AFTR name '${DSLITE_AFTR_FQDN}' from DHCPv6 capture"
+    cmd_test
+
+    # mapeced 停止時に WAN の IPv6 アドレスが削除されないこと
+    ce systemctl stop mapeced
+    ce ip -6 addr show dev eth0 scope global | grep -qF " ${DSLITE_CE_IPV6}/" \
+        || fail "[dslite] WAN IPv6 ${DSLITE_CE_IPV6} was unexpectedly deleted on mapeced stop"
+    log "[dslite] WAN IPv6 preserved after mapeced stop: ok"
+
+    trap - EXIT
+    set_mode v6plus
+    log "[dslite] ALL DS-LITE CHECKS PASS"
+}
+
 cmd_test_all() {
     cmd_test_ordering
     set_mode v6plus
@@ -506,6 +573,7 @@ cmd_test_all() {
     cmd_test_icmp
     cmd_test_ra
     cmd_test_dual
+    cmd_test_dslite
     set_mode v6plus
     log "ALL PASS"
 }
@@ -527,6 +595,7 @@ case "${1:-}" in
     test-dhcp) cmd_test_dhcp ;;
     test-ra) cmd_test_ra ;;
     test-dual) cmd_test_dual ;;
+    test-dslite) cmd_test_dslite ;;
     test-icmp) cmd_test_icmp ;;
     test-ordering) cmd_test_ordering ;;
     test-all) cmd_test_all ;;
