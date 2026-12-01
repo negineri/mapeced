@@ -141,6 +141,17 @@ tunnel_mtu         = 1460
 
 ## テスト
 
+GitHub Actions（`.github/workflows/ci.yml`）が、pull request と main への push ごとに次を実行します。
+
+| ジョブ | 内容 |
+| ------ | ---- |
+| `lint` | `cargo fmt --check`・`cargo clippy -D warnings`・`cargo doc`（警告をエラー扱い） |
+| `test` | ユニットテストと非特権の統合テスト |
+| `privileged` | root で netlink・nftables・lifecycle の統合テスト（権限不足でスキップせず失敗させる） |
+| `lab` | 疑似 ISP 環境での E2E テスト（`./lab.sh test-all`） |
+
+特権テストは、環境変数 `MAPECED_REQUIRE_PRIVILEGED` を設定すると、root でない場合にスキップせず失敗します。
+
 ### ユニットテスト
 
 一般ユーザーで実行できます。
