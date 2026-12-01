@@ -123,7 +123,7 @@ cmd_up() {
 }
 
 cmd_down() {
-    "${COMPOSE[@]}" down --remove-orphans
+    "${COMPOSE[@]}" down --remove-orphans -t 2
 }
 
 # ce/mapeced/<mode>.toml の先頭行「# lab-mode: <mode>」から現在のモードを得る
@@ -272,10 +272,15 @@ table ip labicmp {
 	}
 }
 EOF
-    # Linux は ICMP Time Exceeded の送信をレート制限するため間隔を空ける
+    # Linux は ICMP Time Exceeded の送信をレート制限するためプローブ間隔を空ける
+    # 最後のプローブ後は ICMP 応答の到着待ちのみでよい
     for i in 1 2 3; do
         ce bash -c "echo probe > /dev/udp/${CORE_INET}/${ICMP_TEST_PORT}" || true
-        sleep 1.2
+        if [ "$i" -lt 3 ]; then
+            sleep 1.2
+        else
+            sleep 0.2
+        fi
     done
 
     ok=$(ce nft list chain ip labicmp in | sed -nE 's/.*packets ([0-9]+) bytes [0-9]+ comment "ok".*/\1/p')

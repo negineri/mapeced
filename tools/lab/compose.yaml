@@ -33,6 +33,7 @@ services:
   isp:
     build: isp
     hostname: isp
+    init: true
     privileged: true
     network_mode: none
     env_file: lab.env
@@ -41,6 +42,7 @@ services:
   inet:
     build: inet
     hostname: inet
+    init: true
     cap_add:
       - NET_ADMIN
     network_mode: none
