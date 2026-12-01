@@ -9,13 +9,10 @@ on:
 permissions:
   contents: read
 
-concurrency:
-  group: release-plz-${{ github.ref }}
-  cancel-in-progress: false
-
 jobs:
   # Release PR がマージされた際に vX.Y.Z タグと Draft GitHub Release を作成する
   # （成果物ビルド・E2E・公開は release.yml が担当）
+  # ※ 待機中ジョブのキャンセルによるリリース取りこぼしを防ぐため concurrency は付けない
   release-plz-release:
     name: release-plz release
     runs-on: ubuntu-24.04
@@ -36,6 +33,7 @@ jobs:
         with:
           fetch-depth: 0
           token: ${{ steps.app-token.outputs.token }}
+          persist-credentials: false
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
@@ -51,6 +49,9 @@ jobs:
   release-plz-pr:
     name: release-plz pr
     needs: release-plz-release
+    concurrency:
+      group: release-plz-pr-${{ github.ref }}
+      cancel-in-progress: false
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     environment: renovate
@@ -69,6 +70,7 @@ jobs:
         with:
           fetch-depth: 0
           token: ${{ steps.app-token.outputs.token }}
+          persist-credentials: false
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable

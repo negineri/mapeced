@@ -17,3 +17,17 @@ semver_check = false
 changelog_update = true
 # Release PR マージ時のみタグ・Draft Release を作成する
 release_always = false
+
+[changelog]
+# release-plz 既定の Keep a Changelog グループを維持しつつ、マージコミットを除外する
+commit_parsers = [
+  { message = "^Merge pull request", skip = true },
+  { message = "^Merge branch", skip = true },
+  { message = "^feat", group = "added" },
+  { message = "^changed", group = "changed" },
+  { message = "^deprecated", group = "deprecated" },
+  { message = "^removed", group = "removed" },
+  { message = "^fix", group = "fixed" },
+  { message = "^security", group = "security" },
+  { message = ".*", group = "other" },
+]

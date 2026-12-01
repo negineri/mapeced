@@ -218,9 +218,19 @@ jobs:
           LC_ALL=C sha256sum * > SHA256SUMS
           cat SHA256SUMS
 
+      - name: Check existing release for tag
+        id: check-release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          EXISTS="$(gh api "repos/${GITHUB_REPOSITORY}/releases?per_page=100" --jq --arg tag "${GITHUB_REF_NAME}" 'any(.[]; .tag_name == $tag)')"
+          echo "exists=${EXISTS}" >> "${GITHUB_OUTPUT}"
+          echo "Existing release for ${GITHUB_REF_NAME}: ${EXISTS}"
+
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
         with:
           files: dist/*
           draft: false
           prerelease: ${{ contains(github.ref_name, '-') }}
+          generate_release_notes: ${{ steps.check-release.outputs.exists != 'true' }}

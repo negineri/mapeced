@@ -5,6 +5,7 @@ edition = "2024"
 license = "MIT"
 description = "MAP-E CE daemon — RFC 7597 MAP-E client for Linux via DHCPv6"
 authors = ["negineri <negineri@sfc.wide.ad.jp>"]
+exclude = [".github/", "docs/", "tools/", "release-plz.toml"]
 
 [package.metadata.deb]
 maintainer = "negineri <negineri@sfc.wide.ad.jp>"
