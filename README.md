@@ -1,5 +1,8 @@
 # mapeced
 
+[![CI](https://github.com/negineri/mapeced/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/negineri/mapeced/actions/workflows/ci.yml)
+[![Release](https://github.com/negineri/mapeced/actions/workflows/release.yml/badge.svg?event=push)](https://github.com/negineri/mapeced/actions/workflows/release.yml)
+
 MAP-E (Mapping of Address and Port with Encapsulation) クライアントデーモン。
 
 RFC 7597 に準拠した MAP-E 設定を DHCPv6 経由で取得し、Linux ネットワークスタックを自動設定します。

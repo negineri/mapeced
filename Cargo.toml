@@ -28,6 +28,10 @@ conf-files = ["/etc/mapeced/config.toml"]
 maintainer-scripts = "contrib"
 systemd-units = { unit-name = "mapeced", unit-scripts = "contrib", enable = false, start = false }
 
+[package.metadata.deb.variants.musl]
+name = "mapeced"
+depends = "nftables (>= 0.9.3), iproute2"
+
 
 [dependencies]
 tokio = { version = "1.50", features = ["full"] }
@@ -74,3 +78,7 @@ path = "tests/nftables.rs"
 [[test]]
 name = "lifecycle"
 path = "tests/lifecycle.rs"
+
+[profile.release]
+lto = "thin"
+strip = "debuginfo"
