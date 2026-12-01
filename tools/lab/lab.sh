@@ -82,6 +82,8 @@ isp_profile_for() {
 # isp のプロファイルを切り替え、CE に新しい委任プレフィックスを受け取らせる
 switch_isp_profile() {
     local profile=$1 pd
+    # 前回の実行が SIGKILL 等で中断され Kea が停止したまま残っていても復旧させる
+    isp pkill -CONT -x kea-dhcp6 2>/dev/null || true
     [ "$(isp cat /run/lab-profile)" = "$profile" ] && return
     isp /etc/lab/profile.sh "$profile"
     case "$profile" in
@@ -211,12 +213,11 @@ DHCP_CACHE=/var/lib/mapeced/rules.cache
 cmd_test_dhcp() {
     switch_isp_profile v6plus
     log "[dhcp] MAP rules arriving after the delegated prefix"
-    local kea_pid
-    kea_pid=$(isp pidof kea-dhcp6)
     # Kea の T1 (20 秒) の Renew が mapeced 起動直後と重なると、ルール未到着状態を
     # 観測する前に Reply が届いてしまうため、確認が終わるまで Kea を一時停止する。
-    trap "isp kill -CONT ${kea_pid} 2>/dev/null || true" EXIT
-    isp kill -STOP "$kea_pid"
+    # NOTE: EXIT trap はスクリプト全体で 1 つだけのため、他所で使う場合は統合すること。
+    trap 'isp pkill -CONT -x kea-dhcp6 2>/dev/null || true' EXIT
+    isp pkill -STOP -x kea-dhcp6
     ce systemctl stop mapeced
     ce rm -f "$DHCP_CACHE"
     ce cp /etc/mapeced-lab/dhcp.toml /etc/mapeced/config.toml
@@ -226,7 +227,7 @@ cmd_test_dhcp() {
     if since_start 'configuration applied' && ! since_start 'MAP rules from DHCPv6 capture'; then
         fail "[dhcp] applied before receiving MAP rules"
     fi
-    isp kill -CONT "$kea_pid"
+    isp pkill -CONT -x kea-dhcp6
     trap - EXIT
     log "[dhcp] prefix arrived before MAP rules: ok"
 
