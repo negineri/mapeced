@@ -8,7 +8,7 @@ mod common;
 
 use std::net::{Ipv4Addr, Ipv6Addr};
 
-use mapeced::config::Config;
+use mapeced::config::{Config, PrefixSource};
 use mapeced::daemon::lifecycle::{apply, cleanup, startup_cleanup, update};
 use mapeced::daemon::state::DaemonState;
 use mapeced::map::rule::{MapRule, MapeParams, PortParams};
@@ -37,6 +37,7 @@ fn test_config() -> Config {
         static_rule: false,
         ce_calc: CeCalcMethod::Rfc7597,
         p_exclude_max: 1023,
+        prefix_source: PrefixSource::Auto,
         fixed_ip: None,
     }
 }

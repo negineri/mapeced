@@ -7,3 +7,4 @@ pub mod map;
 #[cfg(target_os = "linux")]
 pub mod netlink;
 pub mod nftables;
+pub mod prefix_watcher;

@@ -249,6 +249,152 @@ async fn addr_04_del_addr_removes_address() {
     );
 }
 
+/// addr_05: RA 環境の SLAAC /64 アドレスと CE /128 アドレスが競合せず共存し、
+/// del_ipv6_addr() が /64 アドレスを誤削除しないこと。
+#[tokio::test(flavor = "current_thread")]
+async fn addr_05_slaac_64_coexists_with_ce_128_and_survives_del() {
+    require_cap_net_admin!();
+    let _ns = TestNetns::new().expect("TestNetns::new failed");
+    let (handle, conn) = _ns.rtnetlink_handle().expect("rtnetlink_handle failed");
+    tokio::spawn(conn);
+
+    for args in [
+        &["link", "add", "wan0", "type", "dummy"][..],
+        &["link", "set", "wan0", "up"][..],
+        &[
+            "-6",
+            "addr",
+            "add",
+            "240b:250:1234:5600::1234/64",
+            "dev",
+            "wan0",
+            "nodad",
+        ][..],
+    ] {
+        let status = std::process::Command::new("ip")
+            .args(args)
+            .status()
+            .expect("ip command failed");
+        assert!(status.success(), "ip {:?} failed", args);
+    }
+
+    let wan_ifindex = get_ifindex(&handle, "wan0")
+        .await
+        .expect("wan0 should exist");
+    let slaac_v6: Ipv6Addr = "240b:250:1234:5600::1234".parse().unwrap();
+    let ce_v6: Ipv6Addr = "240b:250:1234:5600:e:a12:3400:5600".parse().unwrap();
+
+    addr::add_ipv6_addr(&handle, wan_ifindex, ce_v6)
+        .await
+        .expect("add_ipv6_addr failed");
+
+    assert!(
+        ipv6_addr_exists(&handle, wan_ifindex, slaac_v6).await,
+        "SLAAC /64 address should coexist with CE /128"
+    );
+    assert!(
+        ipv6_addr_exists(&handle, wan_ifindex, ce_v6).await,
+        "CE /128 address should exist on wan0"
+    );
+
+    addr::del_ipv6_addr(&handle, wan_ifindex, ce_v6)
+        .await
+        .expect("del_ipv6_addr failed");
+    assert!(
+        !ipv6_addr_exists(&handle, wan_ifindex, ce_v6).await,
+        "CE /128 should be removed"
+    );
+    assert!(
+        ipv6_addr_exists(&handle, wan_ifindex, slaac_v6).await,
+        "SLAAC /64 address must survive CE /128 deletion"
+    );
+
+    // prefix_len == 128 限定のため、同一アドレスの /64 エントリを指定しても削除されない
+    addr::del_ipv6_addr(&handle, wan_ifindex, slaac_v6)
+        .await
+        .expect("del_ipv6_addr on /64 should succeed as no-op");
+    assert!(
+        ipv6_addr_exists(&handle, wan_ifindex, slaac_v6).await,
+        "del_ipv6_addr must not delete /64 addresses"
+    );
+}
+
+/// addr_06: LAN 側に同一 /64 ルートを向ける NDP Proxy 構成（UseOnLinkPrefix=no 相当）でも、
+/// CE IPv6 /128 は local テーブル優先で自ホスト宛てに配送され、LAN ホスト宛ては lan0 へ向くこと。
+#[tokio::test(flavor = "current_thread")]
+async fn addr_06_ce_128_local_route_wins_over_lan_64_route() {
+    require_cap_net_admin!();
+    let _ns = TestNetns::new().expect("TestNetns::new failed");
+    let (handle, conn) = _ns.rtnetlink_handle().expect("rtnetlink_handle failed");
+    tokio::spawn(conn);
+
+    for args in [
+        &["link", "add", "wan0", "type", "dummy"][..],
+        &["link", "set", "wan0", "up"][..],
+        &["link", "add", "lan0", "type", "dummy"][..],
+        &["link", "set", "lan0", "up"][..],
+        // UseOnLinkPrefix=no + UseAutonomousPrefix=yes 相当（IFA_F_NOPREFIXROUTE）
+        &[
+            "-6",
+            "addr",
+            "add",
+            "240b:250:1234:5600::1234/64",
+            "dev",
+            "wan0",
+            "nodad",
+            "noprefixroute",
+        ][..],
+        // LAN 側へ同一 /64 ルートを向ける
+        &[
+            "-6",
+            "route",
+            "add",
+            "240b:250:1234:5600::/64",
+            "dev",
+            "lan0",
+            "metric",
+            "100",
+        ][..],
+    ] {
+        let status = std::process::Command::new("ip")
+            .args(args)
+            .status()
+            .expect("ip command failed");
+        assert!(status.success(), "ip {:?} failed", args);
+    }
+
+    let wan_ifindex = get_ifindex(&handle, "wan0")
+        .await
+        .expect("wan0 should exist");
+    let ce_v6: Ipv6Addr = "240b:250:1234:5600:e:a12:3400:5600".parse().unwrap();
+
+    addr::add_ipv6_addr(&handle, wan_ifindex, ce_v6)
+        .await
+        .expect("add_ipv6_addr failed");
+
+    let ce_route = std::process::Command::new("ip")
+        .args(["-6", "route", "get", &ce_v6.to_string()])
+        .output()
+        .expect("ip -6 route get ce_v6 failed");
+    assert!(ce_route.status.success());
+    let ce_route_str = String::from_utf8_lossy(&ce_route.stdout);
+    assert!(
+        ce_route_str.starts_with("local "),
+        "CE IPv6 /128 must resolve via local table, got: {ce_route_str}"
+    );
+
+    let lan_host_route = std::process::Command::new("ip")
+        .args(["-6", "route", "get", "240b:250:1234:5600::9999"])
+        .output()
+        .expect("ip -6 route get lan host failed");
+    assert!(lan_host_route.status.success());
+    let lan_host_route_str = String::from_utf8_lossy(&lan_host_route.stdout);
+    assert!(
+        lan_host_route_str.contains("dev lan0"),
+        "other /64 addresses must still route to lan0, got: {lan_host_route_str}"
+    );
+}
+
 // ── ルート管理テスト ──────────────────────────────────────────────
 
 /// rt_01: add_default_route() — 0.0.0.0/0 ルートがトンネル経由で設定される。

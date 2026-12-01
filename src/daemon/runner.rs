@@ -7,14 +7,12 @@ use tokio::task::JoinHandle;
 use tracing::{debug, error, info, warn};
 
 use crate::config::{Config, RuleSource};
-use crate::dhcpv6::{capture, lease_watcher};
+use crate::dhcpv6::capture;
 use crate::error::MapEError;
 use crate::map::rule::{MapRule, MapeParams};
+use crate::prefix_watcher::{self, PrefixCandidate};
 
 use super::{lifecycle, state::DaemonState};
-
-/// IA_PD プレフィックス（アドレスとプレフィックス長）
-type Prefix = (Ipv6Addr, u8);
 
 pub async fn run(config: Config) -> Result<(), MapEError> {
     let wan_ifindex = crate::netlink::ifindex(&config.upstream_interface)?;
@@ -29,7 +27,7 @@ pub async fn run(config: Config) -> Result<(), MapEError> {
         wan_ifindex,
     };
 
-    let (mut lease_rx, lease_handle) = spawn_lease_watcher(&config);
+    let (mut prefix_rx, prefix_handle) = spawn_prefix_watcher(&config);
     let (mut capture_rx, mut capture_handle) = match config.rule_source() {
         RuleSource::Dhcpv6 { .. } => {
             let (rx, handle) = spawn_capture(&config);
@@ -48,14 +46,14 @@ pub async fn run(config: Config) -> Result<(), MapEError> {
 
     loop {
         tokio::select! {
-            // IA_PD プレフィックス変化
-            result = lease_rx.changed() => {
+            // IPv6 プレフィックス変化（DHCPv6-PD / RA）
+            result = prefix_rx.changed() => {
                 if result.is_err() {
-                    exit_err = Some(resolve_task_failure(lease_handle, "lease_watcher").await);
+                    exit_err = Some(resolve_task_failure(prefix_handle, "prefix_watcher").await);
                     break;
                 }
-                let prefix = *lease_rx.borrow_and_update();
-                handle_lease_change(&mut state, prefix, &config, &rtnetlink).await;
+                let prefixes = prefix_rx.borrow_and_update().clone();
+                handle_prefix_change(&mut state, &prefixes, &config, &rtnetlink).await;
             }
 
             // DHCPv6 capture から MAP Rule 受信（capture していなければ永遠に待つ）
@@ -75,10 +73,10 @@ pub async fn run(config: Config) -> Result<(), MapEError> {
                             state.pending_map_rules = rules;
 
                             // プレフィックスが先に届いていた場合に備え、新しいルールで計算し直す
-                            // （lease_watcher はプレフィックスが変化したときしか通知しない）
-                            let prefix = *lease_rx.borrow();
-                            if prefix.is_some() {
-                                handle_lease_change(&mut state, prefix, &config, &rtnetlink).await;
+                            // （prefix_watcher はプレフィックスが変化したときしか通知しない）
+                            let prefixes = prefix_rx.borrow().clone();
+                            if !prefixes.is_empty() {
+                                handle_prefix_change(&mut state, &prefixes, &config, &rtnetlink).await;
                             }
                         }
                     }
@@ -190,19 +188,20 @@ fn save_cached_rules(path: &Path, rules: &[MapRule]) {
     }
 }
 
-/// IA_PD プレフィックスを監視するタスクを起動する
-fn spawn_lease_watcher(
+/// WAN 側 IPv6 プレフィックス（DHCPv6-PD / RA）を監視するタスクを起動する
+fn spawn_prefix_watcher(
     config: &Config,
 ) -> (
-    watch::Receiver<Option<Prefix>>,
+    watch::Receiver<Vec<PrefixCandidate>>,
     JoinHandle<Result<(), MapEError>>,
 ) {
-    let (tx, rx) = watch::channel(None);
+    let (tx, rx) = watch::channel(Vec::new());
     let upstream = config.upstream_interface.clone();
+    let source = config.prefix_source;
     let handle = tokio::spawn(async move {
-        let res = lease_watcher::run_lease_watcher(&upstream, tx).await;
+        let res = prefix_watcher::run_prefix_watcher(&upstream, source, tx).await;
         if let Err(ref e) = res {
-            error!("lease_watcher error: {e}");
+            error!("prefix_watcher error: {e}");
         }
         res
     });
@@ -248,29 +247,38 @@ async fn recv_or_pending<T>(rx: Option<&mut mpsc::Receiver<T>>) -> Option<T> {
     }
 }
 
-/// IA_PD プレフィックス変化イベントの処理
-async fn handle_lease_change(
+fn format_candidates(prefixes: &[PrefixCandidate]) -> String {
+    prefixes
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// IPv6 プレフィックス変化イベントの処理
+async fn handle_prefix_change(
     state: &mut DaemonState,
-    prefix: Option<Prefix>,
+    prefixes: &[PrefixCandidate],
     config: &Config,
     rtnetlink: &rtnetlink::Handle,
 ) {
-    let Some((ce_prefix, ce_prefix_len)) = prefix else {
-        // リース削除 → クリーンアップ
+    if prefixes.is_empty() {
+        // プレフィックス消失 → クリーンアップ
         if state.applied.is_some() {
-            info!("IA_PD lease removed, cleaning up MAP-E configuration");
+            info!("IPv6 prefix removed, cleaning up MAP-E configuration");
             if let Err(e) = lifecycle::cleanup(state, config, rtnetlink).await {
                 error!("cleanup error: {e}");
             }
         }
         return;
-    };
+    }
 
-    let Some(new_params) = compute_params(state, config, ce_prefix, ce_prefix_len) else {
+    let Some((selected, new_params)) = compute_params(state, config, prefixes) else {
         // 新プレフィックスに有効なパラメータを計算できない場合、旧設定が残らないよう撤去する
         if state.applied.is_some() {
             warn!(
-                "cleaning up stale MAP-E configuration because no usable params exist for {ce_prefix}/{ce_prefix_len}"
+                "cleaning up stale MAP-E configuration because no usable params exist for [{}]",
+                format_candidates(prefixes)
             );
             if let Err(e) = lifecycle::cleanup(state, config, rtnetlink).await {
                 error!("cleanup error: {e}");
@@ -279,7 +287,7 @@ async fn handle_lease_change(
         return;
     };
     info!(
-        "computed MAP-E params: ce_ipv6={} ipv4={}",
+        "computed MAP-E params from {selected}: ce_ipv6={} ipv4={}",
         new_params.ce_ipv6_addr, new_params.ipv4_addr
     );
 
@@ -289,38 +297,99 @@ async fn handle_lease_change(
     }
 }
 
-/// 委任プレフィックスから MapeParams を計算する（計算できなければ警告して None）
+/// プレフィックス候補リストから MapeParams を計算する（計算できなければ警告して None）
 fn compute_params(
     state: &DaemonState,
     config: &Config,
-    ce_prefix: Ipv6Addr,
-    ce_prefix_len: u8,
-) -> Option<MapeParams> {
+    prefixes: &[PrefixCandidate],
+) -> Option<(PrefixCandidate, MapeParams)> {
     if let RuleSource::FixedIp(fixed) = config.rule_source() {
-        return MapeParams::fixed_ip(
-            ce_prefix,
-            ce_prefix_len,
-            fixed.ipv4_addr,
-            fixed.br_addr,
-            fixed.interface_id_bits(),
-        )
-        .inspect_err(|e| {
-            warn!("cannot build fixed IP params from {ce_prefix}/{ce_prefix_len}: {e}")
-        })
-        .ok();
+        if prefixes.len() > 1 {
+            warn!(
+                "multiple IPv6 prefixes available in fixed_ip mode [{}], selecting first usable prefix",
+                format_candidates(prefixes)
+            );
+        }
+        for candidate in prefixes {
+            match MapeParams::fixed_ip(
+                candidate.addr,
+                candidate.len,
+                fixed.ipv4_addr,
+                fixed.br_addr,
+                fixed.interface_id_bits(),
+            ) {
+                Ok(params) => return Some((*candidate, params)),
+                Err(e) => warn!("cannot build fixed IP params from {candidate}: {e}"),
+            }
+        }
+        return None;
     }
 
-    let params = select_and_compute(
+    let selected = select_from_candidates(
         &state.pending_map_rules,
-        ce_prefix,
-        ce_prefix_len,
+        prefixes,
         config.p_exclude_max,
         config.ce_calc.use_v6plus(),
     );
-    if params.is_none() {
-        warn!("no MAP rule matches the IA_PD prefix {ce_prefix}/{ce_prefix_len}");
+    if let Some((candidate, params)) = selected {
+        if !ipv6_prefix_matches(params.ce_ipv6_addr, candidate.addr, candidate.len) {
+            warn!(
+                "computed CE IPv6 {} is outside prefix {candidate} because RFC 7597 zeroes subnet ID bits below rule_prefix_len + ea_len",
+                params.ce_ipv6_addr
+            );
+        }
+        return Some((candidate, params));
     }
-    params
+
+    warn!(
+        "no MAP rule matches the IPv6 prefixes: [{}]",
+        format_candidates(prefixes)
+    );
+    None
+}
+
+/// 複数プレフィックス候補（優先度順: DHCPv6-PD → RA）から MAP Rule に一致するものを選択する。
+///
+/// 同一取得元（`origin`）内に複数のマッチ候補がある場合は、計算された CE IPv6 アドレスが
+/// 受信プレフィックス内に収まるもの（`rule_prefix_len + ea_len`〜64 bit のサブネット ID が 0 のもの）
+/// を優先する。
+fn select_from_candidates(
+    rules: &[MapRule],
+    prefixes: &[PrefixCandidate],
+    p_exclude_max: u16,
+    use_v6plus: bool,
+) -> Option<(PrefixCandidate, MapeParams)> {
+    let mut fallback: Option<(PrefixCandidate, MapeParams)> = None;
+
+    for candidate in prefixes {
+        // より高優先度の取得元（例: DHCPv6-PD）でフォールバック候補が見つかっている場合、
+        // 低優先度の取得元（RA）には降りない。
+        if let Some((prev, _)) = fallback.as_ref()
+            && prev.origin != candidate.origin
+        {
+            return fallback;
+        }
+
+        let Some(params) = select_and_compute(
+            rules,
+            candidate.addr,
+            candidate.len,
+            p_exclude_max,
+            use_v6plus,
+        ) else {
+            continue;
+        };
+
+        if ipv6_prefix_matches(params.ce_ipv6_addr, candidate.addr, candidate.len) {
+            return Some((*candidate, params));
+        }
+
+        if fallback.is_none() {
+            fallback = Some((*candidate, params));
+        }
+    }
+
+    fallback
 }
 
 /// 最長プレフィックスマッチで MAP Rule を選択し、MapeParams を計算する
@@ -364,9 +433,16 @@ fn ipv6_prefix_matches(addr: Ipv6Addr, prefix: Ipv6Addr, prefix_len: u8) -> bool
 
 #[cfg(test)]
 mod tests {
-    use super::{ipv6_prefix_matches, load_cached_rules, save_cached_rules};
+    use super::{
+        compute_params, ipv6_prefix_matches, load_cached_rules, save_cached_rules,
+        select_from_candidates,
+    };
+    use crate::config::{Config, FixedIpConfig, PrefixSource};
+    use crate::daemon::state::DaemonState;
     use crate::error::MapEError;
     use crate::map::rule::{MapRule, PortParams};
+    use crate::map::static_rules::CeCalcMethod;
+    use crate::prefix_watcher::{PrefixCandidate, PrefixOrigin};
     use std::net::{Ipv4Addr, Ipv6Addr};
 
     fn sample_rule() -> MapRule {
@@ -383,6 +459,31 @@ mod tests {
             },
             br_addr: "2404:9200:225:100::64".parse().unwrap(),
             is_fmr: true,
+        }
+    }
+
+    fn v6plus_rule() -> MapRule {
+        MapRule {
+            ipv4_prefix: Ipv4Addr::new(14, 10, 0, 0),
+            prefix4_len: 15,
+            ipv6_prefix: "240b:250::".parse().unwrap(),
+            prefix6_len: 31,
+            ea_len: 25,
+            port_params: PortParams {
+                psid_offset: 4,
+                psid_len: 8,
+                psid: None,
+            },
+            br_addr: "2404:9200:225:100::64".parse().unwrap(),
+            is_fmr: false,
+        }
+    }
+
+    fn candidate(addr: &str, len: u8, origin: PrefixOrigin) -> PrefixCandidate {
+        PrefixCandidate {
+            addr: addr.parse().unwrap(),
+            len,
+            origin,
         }
     }
 
@@ -443,15 +544,15 @@ mod tests {
     #[tokio::test]
     async fn test_resolve_task_failure_propagates_error() {
         let handle = tokio::spawn(async { Err(MapEError::DbusError("bus closed".to_string())) });
-        let err = super::resolve_task_failure(handle, "lease_watcher").await;
+        let err = super::resolve_task_failure(handle, "prefix_watcher").await;
         assert!(matches!(err, MapEError::DbusError(ref msg) if msg == "bus closed"));
     }
 
     #[tokio::test]
     async fn test_resolve_task_failure_unexpected_ok_is_error() {
         let handle = tokio::spawn(async { Ok(()) });
-        let err = super::resolve_task_failure(handle, "lease_watcher").await;
-        assert!(matches!(err, MapEError::DbusError(ref msg) if msg.contains("lease_watcher")));
+        let err = super::resolve_task_failure(handle, "prefix_watcher").await;
+        assert!(matches!(err, MapEError::DbusError(ref msg) if msg.contains("prefix_watcher")));
     }
 
     #[tokio::test]
@@ -460,5 +561,111 @@ mod tests {
         drop(tx);
         let mut rx_opt = Some(&mut rx);
         assert_eq!(super::recv_or_pending(rx_opt.take()).await, None);
+    }
+
+    #[test]
+    fn test_select_from_candidates_skips_non_matching_ngn_prefix() {
+        let rules = vec![v6plus_rule()];
+        let prefixes = vec![
+            candidate("2408:1234:5678:9abc::", 64, PrefixOrigin::Ra),
+            candidate("240b:250:1234:5600::", 64, PrefixOrigin::Ra),
+        ];
+
+        let (selected, params) = select_from_candidates(&rules, &prefixes, 4095, true).unwrap();
+        assert_eq!(selected, prefixes[1]);
+        assert_eq!(params.ipv4_addr, Ipv4Addr::new(14, 10, 18, 52));
+        assert_eq!(
+            params.ce_ipv6_addr,
+            "240b:250:1234:5600:e:a12:3400:5600"
+                .parse::<Ipv6Addr>()
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn test_select_from_candidates_prefers_dhcpv6_pd_over_ra() {
+        let rules = vec![v6plus_rule()];
+        let prefixes = vec![
+            candidate("240b:250:1234:5600::", 56, PrefixOrigin::Dhcpv6Pd),
+            candidate("240b:250:9999:8800::", 64, PrefixOrigin::Ra),
+        ];
+
+        let (selected, _) = select_from_candidates(&rules, &prefixes, 4095, true).unwrap();
+        assert_eq!(selected.origin, PrefixOrigin::Dhcpv6Pd);
+        assert_eq!(selected.len, 56);
+    }
+
+    #[test]
+    fn test_select_from_candidates_prefers_zero_subnet_bits_ra_prefix() {
+        let rules = vec![v6plus_rule()];
+        // 5601::/64 が先に来ても、bit 56..63 が 0 の 5600::/64 を優先する
+        let prefixes = vec![
+            candidate("240b:250:1234:5601::", 64, PrefixOrigin::Ra),
+            candidate("240b:250:1234:5600::", 64, PrefixOrigin::Ra),
+        ];
+
+        let (selected, params) = select_from_candidates(&rules, &prefixes, 4095, true).unwrap();
+        assert_eq!(selected, prefixes[1]);
+        assert_eq!(
+            params.ce_ipv6_addr,
+            "240b:250:1234:5600:e:a12:3400:5600"
+                .parse::<Ipv6Addr>()
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn test_select_from_candidates_falls_back_to_nonzero_subnet_ra_prefix() {
+        let rules = vec![v6plus_rule()];
+        // bit 56..63 が非 0 の RA /64 のみ存在する場合でも RFC 7597 準拠で 0 埋めした CE IPv6 を返す
+        let prefixes = vec![candidate("240b:250:1234:5601::", 64, PrefixOrigin::Ra)];
+
+        let (selected, params) = select_from_candidates(&rules, &prefixes, 4095, true).unwrap();
+        assert_eq!(selected, prefixes[0]);
+        assert_eq!(
+            params.ce_ipv6_addr,
+            "240b:250:1234:5600:e:a12:3400:5600"
+                .parse::<Ipv6Addr>()
+                .unwrap()
+        );
+        assert!(!ipv6_prefix_matches(
+            params.ce_ipv6_addr,
+            selected.addr,
+            selected.len
+        ));
+    }
+
+    #[test]
+    fn test_compute_params_fixed_ip_preserves_upper_64_bits_on_ra() {
+        let config = Config {
+            upstream_interface: "eth0".to_string(),
+            tunnel_interface: "mape0".to_string(),
+            tunnel_mtu: Some(1460),
+            map_rules_cache_file: None,
+            static_rule: false,
+            ce_calc: CeCalcMethod::Rfc7597,
+            p_exclude_max: 1023,
+            prefix_source: PrefixSource::Ra,
+            fixed_ip: Some(FixedIpConfig {
+                ipv4_addr: Ipv4Addr::new(203, 0, 113, 10),
+                br_addr: "2404:9200:225:100::65".parse().unwrap(),
+                interface_id: "::12:3456:789a:bc00".parse().unwrap(),
+            }),
+        };
+        let state = DaemonState {
+            applied: None,
+            pending_map_rules: Vec::new(),
+            wan_ifindex: 1,
+        };
+        let prefixes = vec![candidate("240b:250:1234:5601::", 64, PrefixOrigin::Ra)];
+
+        let (selected, params) = compute_params(&state, &config, &prefixes).unwrap();
+        assert_eq!(selected, prefixes[0]);
+        assert_eq!(
+            params.ce_ipv6_addr,
+            "240b:250:1234:5601:12:3456:789a:bc00"
+                .parse::<Ipv6Addr>()
+                .unwrap()
+        );
     }
 }

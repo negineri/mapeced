@@ -9,6 +9,19 @@ fn default_p_exclude_max() -> u16 {
     1023
 }
 
+/// WAN インターフェースから IPv6 プレフィックスを取得する方式。
+#[derive(Debug, Default, Deserialize, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PrefixSource {
+    /// DHCPv6-PD（IA_PD）を優先し、取得できない場合は RA（NDisc）へフォールバックする（デフォルト）
+    #[default]
+    Auto,
+    /// DHCPv6-PD（IA_PD）のみ使用する
+    Dhcpv6Pd,
+    /// RA（Router Advertisement / NDisc）のみ使用する
+    Ra,
+}
+
 /// v6プラス 固定 IP サービスの設定。
 /// 指定した場合は MAP-E（MAP ルール）を使わず、固定 IPv4 アドレス用のトンネルを張る。
 #[derive(Debug, Deserialize, Clone, PartialEq)]
@@ -81,6 +94,9 @@ pub struct Config {
     pub ce_calc: CeCalcMethod,
     #[serde(default = "default_p_exclude_max")]
     pub p_exclude_max: u16,
+    /// WAN インターフェースからの IPv6 プレフィックス取得方式。デフォルトは `auto`。
+    #[serde(default)]
+    pub prefix_source: PrefixSource,
     /// v6プラス 固定 IP サービスを使う場合に指定する（MAP-E は無効になる）。
     #[serde(default)]
     pub fixed_ip: Option<FixedIpConfig>,
@@ -224,6 +240,38 @@ mod tests {
         assert!(!cfg.static_rule);
         assert_eq!(cfg.ce_calc, CeCalcMethod::Rfc7597);
         assert_eq!(cfg.p_exclude_max, 1023);
+        assert_eq!(cfg.prefix_source, PrefixSource::Auto);
+    }
+
+    #[test]
+    fn test_prefix_source_values() {
+        for (raw, expected) in [
+            ("auto", PrefixSource::Auto),
+            ("dhcpv6_pd", PrefixSource::Dhcpv6Pd),
+            ("ra", PrefixSource::Ra),
+        ] {
+            let cfg = parse(&format!(
+                r#"
+                upstream_interface = "eth0"
+                tunnel_interface = "ip6tnl0"
+                prefix_source = "{raw}"
+                "#
+            ))
+            .unwrap();
+            assert_eq!(cfg.prefix_source, expected);
+        }
+    }
+
+    #[test]
+    fn test_prefix_source_invalid() {
+        let result = parse(
+            r#"
+            upstream_interface = "eth0"
+            tunnel_interface = "ip6tnl0"
+            prefix_source = "slaac"
+            "#,
+        );
+        assert!(matches!(result, Err(MapEError::InvalidConfig(_))));
     }
 
     #[test]
