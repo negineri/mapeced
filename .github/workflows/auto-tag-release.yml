@@ -1,0 +1,105 @@
+name: Auto Tag Release
+
+on:
+  pull_request:
+    types: [closed]
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: auto-tag-release-${{ github.event.pull_request.head.ref }}
+  cancel-in-progress: false
+
+jobs:
+  tag-release:
+    if: >-
+      github.event.pull_request.merged == true &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      startsWith(github.event.pull_request.head.ref, 'release/v')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Generate GitHub App token
+        id: app-token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ secrets.RENOVATE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RENOVATE_APP_PRIVATE_KEY }}
+
+      - name: Verify release PR author
+        id: verify
+        env:
+          PR_AUTHOR: ${{ github.event.pull_request.user.login }}
+          APP_SLUG: ${{ steps.app-token.outputs.app-slug }}
+        run: |
+          EXPECTED_BOT="${APP_SLUG}[bot]"
+          echo "PR author:    ${PR_AUTHOR}"
+          echo "Expected bot: ${EXPECTED_BOT}"
+          if [ "${PR_AUTHOR}" = "${EXPECTED_BOT}" ]; then
+            echo "verified=true" >> "${GITHUB_OUTPUT}"
+          else
+            echo "::notice::Skipping auto-tag because PR author (${PR_AUTHOR}) is not ${EXPECTED_BOT}."
+            echo "verified=false" >> "${GITHUB_OUTPUT}"
+          fi
+
+      - name: Checkout merged commit
+        if: steps.verify.outputs.verified == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.merge_commit_sha }}
+          fetch-depth: 0
+          token: ${{ steps.app-token.outputs.token }}
+          persist-credentials: true
+
+      - name: Create and push release tag
+        if: steps.verify.outputs.verified == 'true'
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          APP_SLUG: ${{ steps.app-token.outputs.app-slug }}
+          HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          MERGE_SHA: ${{ github.event.pull_request.merge_commit_sha }}
+        run: |
+          TAG="${HEAD_REF#release/}"
+          if [[ ! "${TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Invalid release tag derived from branch (${HEAD_REF}): ${TAG}"
+            exit 1
+          fi
+
+          EXPECTED_VERSION="${TAG#v}"
+          CARGO_VERSION="$(python3 -c '
+          import pathlib, tomllib
+          print(tomllib.loads(pathlib.Path("Cargo.toml").read_text(encoding="utf-8"))["package"]["version"])
+          ')"
+          LOCK_VERSION="$(python3 -c '
+          import pathlib, tomllib
+          pkgs = tomllib.loads(pathlib.Path("Cargo.lock").read_text(encoding="utf-8"))["package"]
+          print([p["version"] for p in pkgs if p["name"] == "mapeced"][0])
+          ')"
+
+          echo "Tag version:        ${EXPECTED_VERSION}"
+          echo "Cargo.toml version: ${CARGO_VERSION}"
+          echo "Cargo.lock version: ${LOCK_VERSION}"
+          if [ "${CARGO_VERSION}" != "${EXPECTED_VERSION}" ] || [ "${LOCK_VERSION}" != "${EXPECTED_VERSION}" ]; then
+            echo "::error::Version mismatch between tag (${EXPECTED_VERSION}), Cargo.toml (${CARGO_VERSION}), and Cargo.lock (${LOCK_VERSION})"
+            exit 1
+          fi
+
+          if git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null; then
+            echo "::notice::Tag ${TAG} already exists; skipping."
+            exit 0
+          fi
+
+          AHEAD_BY="$(gh api "repos/${GITHUB_REPOSITORY}/compare/main...${MERGE_SHA}" --jq '.ahead_by')"
+          if [ "${AHEAD_BY}" -ne 0 ]; then
+            echo "::error::Merged commit (${MERGE_SHA}) is not on main (ahead_by=${AHEAD_BY})"
+            exit 1
+          fi
+
+          APP_USER_ID="$(gh api "users/${APP_SLUG}%5Bbot%5D" --jq .id)"
+          git config user.name "${APP_SLUG}[bot]"
+          git config user.email "${APP_USER_ID}+${APP_SLUG}[bot]@users.noreply.github.com"
+
+          git tag -a "${TAG}" -m "Release ${TAG}"
+          git push origin "refs/tags/${TAG}"

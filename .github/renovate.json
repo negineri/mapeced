@@ -18,7 +18,7 @@
   "minimumReleaseAge": "3 days",
   "internalChecksFilter": "strict",
   "platformCommit": "enabled",
-  "platformAutomerge": false,
+  "platformAutomerge": true,
   "automergeType": "pr",
   "prHourlyLimit": 4,
   "prConcurrentLimit": 10,
