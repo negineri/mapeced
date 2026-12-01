@@ -135,7 +135,7 @@ fn dhcp_e2e_03_parse_to_try_compute() {
         .try_compute(ce_prefix, 64, 1023, false)
         .expect("try_compute failed");
 
-    assert_eq!(params.ipv4_addr, Ipv4Addr::new(106, 72, 0, 0));
+    assert_eq!(params.ipv4_addr, Some(Ipv4Addr::new(106, 72, 0, 0)));
     assert_eq!(params.psid, 0);
     assert_eq!(
         params.br_ipv6_addr,
@@ -207,7 +207,7 @@ fn dhcp_e2e_05_psid_derived_from_ea_bits() {
         .try_compute(ce_prefix, 56, 4095, true)
         .expect("try_compute failed");
 
-    assert_eq!(params.ipv4_addr, Ipv4Addr::new(14, 10, 18, 52));
+    assert_eq!(params.ipv4_addr, Some(Ipv4Addr::new(14, 10, 18, 52)));
     assert_eq!(params.psid, 86);
     assert_eq!(
         params.ce_ipv6_addr,

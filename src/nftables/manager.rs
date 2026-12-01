@@ -113,18 +113,18 @@ pub fn generate_ruleset_multi(tunnels: &[TunnelNftRule<'_>]) -> String {
             ));
         }
 
-        // 固定 IP 等（ポート制限なし）では送信元ポートをできるだけ保つためポート範囲を付けない
-        let snat_to = if params.is_unrestricted() {
-            format!("{}", params.ipv4_addr)
-        } else {
-            format!(
-                "{}:{}-{}",
-                params.ipv4_addr, params.port_start, params.port_end
-            )
-        };
-        snat_rules.push_str(&format!(
-            "\t\toifname \"{iface}\" meta l4proto {{ tcp, udp, icmp }} counter snat to {snat_to}\n"
-        ));
+        // ipv4_addr が None（IP8〜IP64 アンナンバード固定 IP 等）の場合は SNAT ルールを生成しない
+        if let Some(ipv4_addr) = params.ipv4_addr {
+            // 固定 IP 等（ポート制限なし）では送信元ポートをできるだけ保つためポート範囲を付けない
+            let snat_to = if params.is_unrestricted() {
+                format!("{ipv4_addr}")
+            } else {
+                format!("{ipv4_addr}:{}-{}", params.port_start, params.port_end)
+            };
+            snat_rules.push_str(&format!(
+                "\t\toifname \"{iface}\" meta l4proto {{ tcp, udp, icmp }} counter snat to {snat_to}\n"
+            ));
+        }
     }
 
     let mark_chain = if mark_rules.is_empty() {
@@ -138,6 +138,17 @@ pub fn generate_ruleset_multi(tunnels: &[TunnelNftRule<'_>]) -> String {
         )
     };
 
+    let snat_chain = if snat_rules.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "\tchain {table}-snat {{\n\
+            \t\ttype nat hook postrouting priority srcnat - 5; policy accept;\n\
+            {snat_rules}\
+            \t}}\n"
+        )
+    };
+
     format!(
         "table ip {table}\n\
         flush table ip {table}\n\
@@ -147,10 +158,7 @@ pub fn generate_ruleset_multi(tunnels: &[TunnelNftRule<'_>]) -> String {
         {clamp_rules}\
         \t}}\n\
         {mark_chain}\
-        \tchain {table}-snat {{\n\
-        \t\ttype nat hook postrouting priority srcnat - 5; policy accept;\n\
-        {snat_rules}\
-        \t}}\n\
+        {snat_chain}\
         }}\n"
     )
 }
@@ -667,7 +675,7 @@ mod tests {
         let port_end = (port_start as u32 + num_blocks * 16 - 1) as u16;
 
         MapeParams {
-            ipv4_addr: Ipv4Addr::new(192, 0, 2, 1),
+            ipv4_addr: Some(Ipv4Addr::new(192, 0, 2, 1)),
             ce_ipv6_addr: Ipv6Addr::UNSPECIFIED,
             br_ipv6_addr: Ipv6Addr::UNSPECIFIED,
             psid_offset: 4,
@@ -680,7 +688,7 @@ mod tests {
 
     fn make_psid_offset_zero_params() -> MapeParams {
         MapeParams {
-            ipv4_addr: Ipv4Addr::new(192, 0, 2, 1),
+            ipv4_addr: Some(Ipv4Addr::new(192, 0, 2, 1)),
             ce_ipv6_addr: Ipv6Addr::UNSPECIFIED,
             br_ipv6_addr: Ipv6Addr::UNSPECIFIED,
             psid_offset: 0,
@@ -744,7 +752,7 @@ mod tests {
         let params = MapeParams::fixed_ip(
             "2001:db8:1:2300::".parse().unwrap(),
             56,
-            Ipv4Addr::new(203, 0, 113, 10),
+            Some(Ipv4Addr::new(203, 0, 113, 10)),
             "2001:db8:ffff::65".parse().unwrap(),
             0x0012_3456_789a_bc00,
         )
@@ -759,6 +767,20 @@ mod tests {
             "fixed_ip should not generate mapeced-mark chain:\n{ruleset}"
         );
         assert!(generate_tc_commands(&params, "ip6tnl0").is_empty());
+
+        // アンナンバード固定 IP（/29〜/26）は SNAT チェインも生成せず MSS クランプのみ
+        let unnumbered = MapeParams::fixed_ip(
+            "2001:db8:1:2300::".parse().unwrap(),
+            56,
+            None,
+            "2001:db8:ffff::65".parse().unwrap(),
+            0x0012_3456_789a_bc00,
+        )
+        .unwrap();
+        let ruleset_un = generate_ruleset(&unnumbered, "fixip0");
+        assert!(ruleset_un.contains("chain mapeced-clamp"));
+        assert!(!ruleset_un.contains("mapeced-snat"));
+        assert!(!ruleset_un.contains("mapeced-mark"));
     }
 
     #[test]
@@ -781,7 +803,7 @@ mod tests {
         let fixed = MapeParams::fixed_ip(
             "2001:db8:1:2300::".parse().unwrap(),
             56,
-            Ipv4Addr::new(203, 0, 113, 10),
+            Some(Ipv4Addr::new(203, 0, 113, 10)),
             "2001:db8:ffff::65".parse().unwrap(),
             0x0012_3456_789a_bc00,
         )
@@ -1260,7 +1282,7 @@ mod tests {
         for (a, k, psid) in [(4u8, 8u8, 0xab_u16), (6, 6, 0x2a), (4, 6, 0x15)] {
             let m = 16 - a - k;
             let params = MapeParams {
-                ipv4_addr: Ipv4Addr::new(192, 0, 2, 1),
+                ipv4_addr: Some(Ipv4Addr::new(192, 0, 2, 1)),
                 ce_ipv6_addr: Ipv6Addr::UNSPECIFIED,
                 br_ipv6_addr: Ipv6Addr::UNSPECIFIED,
                 psid_offset: a,

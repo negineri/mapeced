@@ -132,7 +132,7 @@ impl MapRule {
             port_set::calc_continuous_range(psid_offset, psid_len, psid, a_min)?;
 
         Ok(MapeParams {
-            ipv4_addr,
+            ipv4_addr: Some(ipv4_addr),
             ce_ipv6_addr,
             br_ipv6_addr: self.br_addr,
             psid_offset,
@@ -156,11 +156,12 @@ pub struct PortParams {
     pub psid: Option<u16>,
 }
 
-/// CE（Customer Edge）に対して計算された MAP-E パラメータ一式。
+/// CE（Customer Edge）に対して計算されたトンネルパラメータ一式。
 #[derive(Clone, Debug, PartialEq)]
 pub struct MapeParams {
-    /// CE の IPv4 アドレス
-    pub ipv4_addr: Ipv4Addr,
+    /// トンネルに付与・SNAT に使用する IPv4 `/32` アドレス。
+    /// `None` の場合はアンナンバードトンネル（IP8 `/29` 〜 IP64 `/26` の経路配送向け、SNAT なし）。
+    pub ipv4_addr: Option<Ipv4Addr>,
     /// CE の IPv6 アドレス（トンネル local）
     pub ce_ipv6_addr: Ipv6Addr,
     /// BR の IPv6 アドレス（トンネル remote）
@@ -181,13 +182,12 @@ impl MapeParams {
     /// v6プラス 固定 IP サービス用のパラメータを構成する。
     ///
     /// CE IPv6 アドレスは委任プレフィックスの先頭 /64 に `interface_id` を付けたもの。
-    /// ポート制限はなく（PSID offset = 0、PSID length = 0）、全ポートを使用できる。
-    /// `ce_prefix_len` が 64 より長い場合はインターフェース ID を置けないため
-    /// `MapEError::InvalidCePrefix` を返す。
+    /// `ipv4_addr` に `Some(addr)` を渡すと IP1（`/32`）としてトンネル付与・SNAT を行い、
+    /// `None` を渡すと IP8（`/29`）〜 IP64（`/26`）向けアンナンバードトンネル（SNAT なし）となる。
     pub fn fixed_ip(
         ce_prefix: Ipv6Addr,
         ce_prefix_len: u8,
-        ipv4_addr: Ipv4Addr,
+        ipv4_addr: Option<Ipv4Addr>,
         br_addr: Ipv6Addr,
         interface_id: u64,
     ) -> Result<Self, MapEError> {
@@ -222,7 +222,7 @@ mod tests {
         let p = MapeParams::fixed_ip(
             "2001:db8:1:2300::".parse().unwrap(),
             56,
-            Ipv4Addr::new(203, 0, 113, 10),
+            Some(Ipv4Addr::new(203, 0, 113, 10)),
             "2001:db8:ffff::65".parse().unwrap(),
             0x0012_3456_789a_bc00,
         )
@@ -234,7 +234,7 @@ mod tests {
                 .parse::<Ipv6Addr>()
                 .unwrap()
         );
-        assert_eq!(p.ipv4_addr, Ipv4Addr::new(203, 0, 113, 10));
+        assert_eq!(p.ipv4_addr, Some(Ipv4Addr::new(203, 0, 113, 10)));
         assert_eq!(
             p.br_ipv6_addr,
             "2001:db8:ffff::65".parse::<Ipv6Addr>().unwrap()
@@ -242,6 +242,17 @@ mod tests {
         assert_eq!(p.psid_offset, 0);
         assert!(p.is_unrestricted());
         assert_eq!((p.port_start, p.port_end), (0, u16::MAX));
+
+        // アンナンバード（/29〜/26 向け）
+        let p_unnumbered = MapeParams::fixed_ip(
+            "2001:db8:1:2300::".parse().unwrap(),
+            56,
+            None,
+            "2001:db8:ffff::65".parse().unwrap(),
+            0x0012_3456_789a_bc00,
+        )
+        .unwrap();
+        assert_eq!(p_unnumbered.ipv4_addr, None);
     }
 
     fn v6plus_rule(is_fmr: bool) -> MapRule {
@@ -345,7 +356,7 @@ mod tests {
         // EA-bits = 0xcb00712a5c (IPv4=203.0.113.42, PSID=0x5c)
         let ce: Ipv6Addr = "2001:cb00:712a:5c00::".parse().unwrap();
         let params = rule.try_compute(ce, 56, 1023, false).unwrap();
-        assert_eq!(params.ipv4_addr, Ipv4Addr::new(203, 0, 113, 42));
+        assert_eq!(params.ipv4_addr, Some(Ipv4Addr::new(203, 0, 113, 42)));
         assert_eq!(params.psid, 0x5c);
     }
 
@@ -354,7 +365,7 @@ mod tests {
         let r = MapeParams::fixed_ip(
             "2001:db8:1:2300::".parse().unwrap(),
             80,
-            Ipv4Addr::new(203, 0, 113, 10),
+            Some(Ipv4Addr::new(203, 0, 113, 10)),
             "2001:db8:ffff::65".parse().unwrap(),
             0x0012_3456_789a_bc00,
         );

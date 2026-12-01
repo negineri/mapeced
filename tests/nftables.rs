@@ -124,12 +124,14 @@ async fn nft_02_apply_contains_port_range() {
     let params = nft_params();
     let port_start = params.port_start;
     let port_end = params.port_end;
-    let ipv4 = params.ipv4_addr;
     nftables::apply_ruleset(&params, TNL_NAME)
         .await
         .expect("apply_ruleset failed");
 
     let output = nft_list_table();
+    let ipv4 = params
+        .ipv4_addr
+        .expect("MAP-E params should have ipv4_addr");
     let expected_snat = format!("snat to {ipv4}:{port_start}-{port_end}");
     assert!(
         output.contains(&expected_snat),

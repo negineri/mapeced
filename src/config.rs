@@ -160,6 +160,10 @@ pub enum MapeRuleSource<'a> {
 
 /// v6プラス 固定 IP サービスのトンネル設定（`[[fixed_ip]]` セクション）。
 /// 複数指定して複数の固定 IP トンネルを同時に張ることができる。
+///
+/// - IP1（`/32`）契約: `ipv4_addr` を指定するとトンネルへ `/32` を付与し、ポート制限なし SNAT を行う。
+/// - IP8（`/29`）〜 IP64（`/26`）契約: `ipv4_addr` を省略するとアンナンバードトンネルとして作成し、
+///   SNAT を行わない（グローバル IPv4 サブネットの LAN 側割り当てと経路は `systemd-networkd` で設定する）。
 #[derive(Debug, Deserialize, Clone, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct FixedIpConfig {
@@ -168,8 +172,10 @@ pub struct FixedIpConfig {
     /// トンネル MTU（バイト、1280〜65535）
     #[serde(default)]
     pub tunnel_mtu: Option<u32>,
-    /// ISP から割り当てられた固定 IPv4 アドレス
-    pub ipv4_addr: Ipv4Addr,
+    /// ISP から割り当てられた固定 IPv4 アドレス（IP1 `/32` 向け）。
+    /// IP8（`/29`）〜 IP64（`/26`）を LAN 側へ直接ルーティングする場合は省略する。
+    #[serde(default)]
+    pub ipv4_addr: Option<Ipv4Addr>,
     /// 固定 IP サービスの BR の IPv6 アドレス
     pub br_addr: Ipv6Addr,
     /// CE IPv6 アドレスのインターフェース ID（下位 64 bit）。ISP から通知された値。
@@ -191,13 +197,11 @@ impl FixedIpConfig {
         )?;
         validate_tunnel_mtu(self.tunnel_mtu, &format!("fixed_ip[{index}].tunnel_mtu"))?;
 
-        if self.ipv4_addr.is_unspecified()
-            || self.ipv4_addr.is_multicast()
-            || self.ipv4_addr.is_broadcast()
+        if let Some(ipv4_addr) = self.ipv4_addr
+            && (ipv4_addr.is_unspecified() || ipv4_addr.is_multicast() || ipv4_addr.is_broadcast())
         {
             return Err(MapEError::InvalidConfig(format!(
-                "fixed_ip[{index}].ipv4_addr must be a valid unicast address, got {}",
-                self.ipv4_addr
+                "fixed_ip[{index}].ipv4_addr must be a valid unicast address, got {ipv4_addr}"
             )));
         }
         if self.br_addr.is_unspecified() || self.br_addr.is_multicast() {
@@ -342,10 +346,11 @@ impl Config {
                     fixed.interface_id
                 )));
             }
-            if !seen_ipv4s.insert(fixed.ipv4_addr) {
+            if let Some(ipv4_addr) = fixed.ipv4_addr
+                && !seen_ipv4s.insert(ipv4_addr)
+            {
                 return Err(MapEError::InvalidConfig(format!(
-                    "duplicate ipv4_addr '{}' across [[fixed_ip]] entries",
-                    fixed.ipv4_addr
+                    "duplicate ipv4_addr '{ipv4_addr}' across [[fixed_ip]] entries"
                 )));
             }
         }
@@ -469,6 +474,20 @@ mod tests {
         assert!(cfg.mape.is_none());
         assert_eq!(cfg.fixed_ip.len(), 1);
         assert_eq!(cfg.all_tunnel_interfaces(), vec!["fixip0"]);
+
+        // IP8 (/29) 〜 IP64 (/26) 向けアンナンバード固定 IP（ipv4_addr 省略）
+        let unnumbered = parse(
+            r#"
+            upstream_interface = "eth0"
+
+            [[fixed_ip]]
+            tunnel_interface = "fixip0"
+            br_addr = "2001:db8:ffff::65"
+            interface_id = "::12:3456:789a:bc00"
+            "#,
+        )
+        .unwrap();
+        assert_eq!(unnumbered.fixed_ip[0].ipv4_addr, None);
     }
 
     #[test]

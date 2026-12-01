@@ -231,7 +231,9 @@ async fn create_tunnel_down_and_configure(
 
     let res = async {
         addr::add_ipv6_addr(rtnetlink, wan_ifindex, params.ce_ipv6_addr).await?;
-        addr::add_ipv4_addr(rtnetlink, tunnel_ifindex, params.ipv4_addr).await?;
+        if let Some(ipv4_addr) = params.ipv4_addr {
+            addr::add_ipv4_addr(rtnetlink, tunnel_ifindex, ipv4_addr).await?;
+        }
         nftables::apply_tc(params, iface).await?;
         Ok(())
     }
@@ -264,10 +266,12 @@ async fn teardown_single_tunnel(
     };
 
     nftables::cleanup_tc(tunnel_iface).await;
-    record(
-        "addr::del_ipv4_addr",
-        addr::del_ipv4_addr(rtnetlink, tunnel_ifindex, params.ipv4_addr).await,
-    );
+    if let Some(ipv4_addr) = params.ipv4_addr {
+        record(
+            "addr::del_ipv4_addr",
+            addr::del_ipv4_addr(rtnetlink, tunnel_ifindex, ipv4_addr).await,
+        );
+    }
     record(
         "addr::del_ipv6_addr",
         addr::del_ipv6_addr(rtnetlink, wan_ifindex, params.ce_ipv6_addr).await,
@@ -396,7 +400,7 @@ mod tests {
 
     fn make_params(ce_ipv6: Ipv6Addr, br_ipv6: Ipv6Addr) -> MapeParams {
         MapeParams {
-            ipv4_addr: Ipv4Addr::new(192, 0, 2, 1),
+            ipv4_addr: Some(Ipv4Addr::new(192, 0, 2, 1)),
             ce_ipv6_addr: ce_ipv6,
             br_ipv6_addr: br_ipv6,
             psid_offset: 4,
@@ -456,7 +460,7 @@ mod tests {
         let br = "2001:db8::2".parse::<Ipv6Addr>().unwrap();
         let old = make_params(ce, br);
         let mut new = make_params(ce, br);
-        new.ipv4_addr = Ipv4Addr::new(192, 0, 2, 2);
+        new.ipv4_addr = Some(Ipv4Addr::new(192, 0, 2, 2));
         assert_eq!(
             params_diff(&old, &new),
             ParamsDiff {

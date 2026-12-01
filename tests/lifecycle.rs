@@ -103,7 +103,7 @@ fn fixed_ip_params() -> MapeParams {
     MapeParams::fixed_ip(
         "2404:9200:225:100::".parse().unwrap(),
         56,
-        Ipv4Addr::new(203, 0, 113, 10),
+        Some(Ipv4Addr::new(203, 0, 113, 10)),
         "2404:9200:225:100::65".parse().unwrap(),
         0x0012_3456_789a_bc00,
     )
@@ -122,10 +122,12 @@ async fn assert_tunnel_applied(
         ipv6_addr_exists(handle, LO_IFINDEX, params.ce_ipv6_addr).await,
         "CE IPv6 for {iface} should be on WAN"
     );
-    assert!(
-        ipv4_addr_exists(handle, tunnel_ifindex, params.ipv4_addr).await,
-        "CE IPv4 for {iface} should be on tunnel"
-    );
+    if let Some(ipv4_addr) = params.ipv4_addr {
+        assert!(
+            ipv4_addr_exists(handle, tunnel_ifindex, ipv4_addr).await,
+            "CE IPv4 for {iface} should be on tunnel"
+        );
+    }
     assert!(
         !default_route_exists(handle, tunnel_ifindex).await,
         "mapeced must not add default route for {iface}"

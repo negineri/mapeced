@@ -129,10 +129,16 @@ pub async fn run(config: Config) -> Result<(), MapEError> {
 /// 起動時点で使える MAP Rule を用意する
 fn initial_rules(config: &Config) -> Vec<MapRule> {
     for fixed in &config.fixed_ip {
-        info!(
-            "fixed IP tunnel '{}': ipv4={} br={}",
-            fixed.tunnel_interface, fixed.ipv4_addr, fixed.br_addr
-        );
+        match fixed.ipv4_addr {
+            Some(ipv4) => info!(
+                "fixed IP tunnel '{}': ipv4={ipv4} br={}",
+                fixed.tunnel_interface, fixed.br_addr
+            ),
+            None => info!(
+                "fixed IP tunnel '{}' (unnumbered / routed): br={}",
+                fixed.tunnel_interface, fixed.br_addr
+            ),
+        }
     }
 
     let Some(ref mape) = config.mape else {
@@ -317,7 +323,7 @@ pub(crate) fn compute_desired_tunnels(
             mape.ce_calc.use_v6plus(),
         ) {
             info!(
-                "computed MAP-E params for '{}' from {selected}: ce_ipv6={} ipv4={}",
+                "computed MAP-E params for '{}' from {selected}: ce_ipv6={} ipv4={:?}",
                 mape.tunnel_interface, params.ce_ipv6_addr, params.ipv4_addr
             );
             used_ce_ipv6.insert(params.ce_ipv6_addr);
@@ -387,7 +393,7 @@ pub(crate) fn compute_desired_tunnels(
                 continue;
             }
             info!(
-                "computed fixed IP params for '{}' from {selected}: ce_ipv6={} ipv4={}",
+                "computed fixed IP params for '{}' from {selected}: ce_ipv6={} ipv4={:?}",
                 fixed.tunnel_interface, params.ce_ipv6_addr, params.ipv4_addr
             );
             desired.push(DesiredTunnel {
@@ -613,7 +619,7 @@ mod tests {
 
         let (selected, params) = select_from_candidates(&rules, &prefixes, 4095, true).unwrap();
         assert_eq!(selected, prefixes[1]);
-        assert_eq!(params.ipv4_addr, Ipv4Addr::new(14, 10, 18, 52));
+        assert_eq!(params.ipv4_addr, Some(Ipv4Addr::new(14, 10, 18, 52)));
         assert_eq!(
             params.ce_ipv6_addr,
             "240b:250:1234:5600:e:a12:3400:5600"
@@ -648,7 +654,7 @@ mod tests {
                 FixedIpConfig {
                     tunnel_interface: "fixip0".to_string(),
                     tunnel_mtu: Some(1460),
-                    ipv4_addr: Ipv4Addr::new(203, 0, 113, 10),
+                    ipv4_addr: Some(Ipv4Addr::new(203, 0, 113, 10)),
                     br_addr: "2404:9200:225:100::65".parse().unwrap(),
                     interface_id: "::12:3456:789a:bc00".parse().unwrap(),
                 },
@@ -656,7 +662,7 @@ mod tests {
                 FixedIpConfig {
                     tunnel_interface: "fixip_collide".to_string(),
                     tunnel_mtu: Some(1460),
-                    ipv4_addr: Ipv4Addr::new(203, 0, 113, 11),
+                    ipv4_addr: Some(Ipv4Addr::new(203, 0, 113, 11)),
                     br_addr: "2404:9200:225:100::65".parse().unwrap(),
                     interface_id: "::e:a12:3400:5600".parse().unwrap(),
                 },
