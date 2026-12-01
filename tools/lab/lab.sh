@@ -121,7 +121,7 @@ cmd_up() {
 }
 
 cmd_down() {
-    "${COMPOSE[@]}" down --remove-orphans
+    "${COMPOSE[@]}" down --remove-orphans -t 2
 }
 
 # ce/mapeced/<mode>.toml の先頭行「# lab-mode: <mode>」から現在のモードを得る
@@ -266,7 +266,11 @@ EOF
     # Linux は ICMP Time Exceeded の送信をレート制限するため間隔を空ける
     for i in 1 2 3; do
         ce bash -c "echo probe > /dev/udp/${CORE_INET}/${ICMP_TEST_PORT}" || true
-        sleep 1.2
+        if [ "$i" -lt 3 ]; then
+            sleep 1.2
+        else
+            sleep 0.2
+        fi
     done
 
     ok=$(ce nft list chain ip labicmp in | sed -nE 's/.*packets ([0-9]+) bytes [0-9]+ comment "ok".*/\1/p')
@@ -279,7 +283,7 @@ EOF
 }
 
 cmd_test_all() {
-    set_mode v6plus
+    [ "$(current_mode 2>/dev/null || true)" = v6plus ] || set_mode v6plus
     cmd_test
     cmd_test_icmp
     set_mode fixed
