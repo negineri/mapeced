@@ -2,7 +2,7 @@ name: Renovate
 
 on:
   schedule:
-    # 毎日 06:17 JST (PR 作成・更新) と 07:17 JST (自動マージ後のリリース PR 作成) に実行
+    # 毎日 06:17 JST と 07:17 JST に Renovate 実行および未リリース Cargo 自動マージのリリース PR 判定を実施
     - cron: "17 21 * * *"
     - cron: "17 22 * * *"
   workflow_dispatch:
@@ -20,6 +20,7 @@ on:
         default: none
         options:
           - none
+          - extract
           - lookup
           - full
       repo_cache:
@@ -86,6 +87,13 @@ jobs:
           RENOVATE_REQUIRE_CONFIG: required
           RENOVATE_REPOSITORY_CACHE: ${{ inputs.repo_cache || 'enabled' }}
 
+      - name: Restore cache directory ownership for save
+        if: inputs.repo_cache != 'disabled' && steps.cache-restore.outputs.cache-hit != 'true' && (inputs.dry_run == '' || inputs.dry_run == 'none')
+        run: |
+          if [ -d /tmp/renovate ]; then
+            sudo chown -R "$(id -u):$(id -g)" /tmp/renovate
+          fi
+
       - name: Save Renovate cache
         if: inputs.repo_cache != 'disabled' && steps.cache-restore.outputs.cache-hit != 'true' && (inputs.dry_run == '' || inputs.dry_run == 'none')
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -98,6 +106,7 @@ jobs:
         if: inputs.dry_run == '' || inputs.dry_run == 'none'
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          GH_REPO: ${{ github.repository }}
           APP_SLUG: ${{ steps.app-token.outputs.app-slug }}
         run: |
           OPEN_RELEASE_PR="$(gh pr list --state open --base main --json headRefName,url --jq '[.[] | select(.headRefName | startswith("release/v"))] | .[0].url // ""')"
@@ -120,7 +129,12 @@ jobs:
           fi
 
           if ! TAG_REF="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/v${CURRENT_VERSION}" 2>/dev/null)"; then
-            echo "::notice::Skipping automatic patch release because tag v${CURRENT_VERSION} does not exist yet (version already bumped ahead of latest release)."
+            MAIN_SUBJECT="$(gh api "repos/${GITHUB_REPOSITORY}/commits/main" --jq '.commit.message | split("\n")[0]')"
+            if [[ "${MAIN_SUBJECT}" == "chore(release): v${CURRENT_VERSION}"* ]]; then
+              echo "::warning::Tag v${CURRENT_VERSION} is missing even though main HEAD looks like a release commit (${MAIN_SUBJECT}); auto-tag may have failed."
+            else
+              echo "::notice::Skipping automatic patch release because tag v${CURRENT_VERSION} does not exist yet (version already bumped ahead of latest release)."
+            fi
             echo "should_release=false" >> "${GITHUB_OUTPUT}"
             exit 0
           fi
@@ -148,6 +162,8 @@ jobs:
           base = os.environ["TAG_SHA"]
           head = os.environ["MAIN_SHA"]
           bot = os.environ["BOT_LOGIN"]
+          if data.get("total_commits", 0) > len(data.get("commits", [])):
+              print("::warning::Compare API truncated commits (>250); some commits since latest tag may not be inspected.", file=sys.stderr)
           by_sha = {c["sha"]: c for c in data.get("commits", [])}
           cur = head
           seen = set()
@@ -173,7 +189,7 @@ jobs:
             if [ "${MERGED_BY}" != "${BOT_LOGIN}" ]; then
               continue
             fi
-            CHANGED_FILES="$(gh api "repos/${GITHUB_REPOSITORY}/commits/${sha}" --jq '(.files // [])[].filename')"
+            CHANGED_FILES="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUM}/files" --jq '.[].filename')"
             if grep -Eq '^(Cargo\.toml|Cargo\.lock)$' <<< "${CHANGED_FILES}"; then
               echo "Detected Renovate Cargo automerge commit: ${sha} (PR #${PR_NUM})"
               SHOULD_RELEASE="true"
@@ -187,7 +203,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: main
-          fetch-depth: 0
+          fetch-depth: 1
           token: ${{ steps.app-token.outputs.token }}
           persist-credentials: true
 
@@ -195,6 +211,7 @@ jobs:
         if: steps.check-release.outputs.should_release == 'true'
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          GH_REPO: ${{ github.repository }}
           APP_SLUG: ${{ steps.app-token.outputs.app-slug }}
         run: |
           CURRENT_VERSION="$(python3 -c '
@@ -212,14 +229,14 @@ jobs:
           BRANCH="release/${TAG}"
           echo "Creating release PR: ${BRANCH} (${CURRENT_VERSION} -> ${NEXT_VERSION})"
 
-          if git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null; then
-            echo "::error::Tag ${TAG} already exists."
+          if git ls-remote --exit-code --tags origin "refs/tags/${TAG}" >/dev/null 2>&1; then
+            echo "::error::Tag ${TAG} already exists on origin."
             exit 1
           fi
 
           if git ls-remote --exit-code --heads origin "refs/heads/${BRANCH}" >/dev/null 2>&1; then
-            echo "::error::Branch ${BRANCH} already exists on origin."
-            exit 1
+            echo "::warning::Branch ${BRANCH} already exists on origin (possibly from a previously closed release PR); delete the branch to re-enable automatic release PR creation. Skipping."
+            exit 0
           fi
 
           export CURRENT_VERSION NEXT_VERSION

@@ -1,37 +1,59 @@
 name: Auto Tag Release
 
 on:
-  pull_request:
-    types: [closed]
+  push:
     branches: [main]
 
 permissions:
   contents: read
+  pull-requests: read
 
 concurrency:
-  group: auto-tag-release-${{ github.event.pull_request.head.ref }}
+  group: auto-tag-release-${{ github.sha }}
   cancel-in-progress: false
 
 jobs:
   tag-release:
-    if: >-
-      github.event.pull_request.merged == true &&
-      github.event.pull_request.head.repo.full_name == github.repository &&
-      startsWith(github.event.pull_request.head.ref, 'release/v')
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
+      - name: Detect merged release PR
+        id: detect
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          PR_JSON="$(gh api "repos/${GITHUB_REPOSITORY}/commits/${GITHUB_SHA}/pulls" | jq --arg repo "${GITHUB_REPOSITORY}" '[.[] | select(.merged_at != null and .base.ref == "main" and ((.head.repo.full_name // "") == $repo) and (.head.ref | test("^release/v[0-9]+\\.[0-9]+\\.[0-9]+$")))] | .[0] // empty')"
+          if [ -z "${PR_JSON}" ]; then
+            echo "Commit ${GITHUB_SHA} is not a merged release/v* PR; skipping."
+            echo "is_release_pr=false" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+
+          HEAD_REF="$(jq -r .head.ref <<< "${PR_JSON}")"
+          PR_AUTHOR="$(jq -r '.user.login // ""' <<< "${PR_JSON}")"
+          PR_NUMBER="$(jq -r .number <<< "${PR_JSON}")"
+          echo "Detected merged release PR #${PR_NUMBER} (${HEAD_REF}) by ${PR_AUTHOR}"
+          {
+            echo "is_release_pr=true"
+            echo "head_ref=${HEAD_REF}"
+            echo "pr_author=${PR_AUTHOR}"
+          } >> "${GITHUB_OUTPUT}"
+
       - name: Generate GitHub App token
         id: app-token
+        if: steps.detect.outputs.is_release_pr == 'true'
         uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
           client-id: ${{ secrets.RENOVATE_APP_CLIENT_ID }}
           private-key: ${{ secrets.RENOVATE_APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: read
 
       - name: Verify release PR author
         id: verify
+        if: steps.detect.outputs.is_release_pr == 'true'
         env:
-          PR_AUTHOR: ${{ github.event.pull_request.user.login }}
+          PR_AUTHOR: ${{ steps.detect.outputs.pr_author }}
           APP_SLUG: ${{ steps.app-token.outputs.app-slug }}
         run: |
           EXPECTED_BOT="${APP_SLUG}[bot]"
@@ -48,8 +70,8 @@ jobs:
         if: steps.verify.outputs.verified == 'true'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event.pull_request.merge_commit_sha }}
-          fetch-depth: 0
+          ref: ${{ github.sha }}
+          fetch-depth: 1
           token: ${{ steps.app-token.outputs.token }}
           persist-credentials: true
 
@@ -58,16 +80,15 @@ jobs:
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
           APP_SLUG: ${{ steps.app-token.outputs.app-slug }}
-          HEAD_REF: ${{ github.event.pull_request.head.ref }}
-          MERGE_SHA: ${{ github.event.pull_request.merge_commit_sha }}
+          HEAD_REF: ${{ steps.detect.outputs.head_ref }}
         run: |
-          TAG="${HEAD_REF#release/}"
-          if [[ ! "${TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "::error::Invalid release tag derived from branch (${HEAD_REF}): ${TAG}"
+          if [[ ! "${HEAD_REF}" =~ ^release/(v[0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
+            echo "::error::Invalid release branch name: ${HEAD_REF}"
             exit 1
           fi
-
+          TAG="${BASH_REMATCH[1]}"
           EXPECTED_VERSION="${TAG#v}"
+
           CARGO_VERSION="$(python3 -c '
           import pathlib, tomllib
           print(tomllib.loads(pathlib.Path("Cargo.toml").read_text(encoding="utf-8"))["package"]["version"])
@@ -86,20 +107,24 @@ jobs:
             exit 1
           fi
 
-          if git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null; then
-            echo "::notice::Tag ${TAG} already exists; skipping."
-            exit 0
+          if git ls-remote --exit-code --tags origin "refs/tags/${TAG}" >/dev/null 2>&1; then
+            echo "::notice::Tag ${TAG} already exists on origin; skipping."
+          else
+            AHEAD_BY="$(gh api "repos/${GITHUB_REPOSITORY}/compare/main...${GITHUB_SHA}" --jq '.ahead_by')"
+            if [ "${AHEAD_BY}" -ne 0 ]; then
+              echo "::error::Commit (${GITHUB_SHA}) is not on main (ahead_by=${AHEAD_BY})"
+              exit 1
+            fi
+
+            APP_USER_ID="$(gh api "users/${APP_SLUG}%5Bbot%5D" --jq .id)"
+            git config user.name "${APP_SLUG}[bot]"
+            git config user.email "${APP_USER_ID}+${APP_SLUG}[bot]@users.noreply.github.com"
+
+            git tag -a "${TAG}" -m "Release ${TAG}"
+            git push origin "refs/tags/${TAG}"
           fi
 
-          AHEAD_BY="$(gh api "repos/${GITHUB_REPOSITORY}/compare/main...${MERGE_SHA}" --jq '.ahead_by')"
-          if [ "${AHEAD_BY}" -ne 0 ]; then
-            echo "::error::Merged commit (${MERGE_SHA}) is not on main (ahead_by=${AHEAD_BY})"
-            exit 1
+          # Auto-merge 完了後に release/v* ブランチが残っている場合は削除する
+          if git ls-remote --exit-code --heads origin "refs/heads/${HEAD_REF}" >/dev/null 2>&1; then
+            git push origin --delete "${HEAD_REF}" || true
           fi
-
-          APP_USER_ID="$(gh api "users/${APP_SLUG}%5Bbot%5D" --jq .id)"
-          git config user.name "${APP_SLUG}[bot]"
-          git config user.email "${APP_USER_ID}+${APP_SLUG}[bot]@users.noreply.github.com"
-
-          git tag -a "${TAG}" -m "Release ${TAG}"
-          git push origin "refs/tags/${TAG}"

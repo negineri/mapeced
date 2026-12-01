@@ -3,15 +3,13 @@
   "extends": [
     "config:recommended",
     "helpers:pinGitHubActionDigests",
-    ":semanticCommits",
-    ":maintainLockFilesWeekly"
+    ":semanticCommits"
   ],
   "timezone": "Asia/Tokyo",
   "enabledManagers": [
     "cargo",
     "github-actions"
   ],
-  "dependencyDashboard": true,
   "labels": [
     "dependencies"
   ],
@@ -22,9 +20,16 @@
   "automergeType": "pr",
   "prHourlyLimit": 4,
   "prConcurrentLimit": 10,
+  "lockFileMaintenance": {
+    "enabled": true,
+    "schedule": [
+      "* 5-8 * * 1"
+    ]
+  },
   "vulnerabilityAlerts": {
     "enabled": true,
     "labels": [
+      "dependencies",
       "security"
     ],
     "minimumReleaseAge": "0 days"
@@ -60,16 +65,24 @@
       "automerge": true
     },
     {
-      "description": "Cargo 0.x は破壊的変更になり得る minor を除外し patch / digest のみ自動マージ",
+      "description": "Cargo 0.x (0.0.x を除く) は破壊的変更になり得る minor を除外し patch / digest のみ自動マージ",
       "matchManagers": [
         "cargo"
       ],
-      "matchCurrentVersion": "/^0/",
+      "matchCurrentVersion": "/^0\\.[1-9]/",
       "matchUpdateTypes": [
         "patch",
         "digest"
       ],
       "automerge": true
+    },
+    {
+      "description": "Cargo 0.0.x は patch でも破壊的変更になり得るため手動レビューとする",
+      "matchManagers": [
+        "cargo"
+      ],
+      "matchCurrentVersion": "/^0\\.0\\./",
+      "automerge": false
     },
     {
       "description": "週次の Cargo.lock メンテナンス更新を自動マージ",
