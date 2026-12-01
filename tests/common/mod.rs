@@ -56,10 +56,14 @@ pub fn is_root() -> bool {
 ///
 /// 非特権環境で実行された場合はメッセージを表示して関数から即 return する。
 /// `sudo -E cargo test` で実行した場合は何もせず続行する。
+/// 環境変数 `MAPECED_REQUIRE_PRIVILEGED` が設定されている場合（CI）は、スキップせずに失敗させる。
 #[macro_export]
 macro_rules! require_cap_net_admin {
     () => {
         if !common::is_root() {
+            if std::env::var_os("MAPECED_REQUIRE_PRIVILEGED").is_some() {
+                panic!("CAP_NET_ADMIN required but not running as root");
+            }
             eprintln!(
                 "SKIPPED: CAP_NET_ADMIN required — run with: \
                  sudo -E cargo test -- --test-threads=1"

@@ -1,0 +1,93 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  # フォーマット・lint・ドキュメント
+  lint:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --all --check
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo doc --no-deps
+        env:
+          RUSTDOCFLAGS: -D warnings
+
+  # ユニットテストと非特権の統合テスト（特権が必要なテストはスキップされる）
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test
+
+  # CAP_NET_ADMIN が必要な統合テスト（Network Namespace・Netlink・nftables・tc）
+  privileged:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install nftables
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends nftables
+      - name: Load kernel modules
+        run: sudo modprobe ip6_tunnel
+      - name: Build tests
+        run: cargo test --no-run --test netlink --test nftables --test lifecycle
+      - name: Run privileged tests
+        # MAPECED_REQUIRE_PRIVILEGED: 権限不足でスキップせず失敗させる
+        run: |
+          sudo -E env "PATH=$PATH:/usr/sbin:/sbin" \
+            "RUSTUP_HOME=${RUSTUP_HOME:-$HOME/.rustup}" "CARGO_HOME=${CARGO_HOME:-$HOME/.cargo}" \
+            MAPECED_REQUIRE_PRIVILEGED=1 \
+            cargo test --test netlink --test nftables --test lifecycle -- --test-threads=1
+      - name: Restore ownership of build outputs
+        if: always()
+        run: sudo chown -R "$(id -u):$(id -g)" target
+
+  # 疑似 ISP 環境（tools/lab）での E2E テスト
+  lab:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release
+      - name: Start the pseudo ISP
+        working-directory: tools/lab
+        run: ./lab.sh up
+      - name: Test all modes
+        working-directory: tools/lab
+        run: ./lab.sh test-all
+      - name: Show logs
+        if: failure()
+        working-directory: tools/lab
+        run: |
+          ./lab.sh logs ce || true
+          ./lab.sh logs isp || true
+          docker compose exec -T isp nft list table inet br || true
+      - name: Stop the pseudo ISP
+        if: always()
+        working-directory: tools/lab
+        run: ./lab.sh down
