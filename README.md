@@ -15,6 +15,9 @@ mapeced は、ISP が提供する MAP-E サービスに接続するためのデ�
 
 詳細な責務分担は [docs/responsibilities.md](docs/responsibilities.md) を参照してください。
 
+動作確認済みのサービスは v6プラス と v6プラス 固定 IP サービスです。
+日本の主要な IPv4 over IPv6 サービスへの対応状況は [docs/supported-services.md](docs/supported-services.md) を参照してください。
+
 ## 必要条件
 
 - Linux（Netlink / nftables を使用するため必須）
@@ -253,6 +256,7 @@ mapeced が作る nftables のテーブル（`table ip mapeced`）は SNAT・マ
 
 - [RFC 7597](https://www.rfc-editor.org/rfc/rfc7597) — Mapping of Address and Port with Encapsulation (MAP-E)
 - [RFC 7598](https://www.rfc-editor.org/rfc/rfc7598) — DHCPv6 Options for Configuration of Softwire Address and Port-Mapped Clients
+- [docs/supported-services.md](docs/supported-services.md) — 対応サービス・日本の主要な IPv4 over IPv6 サービスへの対応状況
 - [docs/config-format.md](docs/config-format.md) — 設定ファイル仕様
 - [docs/responsibilities.md](docs/responsibilities.md) — 責務定義・外部コンポーネントとの境界
 - [docs/v6plus-spec.md](docs/v6plus-spec.md) — v6プラス技術仕様
