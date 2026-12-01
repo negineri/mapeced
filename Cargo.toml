@@ -18,7 +18,7 @@ Supports v6plus and OCN Virtual Connect static rule tables (690 built-in rules)
 and the v6plus fixed IP service."""
 section = "net"
 priority = "optional"
-depends = "$auto, nftables (>= 0.9.3), iproute2"
+depends = "nftables (>= 0.9.3), iproute2"
 assets = [
     { source = "target/release/mapeced", dest = "usr/sbin/mapeced", mode = "0755" },
     { source = "contrib/config.toml", dest = "etc/mapeced/config.toml", mode = "0644" },
@@ -74,3 +74,7 @@ path = "tests/nftables.rs"
 [[test]]
 name = "lifecycle"
 path = "tests/lifecycle.rs"
+
+[profile.release]
+lto = "thin"
+strip = "symbols"
