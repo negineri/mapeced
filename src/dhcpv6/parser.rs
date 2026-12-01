@@ -8,6 +8,7 @@ const MSG_ADVERTISE: u8 = 2;
 const MSG_REPLY: u8 = 7;
 
 // DHCPv6 option codes
+const OPTION_AFTR_NAME: u16 = 64;
 const OPTION_S46_RULE: u16 = 89;
 const OPTION_S46_BR: u16 = 90;
 const OPTION_S46_PORTPARAMS: u16 = 93;
@@ -82,6 +83,104 @@ pub fn parse_mape_option(payload: &[u8]) -> Result<Option<Vec<MapRule>>, MapEErr
     }
 
     Ok(Some(rules))
+}
+
+/// Parse DHCPv6 payload bytes and extract the AFTR FQDN from `OPTION_AFTR_NAME` (RFC 6334, code 64).
+///
+/// Returns:
+/// - `Ok(None)` if the message type is not Advertise(2) or Reply(7)
+/// - `Ok(None)` if no `OPTION_AFTR_NAME` is present
+/// - `Ok(Some(fqdn))` if an AFTR FQDN was successfully decoded (lowercase, without trailing dot)
+/// - `Err(MapEError::InvalidAftrName)` if the DNS wire-format FQDN is malformed
+pub fn parse_aftr_name_option(payload: &[u8]) -> Result<Option<String>, MapEError> {
+    if payload.len() < 4 {
+        return Ok(None);
+    }
+
+    let msg_type = payload[0];
+    if msg_type != MSG_ADVERTISE && msg_type != MSG_REPLY {
+        return Ok(None);
+    }
+
+    let options = &payload[4..];
+    let Some(aftr_data) = find_option(options, OPTION_AFTR_NAME) else {
+        return Ok(None);
+    };
+
+    decode_dns_wire_fqdn(aftr_data).map(Some)
+}
+
+/// Decode a single uncompressed DNS wire-format FQDN (RFC 1035 Section 3.1 / RFC 6334 Section 3).
+fn decode_dns_wire_fqdn(data: &[u8]) -> Result<String, MapEError> {
+    if data.is_empty() {
+        return Err(MapEError::InvalidAftrName(
+            "OPTION_AFTR_NAME is empty".to_string(),
+        ));
+    }
+    if data.len() > 255 {
+        return Err(MapEError::InvalidAftrName(format!(
+            "OPTION_AFTR_NAME exceeds 255 bytes ({} bytes)",
+            data.len()
+        )));
+    }
+
+    let mut labels: Vec<String> = Vec::new();
+    let mut pos = 0usize;
+    let mut terminated = false;
+
+    while pos < data.len() {
+        let len = data[pos];
+        pos += 1;
+
+        if len == 0 {
+            terminated = true;
+            if pos != data.len() {
+                return Err(MapEError::InvalidAftrName(
+                    "OPTION_AFTR_NAME has trailing bytes after root label".to_string(),
+                ));
+            }
+            break;
+        }
+
+        // RFC 8415 Section 10 / RFC 6334 Section 3: DNS compression pointers are forbidden.
+        if (len & 0xc0) != 0 {
+            return Err(MapEError::InvalidAftrName(format!(
+                "OPTION_AFTR_NAME contains invalid label length / compression pointer: 0x{len:02x}"
+            )));
+        }
+
+        let label_len = len as usize;
+        if pos + label_len > data.len() {
+            return Err(MapEError::InvalidAftrName(
+                "OPTION_AFTR_NAME label is truncated".to_string(),
+            ));
+        }
+
+        let label_bytes = &data[pos..pos + label_len];
+        pos += label_len;
+
+        let label = std::str::from_utf8(label_bytes).map_err(|_| {
+            MapEError::InvalidAftrName("OPTION_AFTR_NAME contains non-UTF-8 bytes".to_string())
+        })?;
+        labels.push(label.to_ascii_lowercase());
+    }
+
+    if !terminated {
+        return Err(MapEError::InvalidAftrName(
+            "OPTION_AFTR_NAME missing terminating root label (0x00)".to_string(),
+        ));
+    }
+    if labels.is_empty() {
+        return Err(MapEError::InvalidAftrName(
+            "OPTION_AFTR_NAME contains only root label".to_string(),
+        ));
+    }
+
+    let fqdn = labels.join(".");
+    crate::config::validate_fqdn(&fqdn, "OPTION_AFTR_NAME")
+        .map_err(|e| MapEError::InvalidAftrName(e.to_string()))?;
+
+    Ok(fqdn)
 }
 
 /// Search for an option with the given code in the options slice.
@@ -517,5 +616,85 @@ mod tests {
         packet.extend_from_slice(&[0x00, 0x5a, 0x00, 0x10]);
         packet.extend_from_slice(br_data);
         assert_eq!(parse_mape_option(&packet).unwrap(), None);
+    }
+
+    // --- OPTION_AFTR_NAME (RFC 6334) テスト ---
+
+    fn build_aftr_packet(msg_type: u8, option_data: &[u8]) -> Vec<u8> {
+        let mut packet = vec![msg_type, 0xaa, 0xbb, 0xcc];
+        packet.extend_from_slice(&OPTION_AFTR_NAME.to_be_bytes());
+        packet.extend_from_slice(&(option_data.len() as u16).to_be_bytes());
+        packet.extend_from_slice(option_data);
+        packet
+    }
+
+    #[test]
+    fn test_parse_aftr_name_valid_reply_and_advertise() {
+        // "gw.transix.jp" in DNS wire format: \x02gw\x07transix\x02jp\x00
+        let wire = b"\x02GW\x07Transix\x02JP\x00";
+        let reply = build_aftr_packet(MSG_REPLY, wire);
+        assert_eq!(
+            parse_aftr_name_option(&reply).unwrap(),
+            Some("gw.transix.jp".to_string())
+        );
+
+        let advertise = build_aftr_packet(MSG_ADVERTISE, wire);
+        assert_eq!(
+            parse_aftr_name_option(&advertise).unwrap(),
+            Some("gw.transix.jp".to_string())
+        );
+
+        // Solicit (1) is ignored
+        let solicit = build_aftr_packet(1, wire);
+        assert_eq!(parse_aftr_name_option(&solicit).unwrap(), None);
+    }
+
+    #[test]
+    fn test_parse_aftr_name_absent_returns_none() {
+        let packet = &[MSG_REPLY, 0x11, 0x22, 0x33];
+        assert_eq!(parse_aftr_name_option(packet).unwrap(), None);
+        assert_eq!(parse_aftr_name_option(VALID_REPLY).unwrap(), None);
+    }
+
+    #[test]
+    fn test_parse_aftr_name_rejects_malformed() {
+        // Empty option
+        assert!(matches!(
+            parse_aftr_name_option(&build_aftr_packet(MSG_REPLY, b"")),
+            Err(MapEError::InvalidAftrName(_))
+        ));
+        // Root label only
+        assert!(matches!(
+            parse_aftr_name_option(&build_aftr_packet(MSG_REPLY, b"\x00")),
+            Err(MapEError::InvalidAftrName(_))
+        ));
+        // Missing root terminator
+        assert!(matches!(
+            parse_aftr_name_option(&build_aftr_packet(MSG_REPLY, b"\x02gw\x02jp")),
+            Err(MapEError::InvalidAftrName(_))
+        ));
+        // Truncated label
+        assert!(matches!(
+            parse_aftr_name_option(&build_aftr_packet(MSG_REPLY, b"\x07trans")),
+            Err(MapEError::InvalidAftrName(_))
+        ));
+        // Compression pointer (0xc0 0x0c)
+        assert!(matches!(
+            parse_aftr_name_option(&build_aftr_packet(MSG_REPLY, b"\x02gw\xc0\x0c")),
+            Err(MapEError::InvalidAftrName(_))
+        ));
+        // Trailing bytes after root label (multiple FQDNs not allowed)
+        assert!(matches!(
+            parse_aftr_name_option(&build_aftr_packet(
+                MSG_REPLY,
+                b"\x02gw\x02jp\x00\x02gw\x02jp\x00"
+            )),
+            Err(MapEError::InvalidAftrName(_))
+        ));
+        // Invalid hostname characters
+        assert!(matches!(
+            parse_aftr_name_option(&build_aftr_packet(MSG_REPLY, b"\x04-bad\x02jp\x00")),
+            Err(MapEError::InvalidAftrName(_))
+        ));
     }
 }

@@ -238,7 +238,9 @@ async fn create_tunnel_down_and_configure(
     .await?;
 
     let res = async {
-        addr::add_ipv6_addr(rtnetlink, wan_ifindex, params.ce_ipv6_addr).await?;
+        if params.manage_wan_ipv6 {
+            addr::add_ipv6_addr(rtnetlink, wan_ifindex, params.ce_ipv6_addr).await?;
+        }
         if let Some(ipv4_addr) = params.ipv4_addr {
             addr::add_ipv4_addr(rtnetlink, tunnel_ifindex, ipv4_addr).await?;
         }
@@ -280,10 +282,12 @@ async fn teardown_single_tunnel(
             addr::del_ipv4_addr(rtnetlink, tunnel_ifindex, ipv4_addr).await,
         );
     }
-    record(
-        "addr::del_ipv6_addr",
-        addr::del_ipv6_addr(rtnetlink, wan_ifindex, params.ce_ipv6_addr).await,
-    );
+    if params.manage_wan_ipv6 {
+        record(
+            "addr::del_ipv6_addr",
+            addr::del_ipv6_addr(rtnetlink, wan_ifindex, params.ce_ipv6_addr).await,
+        );
+    }
     record(
         "tunnel::delete_tunnel",
         tunnel::delete_tunnel(rtnetlink, tunnel_iface).await,
@@ -382,7 +386,10 @@ impl ParamsDiff {
 
 /// 旧パラメータと新パラメータを比較して差分を返す
 pub fn params_diff(old: &MapeParams, new: &MapeParams) -> ParamsDiff {
-    if old.ce_ipv6_addr != new.ce_ipv6_addr || old.ipv4_addr != new.ipv4_addr {
+    if old.ce_ipv6_addr != new.ce_ipv6_addr
+        || old.ipv4_addr != new.ipv4_addr
+        || old.manage_wan_ipv6 != new.manage_wan_ipv6
+    {
         return ParamsDiff {
             recreate_all: true,
             ..Default::default()
@@ -420,6 +427,7 @@ mod tests {
             psid: 5,
             port_start: 32784,
             port_end: 33023,
+            manage_wan_ipv6: true,
         }
     }
 

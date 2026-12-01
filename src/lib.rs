@@ -2,6 +2,7 @@ pub mod config;
 #[cfg(target_os = "linux")]
 pub mod daemon;
 pub mod dhcpv6;
+pub mod dslite;
 pub mod error;
 pub mod map;
 #[cfg(target_os = "linux")]

@@ -25,6 +25,14 @@ pub enum MapEError {
     #[error("invalid MAP rule: {0}")]
     InvalidMapRule(String),
 
+    /// DHCPv6 の OPTION_AFTR_NAME（RFC 6334）が不正
+    #[error("invalid AFTR name: {0}")]
+    InvalidAftrName(String),
+
+    /// AFTR FQDN の名前解決失敗
+    #[error("AFTR resolution error: {0}")]
+    AftrResolutionError(String),
+
     #[error("interface {name} not found: {reason}")]
     InterfaceNotFound { name: String, reason: String },
 

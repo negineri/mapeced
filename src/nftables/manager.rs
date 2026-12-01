@@ -673,6 +673,7 @@ mod tests {
             psid,
             port_start,
             port_end,
+            manage_wan_ipv6: true,
         }
     }
 
@@ -686,6 +687,7 @@ mod tests {
             psid: 5,
             port_start: 1280,
             port_end: 1535,
+            manage_wan_ipv6: true,
         }
     }
 
@@ -752,6 +754,29 @@ mod tests {
             assert!(generate_ruleset(&params, "fixip0").is_empty());
             assert!(generate_tc_commands(&params, "fixip0").is_empty());
         }
+    }
+
+    #[test]
+    fn test_generate_ruleset_dslite_has_no_port_range_or_mark_chain() {
+        let params = MapeParams::dslite(
+            "2404:8e00:1234:5600::100".parse().unwrap(),
+            "2404:8e00::feed:100".parse().unwrap(),
+            Ipv4Addr::new(192, 0, 0, 2),
+        );
+        let ruleset = generate_ruleset(&params, "dslite0");
+        assert!(
+            ruleset.contains("chain mapeced-clamp"),
+            "DS-Lite should generate MSS clamp chain:\n{ruleset}"
+        );
+        assert!(
+            ruleset.contains("snat to 192.0.0.2\n"),
+            "DS-Lite SNAT should use B4 address without port range:\n{ruleset}"
+        );
+        assert!(
+            !ruleset.contains("mapeced-mark"),
+            "DS-Lite should not generate mapeced-mark chain:\n{ruleset}"
+        );
+        assert!(generate_tc_commands(&params, "dslite0").is_empty());
     }
 
     #[test]
@@ -1255,6 +1280,7 @@ mod tests {
                 psid,
                 port_start: 0,
                 port_end: 0,
+                manage_wan_ipv6: true,
             };
             let l = PortLayout::new(&params);
             for r in 1u16..(1u16 << a) {

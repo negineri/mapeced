@@ -42,6 +42,7 @@ fn test_config() -> Config {
             p_exclude_max: 1023,
         }),
         fixed_ip: vec![],
+        dslite: None,
     }
 }
 
@@ -400,6 +401,7 @@ async fn lc_07_multi_tunnel_mape_and_fixed_ip() {
             br_addr: fixed.br_ipv6_addr,
             interface_id: "::12:3456:789a:bc00".parse().unwrap(),
         }],
+        dslite: None,
     };
     cleanup(&mut state, &handle).await.expect("cleanup failed");
     assert_tunnel_cleaned(&handle, TNL_NAME, &mape).await;
@@ -409,4 +411,48 @@ async fn lc_07_multi_tunnel_mape_and_fixed_ip() {
     startup_cleanup(&multi_cfg, &handle)
         .await
         .expect("startup_cleanup failed");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn lc_08_reconcile_dslite_preserves_wan_ipv6() {
+    require_cap_net_admin!();
+    let _ns = TestNetns::new().expect("TestNetns::new failed");
+    let (handle, conn) = _ns.rtnetlink_handle().expect("rtnetlink_handle failed");
+    tokio::spawn(conn);
+
+    let wan_ipv6: Ipv6Addr = "2404:8e00:1234:5600::100".parse().unwrap();
+    let aftr1: Ipv6Addr = "2404:8e00::feed:100".parse().unwrap();
+    let aftr2: Ipv6Addr = "2404:8e00::feed:200".parse().unwrap();
+    let b4_ipv4 = Ipv4Addr::new(192, 0, 0, 2);
+
+    handle
+        .address()
+        .add(LO_IFINDEX, std::net::IpAddr::V6(wan_ipv6), 64)
+        .execute()
+        .await
+        .expect("add pre-existing WAN IPv6 failed");
+
+    let mut state = empty_state();
+    let params1 = MapeParams::dslite(wan_ipv6, aftr1, b4_ipv4);
+
+    reconcile(&mut state, vec![desired(TNL_NAME, params1)], &handle)
+        .await
+        .expect("DS-Lite reconcile failed");
+    let idx1 = state.applied[TNL_NAME].tunnel_ifindex;
+    assert!(link_exists(&handle, TNL_NAME).await);
+    assert!(link_is_up(&handle, TNL_NAME).await);
+    assert!(ipv4_addr_exists(&handle, idx1, b4_ipv4).await);
+    assert!(!default_route_exists(&handle, idx1).await);
+
+    // AFTR 更新は in-place（ifindex 不変）
+    let params2 = MapeParams::dslite(wan_ipv6, aftr2, b4_ipv4);
+    reconcile(&mut state, vec![desired(TNL_NAME, params2)], &handle)
+        .await
+        .expect("DS-Lite AFTR update failed");
+    assert_eq!(state.applied[TNL_NAME].tunnel_ifindex, idx1);
+
+    // cleanup でトンネルは消えるが既存 WAN IPv6 は削除されない
+    cleanup(&mut state, &handle).await.expect("cleanup failed");
+    assert!(!link_exists(&handle, TNL_NAME).await);
+    assert!(ipv6_addr_exists(&handle, LO_IFINDEX, wan_ipv6).await);
 }
