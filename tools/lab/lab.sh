@@ -419,7 +419,7 @@ cmd_test_ra() {
 #      勝手に UP にせず、ConfigureWithoutCarrier 無効により default route も追加されないこと
 #   2. mape0 を UP にした（キャリア確立）後に default route が追加されること
 cmd_test_ordering() {
-    trap 'ce ip link del mape0 2>/dev/null || true' EXIT
+    trap 'ce ip link del mape0 2>/dev/null || true; ce systemctl start mapeced 2>/dev/null || true' EXIT
     log "[ordering] verifying networkd waits for mape0 UP before adding default route"
     ce systemctl stop mapeced
     ce ip link del mape0 2>/dev/null || true
@@ -443,6 +443,7 @@ cmd_test_ordering() {
     log "[ordering] default route added after mape0 UP: ok"
 
     ce ip link del mape0
+    ce systemctl start mapeced
     trap - EXIT
 }
 
