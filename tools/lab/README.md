@@ -10,6 +10,8 @@ isp はプロファイル（`isp/profile.sh`）を切り替えて、複数の VN
 | `fixed` | v6プラス 固定 IP サービス | `v6plus` | IPIP（固定 IPv4） |
 | `dhcp` | DHCPv6 で MAP ルールを配る ISP | `v6plus` | MAP-E（RFC 7598） |
 | `ocn` | OCN バーチャルコネクト | `ocn` | MAP-E（組み込みの静的ルール、PSID offset 6） |
+| `ra` | v6プラス（RA /64 環境・DHCPv6-PD なし） | `ra-multi` | MAP-E（RA 複数プレフィックス環境での `auto` フォールバック） |
+| `ra-fixed` | v6プラス 固定 IP（RA /64 環境・DHCPv6-PD なし） | `ra-multi` | IPIP（`prefix_source = "ra"` + `prefix_filter` による選定） |
 
 ```
  ce                          isp                                      inet
@@ -42,11 +44,12 @@ cd tools/lab
 | コマンド | 内容 |
 |---|---|
 | `./lab.sh up` | イメージをビルドして起動し、veth で配線する。mapeced を v6plus モードで起動する |
-| `./lab.sh mode <v6plus\|fixed\|dhcp\|ocn>` | mapeced の設定を切り替えて再起動する。isp のプロファイルが変わる場合は切り替え、CE に新しい委任プレフィックスを受け取らせる |
+| `./lab.sh mode <v6plus\|fixed\|dhcp\|ocn\|ra\|ra-fixed>` | mapeced の設定を切り替えて再起動する。isp のプロファイルが変わる場合は切り替え、CE に新しいプレフィックス（DHCPv6-PD または RA）を受け取らせる |
 | `./lab.sh test` | 現在のモードを検査する |
 | `./lab.sh test-dhcp` | DHCPv6 で MAP ルールを受け取るモード（dhcp）を検査する（下記） |
+| `./lab.sh test-ra` | RA のみ（DHCPv6-PD なし）環境での MAP-E・固定 IP・LAN `/64` 経路共存を検査する（下記） |
 | `./lab.sh test-icmp` | ICMP Time Exceeded の埋め込みポートが変換されることを検査する（下記） |
-| `./lab.sh test-all` | すべてのモードを検査する（v6plus と ocn は ICMP を含む） |
+| `./lab.sh test-all` | すべてのモードを検査する（v6plus・ocn・ra は ICMP を含む） |
 | `./lab.sh logs [ce\|isp\|inet]` | ログを表示する（ce は mapeced と networkd の journal） |
 | `./lab.sh shell <ce\|isp\|inet>` | コンテナに入る |
 | `./lab.sh down` | 停止して削除する |
@@ -86,9 +89,17 @@ isp の Kea が `OPTION_S46_CONT_MAPE`（`lab.env` の `MAPE_RULE` / `MAPE_PORTP
 2. networkd の Renew（Kea の T1 を 20 秒にしてある）に対する Reply で、委任プレフィックスは変わらないまま MAP ルールが届き、それを受け取って適用し、上記 1〜4 の検査に通ること
 3. 受け取ったルールが `/var/lib/mapeced/rules.cache` に保存され、再起動後はキャッシュから適用されること
 
+### RA のみ（DHCPv6-PD なし）環境
+
+`./lab.sh test-ra` は、ひかり電話なし（ONU 直結）などの RA `/64` 環境を再現して次を確認する。
+
+1. `ra` モード（`ra-multi` プロファイル）: Kea の PD プールを空にし、`radvd` で v6プラスの `/64` に加えて非マッチのグローバル `/64`（NGN 閉域網を模擬）と ULA `/64` を同時広告する。`prefix_source = "auto"`（既定）で RA にフォールバックし、ULA と非マッチプレフィックスを除外して MAP-E 通信および ICMP 変換が通ること
+2. `ra-fixed` モード（`ra-multi` プロファイル）: 同一の複数プレフィックス環境で `prefix_source = "ra"` と `prefix_filter` により非マッチのグローバル `/64` を除外し、固定 IP サービスが動作すること
+3. `UseOnLinkPrefix=no` + LAN `/64` 経路共存: WAN の drop-in に `UseOnLinkPrefix=no` を設定し、ダミーの `lan0` へ同一 `/64` 経路（metric 100）を向けた状態で MAP-E 通信が通ること、CE IPv6 `/128` が `local` テーブル優先で解決されること、`mapeced` 停止時に WAN の SLAAC `/64` アドレスが削除されないこと
+
 ### ICMP Time Exceeded
 
-`./lab.sh test-icmp`（MAP-E のモード: v6plus・dhcp・ocn）は、ICMP エラーに埋め込まれたポートの変換を検査する。
+`./lab.sh test-icmp`（MAP-E のモード: v6plus・dhcp・ocn・ra）は、ICMP エラーに埋め込まれたポートの変換を検査する。
 
 1. CE の nftables で inet 宛て UDP（ポート 33434）の TTL を 1 にして送り、isp に Time Exceeded を返させる
 2. CE の tc がこの ICMP に mark 0x89 を付け、埋め込まれた送信元ポートを S 空間から C 空間へ戻していれば、conntrack は送った UDP の related と判定する

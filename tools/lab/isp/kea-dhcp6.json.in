@@ -6,21 +6,7 @@
     "rebind-timer": 40,
     "preferred-lifetime": 12600,
     "valid-lifetime": 14400,
-    "subnet6": [
-      {
-        "id": 1,
-        "subnet": "2001:db8:ffff:1::/64",
-        "interface": "wan0",
-        "option-data": [ ${KEA_OPTION_DATA} ],
-        "pd-pools": [
-          {
-            "prefix": "${KEA_PD_PREFIX}",
-            "prefix-len": ${KEA_PD_LEN},
-            "delegated-len": ${KEA_PD_LEN}
-          }
-        ]
-      }
-    ],
+    "subnet6": [ ${KEA_SUBNET6} ],
     "loggers": [
       { "name": "kea-dhcp6", "output-options": [ { "output": "stdout" } ], "severity": "INFO" }
     ]

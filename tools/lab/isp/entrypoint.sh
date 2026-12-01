@@ -28,15 +28,15 @@ wait_linklocal wan0
 # inet 側 IPv4 リンク
 ip addr add "${CORE_ISP}/24" dev core0
 
-# BR・委任プレフィックスの経路・検査ルール・Kea の設定（lab.sh mode で切り替える）
+# BR・委任プレフィックスの経路・検査ルール・radvd / Kea の設定（lab.sh mode で切り替える）
 /etc/lab/profile.sh "${ISP_PROFILE:-v6plus}"
 
-# RA と DHCPv6-PD（Kea の設定は profile.sh が書き出す）
-envsubst < /etc/lab/radvd.conf.in > /run/radvd.conf
 mkdir -p /run/kea /var/lib/kea /var/run/radvd
 
 log "starting radvd and kea-dhcp6"
 radvd -n -C /run/radvd.conf -m stderr &
+echo $! > /run/radvd.pid
 kea-dhcp6 -c /run/kea-dhcp6.json &
+echo $! > /run/kea-dhcp6.pid
 
 wait -n

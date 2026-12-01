@@ -1,12 +1,107 @@
 use serde::Deserialize;
+use std::fmt;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
+use std::str::FromStr;
 
 use crate::error::MapEError;
 use crate::map::static_rules::CeCalcMethod;
+use crate::prefix_watcher::mask_ipv6_prefix;
 
 fn default_p_exclude_max() -> u16 {
     1023
+}
+
+/// WAN インターフェースから IPv6 プレフィックスを取得する方式。
+#[derive(Debug, Default, Deserialize, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PrefixSource {
+    /// DHCPv6-PD（IA_PD）を優先し、取得できない場合は RA（NDisc）へフォールバックする（デフォルト）
+    #[default]
+    Auto,
+    /// DHCPv6-PD（IA_PD）のみ使用する
+    Dhcpv6Pd,
+    /// RA（Router Advertisement / NDisc）のみ使用する
+    Ra,
+}
+
+/// WAN IPv6 プレフィックスの絞り込み用 CIDR（例: `"240b:250::/31"`）。
+///
+/// 複数のグローバルプレフィックスが広告される環境（NGN 閉域網プレフィックス混在等）で、
+/// 固定 IP モードや特定 VNE 向けに対象プレフィックスを限定するために使用する。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Ipv6PrefixFilter {
+    pub addr: Ipv6Addr,
+    pub len: u8,
+}
+
+impl Ipv6PrefixFilter {
+    /// 指定されたプレフィックス `(addr, len)` がこのフィルタの範囲に含まれるか判定する。
+    pub fn matches(&self, addr: Ipv6Addr, len: u8) -> bool {
+        len >= self.len && mask_ipv6_prefix(addr, self.len) == self.addr
+    }
+
+    fn validate(&self) -> Result<(), MapEError> {
+        if self.len == 0 || self.len > 64 {
+            return Err(MapEError::InvalidConfig(format!(
+                "prefix_filter prefix length must be between 1 and 64, got /{}",
+                self.len
+            )));
+        }
+        let masked = mask_ipv6_prefix(self.addr, self.len);
+        if self.addr != masked {
+            return Err(MapEError::InvalidConfig(format!(
+                "prefix_filter has non-zero host bits: {}/{} (did you mean {masked}/{}?)",
+                self.addr, self.len, self.len
+            )));
+        }
+        if self.addr.is_unspecified()
+            || self.addr.is_loopback()
+            || self.addr.is_multicast()
+            || self.addr.is_unicast_link_local()
+            || self.addr.is_unique_local()
+            || (self.addr.segments()[0] & 0xffc0) == 0xfec0
+            || self.addr.to_ipv4_mapped().is_some()
+        {
+            return Err(MapEError::InvalidConfig(format!(
+                "prefix_filter must be a global unicast prefix, got {self}"
+            )));
+        }
+        Ok(())
+    }
+}
+
+impl fmt::Display for Ipv6PrefixFilter {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}/{}", self.addr, self.len)
+    }
+}
+
+impl FromStr for Ipv6PrefixFilter {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let (addr_str, len_str) = s
+            .split_once('/')
+            .ok_or_else(|| format!("invalid IPv6 CIDR '{s}': expected '<addr>/<len>'"))?;
+        let addr: Ipv6Addr = addr_str
+            .parse()
+            .map_err(|e| format!("invalid IPv6 address in prefix_filter '{s}': {e}"))?;
+        let len: u8 = len_str
+            .parse()
+            .map_err(|e| format!("invalid prefix length in prefix_filter '{s}': {e}"))?;
+        Ok(Self { addr, len })
+    }
+}
+
+impl<'de> Deserialize<'de> for Ipv6PrefixFilter {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        raw.parse().map_err(serde::de::Error::custom)
+    }
 }
 
 /// v6プラス 固定 IP サービスの設定。
@@ -81,6 +176,13 @@ pub struct Config {
     pub ce_calc: CeCalcMethod,
     #[serde(default = "default_p_exclude_max")]
     pub p_exclude_max: u16,
+    /// WAN インターフェースからの IPv6 プレフィックス取得方式。デフォルトは `auto`。
+    #[serde(default)]
+    pub prefix_source: PrefixSource,
+    /// 監視対象プレフィックスの絞り込み CIDR（例: `"240b:250::/31"`）。
+    /// 複数のグローバルプレフィックスが広告される環境（特に固定 IP モード）で使用する。
+    #[serde(default)]
+    pub prefix_filter: Option<Ipv6PrefixFilter>,
     /// v6プラス 固定 IP サービスを使う場合に指定する（MAP-E は無効になる）。
     #[serde(default)]
     pub fixed_ip: Option<FixedIpConfig>,
@@ -148,6 +250,10 @@ impl Config {
             return Err(MapEError::InvalidConfig(
                 "upstream_interface and tunnel_interface must be different".to_string(),
             ));
+        }
+
+        if let Some(ref filter) = self.prefix_filter {
+            filter.validate()?;
         }
 
         if let Some(ref fixed) = self.fixed_ip {
@@ -224,6 +330,85 @@ mod tests {
         assert!(!cfg.static_rule);
         assert_eq!(cfg.ce_calc, CeCalcMethod::Rfc7597);
         assert_eq!(cfg.p_exclude_max, 1023);
+        assert_eq!(cfg.prefix_source, PrefixSource::Auto);
+        assert_eq!(cfg.prefix_filter, None);
+    }
+
+    #[test]
+    fn test_prefix_filter_valid() {
+        let cfg = parse(
+            r#"
+            upstream_interface = "eth0"
+            tunnel_interface = "ip6tnl0"
+            prefix_filter = "240b:250::/31"
+            "#,
+        )
+        .unwrap();
+        let filter = cfg.prefix_filter.unwrap();
+        assert_eq!(filter.addr, "240b:250::".parse::<Ipv6Addr>().unwrap());
+        assert_eq!(filter.len, 31);
+        assert!(filter.matches("240b:250:1234:5600::".parse().unwrap(), 64));
+        assert!(filter.matches("240b:250:1234:5600::".parse().unwrap(), 56));
+        assert!(!filter.matches("2408:1234:5678:9abc::".parse().unwrap(), 64));
+        assert!(!filter.matches("240b:250::".parse().unwrap(), 30));
+    }
+
+    #[test]
+    fn test_prefix_filter_invalid() {
+        for bad in [
+            "240b:250::",
+            "240b:250::/0",
+            "240b:250::/65",
+            "240b:251::/31",
+            "fe80::/10",
+            "fc00::/7",
+            "fec0::/10",
+            "ff00::/8",
+            "not-an-addr/64",
+        ] {
+            let result = parse(&format!(
+                r#"
+                upstream_interface = "eth0"
+                tunnel_interface = "ip6tnl0"
+                prefix_filter = "{bad}"
+                "#
+            ));
+            assert!(
+                matches!(result, Err(MapEError::InvalidConfig(_))),
+                "expected error for prefix_filter={bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_prefix_source_values() {
+        for (raw, expected) in [
+            ("auto", PrefixSource::Auto),
+            ("dhcpv6_pd", PrefixSource::Dhcpv6Pd),
+            ("ra", PrefixSource::Ra),
+        ] {
+            let cfg = parse(&format!(
+                r#"
+                upstream_interface = "eth0"
+                tunnel_interface = "ip6tnl0"
+                prefix_source = "{raw}"
+                "#
+            ))
+            .unwrap();
+            assert_eq!(cfg.prefix_source, expected);
+        }
+    }
+
+    #[test]
+    fn test_prefix_source_invalid() {
+        let result = parse(
+            r#"
+            upstream_interface = "eth0"
+            tunnel_interface = "ip6tnl0"
+            prefix_source = "slaac"
+            "#,
+        );
+        assert!(matches!(result, Err(MapEError::InvalidConfig(_))));
     }
 
     #[test]

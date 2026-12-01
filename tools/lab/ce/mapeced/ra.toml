@@ -1,0 +1,8 @@
+# lab-mode: ra
+# RA（SLAAC /64）環境での v6プラス MAP-E（デフォルト prefix_source = "auto" のフォールバックを検証）
+upstream_interface = "eth0"
+tunnel_interface   = "mape0"
+static_rule        = true
+ce_calc            = "draft"
+tunnel_mtu         = 1460
+p_exclude_max      = 4095
