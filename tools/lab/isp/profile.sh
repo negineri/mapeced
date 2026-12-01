@@ -158,7 +158,17 @@ envsubst < /etc/lab/kea-dhcp6.json.in > /run/kea-dhcp6.json
 echo "$profile" > /run/lab-profile
 
 # 起動済みの radvd / Kea には設定を読み直させる（起動前なら entrypoint.sh が起動する）
-if pkill -HUP -x radvd 2>/dev/null || pkill -HUP -x kea-dhcp6 2>/dev/null; then
+# radvd は privsep 子プロセスを持つため、pkill ではなく親 PID にのみ SIGHUP を送る。
+reloaded=0
+if [ -f /run/radvd.pid ] && kill -0 "$(cat /run/radvd.pid)" 2>/dev/null; then
+    kill -HUP "$(cat /run/radvd.pid)"
+    reloaded=1
+fi
+if [ -f /run/kea-dhcp6.pid ] && kill -0 "$(cat /run/kea-dhcp6.pid)" 2>/dev/null; then
+    kill -HUP "$(cat /run/kea-dhcp6.pid)"
+    reloaded=1
+fi
+if [ "$reloaded" -eq 1 ]; then
     # SIGHUP の非同期リロード完了前に CE が RS / Solicit を送る競合を避ける
     sleep 0.5
 fi

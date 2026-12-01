@@ -35,6 +35,8 @@ mkdir -p /run/kea /var/lib/kea /var/run/radvd
 
 log "starting radvd and kea-dhcp6"
 radvd -n -C /run/radvd.conf -m stderr &
+echo $! > /run/radvd.pid
 kea-dhcp6 -c /run/kea-dhcp6.json &
+echo $! > /run/kea-dhcp6.pid
 
 wait -n
