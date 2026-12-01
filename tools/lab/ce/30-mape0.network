@@ -1,15 +1,17 @@
 # mapeced が作成するトンネルインターフェースの経路管理（systemd-networkd 委譲）
-# mapeced が付与した IPv4 /32 アドレスを消さないよう KeepConfiguration=yes を指定する
+# - mapeced が付与した IPv4 /32 アドレスを消さないよう KeepConfiguration=yes を指定する
+# - UP/DOWN は mapeced（nftables/tc 適用後に UP）に任せるため ActivationPolicy=manual を指定し、
+#   ConfigureWithoutCarrier は無効（既定）のままにして UP 後にルートを設定させる
 [Match]
 Name=mape0
 
 [Network]
 KeepConfiguration=yes
 LinkLocalAddressing=no
-ConfigureWithoutCarrier=yes
 
 [Route]
 Destination=0.0.0.0/0
 
 [Link]
+ActivationPolicy=manual
 RequiredForOnline=no

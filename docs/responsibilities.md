@@ -16,7 +16,7 @@
 | ---------------------------------------------- | --------------------------------------- |
 | WAN インターフェースの有効化・リンク管理       | `systemd.network` で設定                |
 | WAN 側 IPv6 アドレス・RA / DHCPv6-PD の取得    | DHCPv6 IA_PD（`/56` 等）および RA（`/64`） |
-| **トンネルの経路管理（デフォルトルート・経路表・VRF・`[RoutingPolicyRule]`）** | トンネル用 `.network` に `KeepConfiguration=yes` と `[Route]` を設定 |
+| **トンネルの経路管理（デフォルトルート・経路表・VRF・`[RoutingPolicyRule]`）** | トンネル用 `.network` に `KeepConfiguration=yes`・`[Link] ActivationPolicy=manual` と `[Route]` を設定 |
 | LAN インターフェースの IPv6 アドレス設定       | PD 環境は `systemd-networkd`、RA `/64` 環境は `odhcpd` リレーや `radvd` + `ndppd` 等の外部コンポーネントが担う |
 | LAN 側 DHCPv4 / DHCPv6 サーバー                | `systemd-networkd` + `systemd-resolved` |
 | DNS リゾルバ設定                               | `resolved` が担う                       |
@@ -65,7 +65,7 @@ WAN で取得した有効な IPv6 プレフィックス候補（DHCPv6-PD また
 - トンネルのリモートエンドポイントとして BR（Border Relay）の IPv6 アドレスを設定する
 - Tunnel Encapsulation Limit オプションは付けない（v6プラスの BR はこれが付いたパケットを破棄する）
 - CE の IPv4 アドレス（/32）をトンネルインターフェースに付与する
-- nftables・tc の適用完了後にトンネルを **UP** にする（`systemd-networkd` がトンネルの UP を契機にルートを設定した瞬間から SNAT・ポート変換が有効であることを保証するため）
+- nftables・tc の適用完了後にトンネルを **UP** にする（`systemd-networkd` 側で `[Link] ActivationPolicy=manual` を指定し `ConfigureWithoutCarrier` を無効（既定）にしておく前提で、トンネルの UP によりキャリアが確立しルートが設定された瞬間から SNAT・ポート変換が有効であることを保証するため）
 - BR アドレスだけが変わった場合はトンネルのリモートエンドポイントのみ更新する
 - 終了時・プレフィックス消失時にトンネルインターフェースを削除する（`RTM_DELLINK` によりカーネルが該当インターフェースのルートを全経路表から自動削除する）
 

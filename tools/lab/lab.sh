@@ -414,7 +414,40 @@ cmd_test_ra() {
     log "[ra] ALL RA CHECKS PASS"
 }
 
+# systemd-networkd の経路設定順序の検査
+#   1. mape0 を DOWN 状態で作成したとき、ActivationPolicy=manual により networkd が
+#      勝手に UP にせず、ConfigureWithoutCarrier 無効により default route も追加されないこと
+#   2. mape0 を UP にした（キャリア確立）後に default route が追加されること
+cmd_test_ordering() {
+    trap 'ce ip link del mape0 2>/dev/null || true' EXIT
+    log "[ordering] verifying networkd waits for mape0 UP before adding default route"
+    ce systemctl stop mapeced
+    ce ip link del mape0 2>/dev/null || true
+    ce ip link add mape0 type ip6tnl mode ipip6 \
+        local "$EXPECTED_MAPE_CE_IPV6" remote "$BR_MAPE" dev eth0
+    wait_for "networkd to match 30-mape0.network on mape0" 15 \
+        sh -c "${COMPOSE[*]} exec -T ce networkctl status mape0 | grep -q '30-mape0.network'"
+    sleep 1
+
+    if ce ip link show dev mape0 | head -n 1 | grep -qE '<([^>]*,)?UP(,[^>]*)?>'; then
+        fail "[ordering] systemd-networkd brought mape0 UP despite ActivationPolicy=manual"
+    fi
+    if ce ip -4 route show default dev mape0 | grep -q .; then
+        fail "[ordering] default route was added while mape0 was DOWN"
+    fi
+    log "[ordering] mape0 stayed DOWN without default route: ok"
+
+    ce ip link set mape0 up
+    wait_for "default route via mape0 after UP" 15 \
+        sh -c "${COMPOSE[*]} exec -T ce ip -4 route show default dev mape0 | grep -q ."
+    log "[ordering] default route added after mape0 UP: ok"
+
+    ce ip link del mape0
+    trap - EXIT
+}
+
 cmd_test_all() {
+    cmd_test_ordering
     set_mode v6plus
     cmd_test
     cmd_test_icmp
@@ -446,6 +479,7 @@ case "${1:-}" in
     test-dhcp) cmd_test_dhcp ;;
     test-ra) cmd_test_ra ;;
     test-icmp) cmd_test_icmp ;;
+    test-ordering) cmd_test_ordering ;;
     test-all) cmd_test_all ;;
     logs) cmd_logs "${2:-}" ;;
     shell) "${COMPOSE[@]}" exec "${2:?service required}" bash ;;

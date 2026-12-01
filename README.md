@@ -131,7 +131,7 @@ mapeced 自体は [docs/responsibilities.md](docs/responsibilities.md) のとお
 ### トンネル側の systemd-networkd 設定（経路管理）
 
 mapeced はルーティングテーブルに一切関与しないため、トンネルインターフェース（例: `mape0`）のデフォルトルートは `systemd-networkd` 側で設定する。
-mapeced が付与した IPv4 `/32` アドレスを `systemd-networkd` が消さないよう、`KeepConfiguration=yes` を必ず指定すること。
+mapeced が付与した IPv4 `/32` アドレスを `systemd-networkd` が消さないよう `KeepConfiguration=yes` を指定し、さらに mapeced が nftables・tc 適用後にトンネルを UP にしてからルートが追加されるよう `[Link]` に `ActivationPolicy=manual` を指定する（`ConfigureWithoutCarrier=yes` は付けない）。
 
 `/etc/systemd/network/30-mape0.network`:
 
@@ -142,12 +142,12 @@ Name=mape0
 [Network]
 KeepConfiguration=yes
 LinkLocalAddressing=no
-ConfigureWithoutCarrier=yes
 
 [Route]
 Destination=0.0.0.0/0
 
 [Link]
+ActivationPolicy=manual
 RequiredForOnline=no
 ```
 

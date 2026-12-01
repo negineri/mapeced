@@ -69,7 +69,9 @@ async fn delete_link_if_exists(handle: &Handle, name: &str) -> Result<(), MapEEr
 ///
 /// MTU は作成時属性に含め、作成後の ifindex 取得に失敗した場合は
 /// 作成したトンネルを削除してロールバックする。
-/// `systemd-networkd` がトンネルの UP を契機にルートを設定するため、
+/// `systemd-networkd` 側で `[Link] ActivationPolicy=manual` かつ
+/// `ConfigureWithoutCarrier` 無効（既定）を設定しておく前提のもと、
+/// トンネルの UP（キャリア確立）を契機にルートが設定されるよう、
 /// アドレス・nftables・tc の適用が完了した後に [`set_tunnel_up`] で UP にする。
 /// 戻り値: 作成したインターフェースの ifindex
 pub async fn create_tunnel(
