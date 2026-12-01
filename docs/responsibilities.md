@@ -13,9 +13,8 @@
 | 処理                                         | 備考                                    |
 | -------------------------------------------- | --------------------------------------- |
 | WAN インターフェースの有効化・リンク管理     | `systemd.network` で設定                |
-| DHCPv6 IA_NA による WAN 側 IPv6 アドレス取得 | グローバルユニキャストアドレス          |
-| DHCPv6 IA_PD による IPv6 プレフィックス委任  | LAN 向けプレフィックスの取得・配布      |
-| LAN インターフェースの IPv6 アドレス設定     | 委任プレフィックスから生成              |
+| WAN 側 IPv6 アドレス・RA / DHCPv6-PD の取得  | DHCPv6 IA_PD（`/56` 等）および RA（`/64`） |
+| LAN インターフェースの IPv6 アドレス設定     | PD 環境は `systemd-networkd`、RA `/64` 環境は `odhcpd` リレーや `radvd` + `ndppd` 等の外部コンポーネントが担う |
 | LAN 側 DHCPv4 / DHCPv6 サーバー              | `systemd-networkd` + `systemd-resolved` |
 | DNS リゾルバ設定                             | `resolved` が担う                       |
 | LAN 側インターフェースの作成・管理           | `systemd.netdev` で設定                 |
@@ -35,7 +34,7 @@ MAP Rule の取得元は設定によって次のいずれかになる。
 
 #### 2. MAP-E パラメータの計算
 
-MAP Rule の中から IA_PD プレフィックスに最長一致するものを選び、以下を計算する。
+WAN で取得した有効な IPv6 プレフィックス候補（DHCPv6-PD または RA）と MAP Rule の中から、最長一致するものを選び、以下を計算する（NGN 閉域網プレフィックス等の複数グローバルプレフィックスが存在する場合は MAP ルールに一致するものを選択する）。
 
 - **EA-bits の抽出**: IPv6 プレフィックスから Embedded Address bits を取り出す
 - **IPv4 アドレスの決定**: IPv4 プレフィックスと EA-bits から CE の IPv4 アドレスを計算する
@@ -43,7 +42,7 @@ MAP Rule の中から IA_PD プレフィックスに最長一致するものを�
 - **SNAT 用ポートレンジの計算**: PSID offset・PSID length・PSID・`p_exclude_max` から、ポートセットと同数の連続ポートレンジを求める
 - **IPv6 CE アドレスの構成**: MAP Rule の IPv6 プレフィックスに EA-bits を埋め込む
 
-**入力**: MAP Rule、IA_PD プレフィックス
+**入力**: MAP Rule、WAN IPv6 プレフィックス候補（DHCPv6-PD / RA）
 **出力**: CE の IPv4 アドレス、CE の IPv6 アドレス、PSID、SNAT 用ポートレンジ
 
 #### 3. WAN 側 IPv6 CE アドレスの設定
@@ -91,11 +90,14 @@ nftables では SNAT のほか、tc で使うパケットマークの付与と T
 **入力**: PSID offset、PSID length、PSID、`p_exclude_max`、トンネルインターフェース名、CE IPv4 アドレス
 **出力**: nftables ルールセット（`table ip mapeced`）と tc フィルタ（トンネルインターフェースの clsact qdisc）
 
-#### 7. IA_PD プレフィックスの監視
+#### 7. WAN 側 IPv6 プレフィックスの監視（DHCPv6-PD / RA）
 
-- systemd-networkd が取得した委任プレフィックスを、D-Bus の `org.freedesktop.network1.Manager.DescribeLink` で問い合わせる（JSON の `DHCPv6Client.Prefixes`）
+- systemd-networkd が取得した IPv6 プレフィックスを、D-Bus の `org.freedesktop.network1.Manager.DescribeLink` で問い合わせる
+  - DHCPv6-PD: JSON の `DHCPv6Client.Prefixes`
+  - RA（NDisc）: JSON の `Addresses`（`ConfigSource == "NDisc"`）およびオンリンク `Routes`（`ConfigSource == "NDisc"`、ゲートウェイなし）
+- リンクローカル（`fe80::/10`）、ULA（`fc00::/7`）、deprecated（`IFA_F_DEPRECATED` / `PreferredLifetime = 0`）や失効済みのエントリを除外し、`prefix_source`（`auto` / `dhcpv6_pd` / `ra`）に従って候補リストを組み立てる
 - 問い合わせの契機は、netlink の IPv6 ルート・アドレス・リンクの変化イベントと、30 秒ごとの定期ポーリング
-- IA_PD プレフィックスが変化した場合にパラメータ再計算・設定更新を行う
+- プレフィックスが変化・失効した場合にパラメータ再計算・設定更新・クリーンアップを行う
 
 **入力**: networkd の D-Bus 応答
 **出力**: 再計算トリガー
@@ -113,17 +115,17 @@ nftables では SNAT のほか、tc で使うパケットマークの付与と T
 
 ```
 ISP
- │  DHCPv6 (IA_PD, OPTION_S46_CONT_MAPE)
+ │  DHCPv6 (IA_PD, OPTION_S46_CONT_MAPE) / RA (SLAAC /64)
  ▼
 WAN インターフェース (例: eth0)
  │
  ├── systemd-networkd ─────────────────────────────────────────┐
- │    DHCPv6 クライアント（IA_PD の取得）                      │
- │    委任プレフィックス → D-Bus (DescribeLink)                │
+ │    DHCPv6-PD / RA（NDisc）の受信                            │
+ │    プレフィックス情報 → D-Bus (DescribeLink)                │
  │                                                             │
  └── mapeced ──────────────────────────────────────────────────┤
       OPTION_S46_CONT_MAPE の受信・解析（AF_PACKET）           │
-      委任プレフィックスの監視（D-Bus + netlink イベント）     │
+      IPv6 プレフィックスの監視（D-Bus + netlink イベント）    │
       EA-bits / PSID / ポートレンジ計算                        │
       CE IPv6 アドレス設定 (Netlink)                           │
       ip6tnl トンネル作成・管理 (Netlink)                      │
@@ -133,8 +135,8 @@ WAN インターフェース (例: eth0)
  ▼                                                             │
 Linux ネットワークスタック ◄────────────────────────────────────┘
  │
- ├── LAN インターフェース (systemd-networkd が管理)
- │    IPv6 RA 配布、DHCPv4/v6 サーバー
+ ├── LAN インターフェース (systemd-networkd / odhcpd / radvd+ndppd 等が管理)
+ │    IPv6 RA 配布・NDP Proxy、DHCPv4/v6 サーバー
  │
  └── WAN トンネル経由で IPv4 通信
 ```
@@ -143,15 +145,15 @@ Linux ネットワークスタック ◄─────────────�
 
 ## mapeced が扱わない事項（明示的除外）
 
-| 項目                                | 理由                             |
-| ----------------------------------- | -------------------------------- |
-| LAN 側インターフェースの作成・設定  | systemd-networkd の責務          |
-| IPv4 アドレスの LAN 側への割り当て  | systemd-networkd の責務          |
-| DHCPv4 / DHCPv6 サーバー            | systemd-networkd の責務          |
-| DNS / mDNS                          | systemd-resolved の責務          |
-| WAN 側リンクの物理管理              | systemd-networkd の責務          |
-| ファイアウォール（MAP-E 以外）      | 別途 nftables / firewalld で管理 |
-| IPv6 RA（Router Advertisement）送出 | systemd-networkd の責務          |
+| 項目                                       | 理由                                                               |
+| ------------------------------------------ | ------------------------------------------------------------------ |
+| LAN 側インターフェースの作成・設定         | systemd-networkd の責務                                            |
+| IPv4 アドレスの LAN 側への割り当て         | systemd-networkd の責務                                            |
+| DHCPv4 / DHCPv6 サーバー                   | systemd-networkd の責務                                            |
+| DNS / mDNS                                 | systemd-resolved の責務                                            |
+| WAN 側リンクの物理管理                     | systemd-networkd の責務                                            |
+| ファイアウォール（MAP-E 以外）             | 別途 nftables / firewalld で管理                                   |
+| IPv6 RA 送出・RA リレー・NDP Proxy（LAN）  | systemd-networkd / odhcpd / radvd + ndppd 等外部コンポーネントの責務 |
 
 ---
 

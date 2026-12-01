@@ -56,7 +56,10 @@ sudo mkdir -p /etc/mapeced
 
 ### WAN 側 systemd-networkd の設定
 
-mapeced は IA_PD の取得を systemd-networkd に任せ、D-Bus（`org.freedesktop.network1`）経由で委任プレフィックスを参照する。
+mapeced は IPv6 プレフィックス（DHCPv6-PD または RA）の取得を systemd-networkd に任せ、D-Bus（`org.freedesktop.network1`）経由で参照する。
+
+#### DHCPv6-PD（`/56`）環境（ひかり電話あり / 光クロス等）
+
 NTT 西日本 フレッツ光クロス + v6プラスで動作を確認した設定例:
 
 `/etc/systemd/network/10-wan.network`:
@@ -83,6 +86,45 @@ DUIDType=link-layer    # NGN は systemd 既定の DUID-EN では応答しなか
 [Link]
 RequiredForOnline=no   # WAN にグローバルアドレスが付かないため
 ```
+
+#### RA（`/64`）環境（ひかり電話なし / ONU 直結等）
+
+DHCPv6-PD が配布されない RA 環境でも、既定の `prefix_source = "auto"` のまま（または明示的に `prefix_source = "ra"` を指定して）動作する。
+
+`/etc/systemd/network/10-wan.network`:
+
+```ini
+[Match]
+Name=eth0
+
+[Network]
+DHCP=no
+IPv6AcceptRA=yes
+LinkLocalAddressing=ipv6
+
+[IPv6AcceptRA]
+# LAN 側へ同一 /64 を配布する NDP Proxy 構成（後述）を使う場合は
+# UseOnLinkPrefix=no にして WAN 側のオンリンク /64 経路を抑止する。
+# ※ UseAutonomousPrefix=no も同時に指定すると systemd-networkd が PIO を破棄するため、
+#    UseAutonomousPrefix=yes（既定）は残すこと。
+UseOnLinkPrefix=yes
+UseAutonomousPrefix=yes
+```
+
+##### RA（`/64`）環境で LAN 側にも IPv6 を自動配布する場合の推奨構成
+
+RA で `/64` が 1 つしか配布されない環境では、DHCPv6-PD のように LAN へ別の `/64` を切り出すことができない。また `systemd-networkd` 単体では RA リレーや動的 NDP Proxy が完結しないため、LAN 側への IPv6 自動設定は外部コンポーネントに委ね、L3 分離（WAN / LAN 間のファイアウォール制御）を維持した以下のいずれかの構成を推奨する。
+
+1. **`odhcpd` の relay モード（推奨）**:
+   - WAN（`eth0`）の `10-wan.network` で `UseOnLinkPrefix=no`（`UseAutonomousPrefix=yes` は維持）とする。
+   - `odhcpd` で WAN を `master` かつ `ra=relay`・`ndp=relay`（必要に応じて `dhcpv6=relay`）、LAN 側インターフェースを `ra=relay`・`ndp=relay` に設定する。
+   - `odhcpd` が LAN 側へ RA をリレーし、LAN ホストの近隣探索を動的にプロキシする。CE 自身の `/128` アドレスは Linux の `local` 経路表が最優先されるため干渉しない。
+2. **`radvd` + `ndppd` 構成**:
+   - WAN（`eth0`）の `10-wan.network` で `UseOnLinkPrefix=no`（または LAN 側の `/64` 経路を WAN の RA 経路より小さい metric に設定）とする。
+   - LAN 側インターフェース（例: `lan0`）へ同一 `/64` の経路を向け、`radvd` で LAN へ `/64` を広告する。
+   - `ndppd` の WAN 側プロキシルールでは **`static` ではなく `auto`（または `iface lan0`）を使用すること**。`static` を指定すると `/64` 内の全アドレス（mapeced が WAN に付与した CE IPv6 `/128` を含む）に対して `ndppd` が無条件に NS 応答してしまい、カーネル自身の NS 応答と競合する。
+
+mapeced 自体は [docs/responsibilities.md](docs/responsibilities.md) のとおり WAN 側のプレフィックス監視と IPv4 over IPv6 トンネル管理に専念し、LAN 側の RA リレーや NDP Proxy には関与しない。
 
 ### systemd サービスの設定
 
@@ -199,7 +241,7 @@ NGN（RA + DHCPv6-PD）と v6プラスの BR を Docker で再現し、systemd-n
 cargo build --release
 cd tools/lab
 ./lab.sh up
-./lab.sh test-all   # v6プラス・固定 IP・DHCPv6 配布・OCN バーチャルコネクトの各モードと ICMP エラーの変換を検査
+./lab.sh test-all   # v6プラス・固定 IP・DHCPv6 配布・OCN バーチャルコネクト・RA /64 の各モードと ICMP エラーの変換を検査
 ./lab.sh down
 ```
 

@@ -27,7 +27,7 @@ mapeced が対応している IPv4 over IPv6 の方式と、日本の主要な I
 | MAP-E（DHCPv6） | DHCPv6 の `OPTION_S46_CONT_MAPE`（RFC 7598） | 既定 | 実装済み・未確認（疑似 ISP 環境のみで確認） |
 | IPIP（固定 IPv4 アドレス） | 設定ファイル（IPv4 アドレス・トンネル終端・インターフェース ID） | `[fixed_ip]` | v6プラス 固定 IP で動作確認済み |
 
-いずれも委任プレフィックスは systemd-networkd の DHCPv6-PD から取得する。
+いずれも IPv6 プレフィックスは systemd-networkd の DHCPv6-PD（`/56` 等）または RA（`/64`、ひかり電話なし / ONU 直結環境）から取得する（既定の `prefix_source = "auto"` では DHCPv6-PD を優先し、無ければ RA へフォールバックする。RA 環境は疑似 ISP 環境で確認済み、実回線での確認は未実施）。
 
 組み込みの静的ルールには、v6プラス系のルール（PSID offset 4、`ruleprefix38` / `ruleprefix31`）と、OCN バーチャルコネクト系のルール（PSID offset 6、`ruleprefix38_20`、BR `2001:380:a120::9`）が含まれる。生成元は `tools/gen_v6plus_rules.py` を参照。
 
