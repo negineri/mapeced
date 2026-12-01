@@ -46,10 +46,6 @@ fn ip6tnl_builder() -> LinkMessageBuilder<LinkUnspec> {
     LinkMessageBuilder::<LinkUnspec>::new_with_info_kind(InfoKind::Ip6Tnl)
 }
 
-/// インターフェース名から ifindex を取得する
-///
-/// RTM_GETLINK は使わない。応答のリンクメッセージを netlink-packet-route が解析すると、
-/// クレートが知らない新しいカーネルの属性（IFLA_INET6_CONF の拡張など）で警告が出るため。
 /// 名前のインターフェースが存在すれば削除する
 async fn delete_link_if_exists(handle: &Handle, name: &str) -> Result<(), MapEError> {
     let Ok(ifindex) = super::ifindex(name) else {

@@ -1,4 +1,4 @@
-//! Phase 4: ライフサイクル統合テスト（CAP_NET_ADMIN 必要）
+//! ライフサイクル統合テスト（CAP_NET_ADMIN 必要）
 //!
 //! `sudo -E cargo test --test lifecycle -- --test-threads=1` で実行する。
 
@@ -150,7 +150,7 @@ async fn assert_fully_cleaned(handle: &rtnetlink::Handle, params: &mapeced::map:
     );
 }
 
-// ── Phase 4 テストケース ──────────────────────────────────────────────────────
+// ── テストケース ────────────────────────────────────────────────────────────
 
 /// lc_01: apply() — RFC 7597 形式の初回適用でシステム全体が設定される。
 #[tokio::test(flavor = "current_thread")]

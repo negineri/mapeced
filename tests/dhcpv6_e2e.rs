@@ -1,4 +1,4 @@
-//! Phase 1: DHCPv6 パーサー E2E テスト（非特権）
+//! DHCPv6 パーサー E2E テスト（非特権）
 //!
 //! バイト列は RFC 7598 の形式（OPTION_S46_PORTPARAMS は offset 8 bit / PSID-len 8 bit / PSID 16 bit の 4 バイト）。
 //!

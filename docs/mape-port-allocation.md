@@ -1,7 +1,8 @@
 # MAP-Eの非連続ポートレンジ算出アルゴリズム
 
-この文書は、`docs/ip6tnl0.nft` と `docs/tc-ip6tnl0.sh` で使っている  
-「MAP-Eで許可される非連続ポート集合」を導出する考え方をまとめたものです。
+この文書は、mapeced が nftables と tc（`src/nftables/manager.rs`）で
+「MAP-Eで許可される非連続ポート集合」へ SNAT する考え方をまとめたものです。
+実際に生成されるルールは `cargo run --example show_nft_rules` と `cargo run --example show_tc_commands` で確認できます。
 
 ## 背景
 
@@ -87,32 +88,56 @@ Mは`M = 16 - A - PSID_LEN`で表せます。
 
 ## 全単射写像（tcでのビット変換）
 
-連続集合 `C` のポートを次の規則で変換します。tcで処理するために対象となるパケットには事前に `fmark` を付与しておきます。
+連続集合 `C` のポートを次の規則で変換します（送信側、tc egress）。tcで処理するために、対象となるパケットには nftables で事前に fwmark を付与しておきます。
 
 1. `C` は全てのポートで最上位ビット `0x8000` が立っているため、 `a` の最上位ビットが立っていない場合は `0x8000` のビットを下ろす。
 2. 残りの `a` のビットを確認し、立っている場合は対応する上位ビットを立てる
-3. `psid` を `bits[M+PSID_LEN-1 : M]` に埋め込む
+3. `psid` を `bits[M+PSID_LEN-1 : M]` に埋め込む（`C` の `a` の位置は PSID の位置に含まれるため、ここで上書きされる）
 4. TCP/UDPはchecksumを再計算
+
+tc のフィルタは優先度を指定せずに追加しており、後から追加したものほど先に実行されます。
+`src/nftables/manager.rs` ではこの手順を逆順に追加しています。
 
 これは単なるビット置換＋固定値埋め込みなので、`C` と `S` の間で 1対1 対応を作れます。  
 そのため、SNATの割り当てを壊さずに、MAP-E要件のポート集合へ正確に変換できます。
 
 ## 逆方向（戻りパケット）
 
-受信側では逆変換を行います。
+受信側（tc ingress）では逆変換を行います。nftables は tc ingress より後に動くため、マークは tc 自身が付けます。
 
-1. `PSID` 部分でフィルタし、対象フローへ `fwmark` を付与
-2. `PSID` 部分を0で埋める（`a` が移動してくる）
-3. `a` のビットを全て確認し、対応する下位ビットを立てる
-4. 最上位ビットを立てる
+1. `PSID` 部分でフィルタし、対象フローへ fwmark を付与
+2. `PSID` 部分を0で埋める
+3. `a` のビットを全て確認し、対応する下位ビット（`C` の `a` の位置）を立てる
+4. 上位 `A` ビット（`S` の `a` の領域）を0で埋め、最上位ビットを立てる
 5. TCP/UDPはchecksumを再計算
 
-これらをTCP/UDPとICMP内包ヘッダに適用しています。
+同じ変換を次のフィールドにも適用しています。
+
+| 対象 | 変換するフィールド |
+|---|---|
+| TCP / UDP | 送信元ポート（送信）、宛先ポート（受信） |
+| ICMP echo request / reply | identifier |
+| ICMP destination unreachable / time exceeded（受信） | エラーに埋め込まれた元パケットの送信元ポート |
+
+### パケットマーク
+
+nftables（送信）と tc（受信）が付けるマークは `src/nftables/manager.rs` の `mark` モジュールで定義しています。
+
+| マーク | 対象 |
+|---|---|
+| `0x54` / `0x55` | 送信 TCP / UDP |
+| `0x59` | 送信 ICMP echo request |
+| `0x64` / `0x65` | 受信 TCP / UDP |
+| `0x69` | 受信 ICMP echo reply |
+| `0x79` / `0x89` | 受信 ICMP destination unreachable / time exceeded |
+
+TCP と UDP は最下位ビットだけが異なるため、マスク `0xfe` で両方にマッチできます。
 
 ## 実装時の注意
 
 - `A = 0`は連続ポートの表現としてRFCで定義されている。この場合はtcによる変換処理は不要
 - `A + PSID_LEN < 16` を満たすこと（`M > 0` が必要）
+- `A <= PSID_LEN` を満たすこと。`C` では `a` を PSID の位置に置くため、`A > PSID_LEN` だと `S` の `a` の領域と重なり、変換できない。mapeced はこの MAP ルールをエラーとして扱う（v6プラスは `A=4, PSID_LEN=8`、OCN バーチャルコネクトは `A=6, PSID_LEN=6`）
 - `PSID` は `PSID_LEN` ビットに収まる値を使うこと
 - `a_min` を環境ごとの除外方針（例: Well-known除外）から計算すること
 - ICMPエラーでは「内包される元パケットヘッダ」のオフセット（例: 48byte）を正しく扱うこと

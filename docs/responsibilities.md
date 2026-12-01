@@ -1,14 +1,14 @@
-# mapecd 責務定義
+# mapeced 責務定義
 
 ## 概要
 
-本ドキュメントは、mapecd が担うべき責務と、systemd-networkd など外部コンポーネントとの境界を定義する。
+本ドキュメントは、mapeced が担うべき責務と、systemd-networkd など外部コンポーネントとの境界を定義する。
 
 ---
 
 ## 責務の分担
 
-### systemd-networkd が担う領域（mapecd は関与しない）
+### systemd-networkd が担う領域（mapeced は関与しない）
 
 | 処理                                         | 備考                                    |
 | -------------------------------------------- | --------------------------------------- |
@@ -20,36 +20,38 @@
 | DNS リゾルバ設定                             | `resolved` が担う                       |
 | LAN 側インターフェースの作成・管理           | `systemd.netdev` で設定                 |
 
-### mapecd が担う領域
+### mapeced が担う領域
 
-#### 1. DHCPv6 MAP-E オプションの受信
+#### 1. MAP Rule の取得
 
-- WAN インターフェース上で DHCPv6 パケットを受信する
-- `OPTION_S46_CONT_MAPE`（RFC 7598）を含むオプションを解析する
-- systemd-networkd は MAP-E オプションを処理しないため、mapecd が独立した DHCPv6 受信処理を持つ
+MAP Rule の取得元は設定によって次のいずれかになる。
 
-**入力**: WAN インターフェース上の DHCPv6 Advertise / Reply パケット
+- **DHCPv6**（既定）: WAN インターフェースを流れる DHCPv6 の Advertise / Reply を AF_PACKET ソケットで受信し、`OPTION_S46_CONT_MAPE`（RFC 7598）を解析する。systemd-networkd は MAP-E オプションを処理しないため、mapeced が独自に受信する。DHCPv6 のメッセージは送信しない。`map_rules_cache_file` を指定すると受信したルールを保存し、再起動直後はそこから復元する
+- **静的ルール**（`static_rule = true`）: v6プラスなど DHCPv6 で配布しない ISP 向けに、埋め込みのルール（`assets/static_rules.json`）を使う
+- **固定 IP サービス**（`[fixed_ip]`）: MAP Rule を使わず、設定の固定 IPv4 アドレス・BR・インターフェース ID を使う
+
+**入力**: DHCPv6 Advertise / Reply パケット、または設定
 **出力**: MAP Rule (BMR/FMR)、Port Parameters (PSID offset, PSID length)
 
 #### 2. MAP-E パラメータの計算
 
-DHCPv6 で取得した MAP Rule と、systemd-networkd が取得した IA_PD 情報をもとに以下を計算する。
+MAP Rule の中から IA_PD プレフィックスに最長一致するものを選び、以下を計算する。
 
 - **EA-bits の抽出**: IPv6 プレフィックスから Embedded Address bits を取り出す
 - **IPv4 アドレスの決定**: IPv4 プレフィックスと EA-bits から CE の IPv4 アドレスを計算する
-- **PSID の決定**: EA-bits から Port Set ID を導出する
-- **利用可能ポートセットの計算**: PSID offset・PSID length・PSID から利用可能なポート範囲一覧を生成する
+- **PSID の決定**: EA-bits から Port Set ID を導出する（EA-bits に PSID が含まれない場合は OPTION_S46_PORTPARAMS の値を使う）
+- **SNAT 用ポートレンジの計算**: PSID offset・PSID length・PSID・`p_exclude_max` から、ポートセットと同数の連続ポートレンジを求める
 - **IPv6 CE アドレスの構成**: MAP Rule の IPv6 プレフィックスに EA-bits を埋め込む
 
 **入力**: MAP Rule、IA_PD プレフィックス
-**出力**: CE の IPv4 アドレス、CE の IPv6 アドレス、PSID、ポートセット
+**出力**: CE の IPv4 アドレス、CE の IPv6 アドレス、PSID、SNAT 用ポートレンジ
 
 #### 3. WAN 側 IPv6 CE アドレスの設定
 
-計算した CE の IPv6 アドレスを WAN インターフェース（または tunnel インターフェース）に付与する。
+計算した CE の IPv6 アドレスを WAN インターフェースに付与する（重複アドレス検出は行わない: `IFA_F_NODAD`）。
 
 - Netlink `RTM_NEWADDR` で IPv6 アドレスを追加する
-- 既存の MAP-E 由来アドレスがある場合は差し替える
+- CE の IPv6 アドレスが変わった場合は、旧アドレスを削除してから付与し直す
 
 **入力**: CE の IPv6 アドレス、WAN インターフェース名
 **出力**: インターフェースへの IPv6 アドレス付与
@@ -59,7 +61,9 @@ DHCPv6 で取得した MAP Rule と、systemd-networkd が取得した IA_PD 情
 - `ip6tnl` タイプのトンネルインターフェースを Netlink 経由で作成する（`RTM_NEWLINK`）
 - トンネルのローカルエンドポイントとして CE の IPv6 アドレスを設定する
 - トンネルのリモートエンドポイントとして BR（Border Relay）の IPv6 アドレスを設定する
-- DHCPv6 リース更新時にトンネルパラメータを更新する
+- Tunnel Encapsulation Limit オプションは付けない（v6プラスの BR はこれが付いたパケットを破棄する）
+- CE の IPv4 アドレス（/32）をトンネルインターフェースに付与する
+- BR アドレスだけが変わった場合はトンネルのリモートエンドポイントのみ更新する
 - 終了時にトンネルインターフェースを削除する
 
 **入力**: CE IPv6 アドレス、BR IPv6 アドレス
@@ -69,33 +73,39 @@ DHCPv6 で取得した MAP Rule と、systemd-networkd が取得した IA_PD 情
 
 - デフォルトルート（`0.0.0.0/0`）をトンネルインターフェース経由に設定する（`RTM_NEWROUTE`）
 - MAP-E ルールに FMR が含まれる場合は対応するルートを追加する
-- 既存の MAP-E 由来ルートと競合しないよう管理する
+- FMR の有無やプレフィックスが変わった場合は FMR ルートだけを張り替える
 
 **入力**: トンネルインターフェース名、MAP Rule
 **出力**: ルーティングテーブルへのエントリ追加
 
 #### 6. SNAT ポート制限の設定
 
-MAP-E では利用できるポート番号が PSID によって制限される。nftables を用いてこの制約を強制する。
-nftablesではSNATに非連続なポートレンジを指定出来ないため、そのままでは複数のブロックに別れたMAP-Eのポート制限を適用出来ない。そのため全単射となるように連続ポートに一旦変換したのち、tc peditによるポート変換を行う。
-詳細は [docs/mape-port-allocation.md](docs/mape-port-allocation.md)を参照する事。
+MAP-E では利用できるポート番号が PSID によって制限される。
+nftables は SNAT に非連続なポートレンジを指定できないため、複数のブロックに分かれた MAP-E のポート集合をそのままでは指定できない。
+そこで nftables で同数の連続ポートへ SNAT したのち、tc pedit で MAP-E のポート集合へ全単射に変換する。
+nftables では SNAT のほか、tc で使うパケットマークの付与と TCP MSS クランプも行う。
+詳細は [mape-port-allocation.md](mape-port-allocation.md) を参照すること。
 
-**入力**: A、P_exclude_max、PSID、PSID_LEN、トンネルインターフェース名、BR IPv6 アドレス、CE IPv4アドレス
-**出力**: nftables ルールセットの適用
+固定 IP サービスではポート制限がないため、SNAT はポート範囲を指定せず、tc による変換も行わない。
+
+**入力**: PSID offset、PSID length、PSID、`p_exclude_max`、トンネルインターフェース名、CE IPv4 アドレス
+**出力**: nftables ルールセット（`table ip mapeced`）と tc フィルタ（トンネルインターフェースの clsact qdisc）
 
 #### 7. IA_PD プレフィックスの監視
 
-- systemd-networkd が `/run/systemd/netif/leases/` に書き出すリース情報を監視する
+- systemd-networkd が取得した委任プレフィックスを、D-Bus の `org.freedesktop.network1.Manager.DescribeLink` で問い合わせる（JSON の `DHCPv6Client.Prefixes`）
+- 問い合わせの契機は、netlink の IPv6 ルート・アドレス・リンクの変化イベントと、30 秒ごとの定期ポーリング
 - IA_PD プレフィックスが変化した場合にパラメータ再計算・設定更新を行う
 
-**入力**: `/run/systemd/netif/leases/<ifindex>` の変化
+**入力**: networkd の D-Bus 応答
 **出力**: 再計算トリガー
 
 #### 8. 設定のライフサイクル管理
 
-- 起動時: 既存の MAP-E 関連設定を検出し、必要に応じてクリーンアップしてから再設定する
-- DHCPv6 リース更新時: 変化があった場合のみ設定を更新する
-- 終了時（SIGTERM / SIGINT）: トンネルインターフェース・ルート・nftables ルールを削除してクリーンアップする
+- 起動時: 前回の残りの nftables テーブル・tc・トンネルを削除してから設定する
+- プレフィックスや MAP Rule の変化時: 変化した項目だけを更新する（CE IPv6 アドレスが変わった場合は全体を作り直す）
+- 委任プレフィックスが失われた場合: 設定を削除する
+- 終了時（SIGTERM / SIGINT）: tc・nftables・ルート・アドレス・トンネルを削除してクリーンアップする
 
 ---
 
@@ -103,22 +113,22 @@ nftablesではSNATに非連続なポートレンジを指定出来ないため�
 
 ```
 ISP
- │  DHCPv6 (IA_NA, IA_PD, OPTION_S46_CONT_MAPE)
+ │  DHCPv6 (IA_PD, OPTION_S46_CONT_MAPE)
  ▼
 WAN インターフェース (例: eth0)
  │
  ├── systemd-networkd ─────────────────────────────────────────┐
- │    IA_NA → WAN IPv6 アドレス                                │
- │    IA_PD → /run/systemd/netif/leases/<ifindex>             │
+ │    DHCPv6 クライアント（IA_PD の取得）                      │
+ │    委任プレフィックス → D-Bus (DescribeLink)                │
  │                                                             │
- └── mapecd ───────────────────────────────────────────────────┤
-      OPTION_S46_CONT_MAPE → MAP Rule 解析                     │
-      IA_PD 監視 (/run/systemd/netif/leases/)                  │
-      EA-bits / PSID / ポートセット計算                        │
-      CE IPv6 アドレス計算・設定 (Netlink)                     │
+ └── mapeced ──────────────────────────────────────────────────┤
+      OPTION_S46_CONT_MAPE の受信・解析（AF_PACKET）           │
+      委任プレフィックスの監視（D-Bus + netlink イベント）     │
+      EA-bits / PSID / ポートレンジ計算                        │
+      CE IPv6 アドレス設定 (Netlink)                           │
       ip6tnl トンネル作成・管理 (Netlink)                      │
-      デフォルトルート設定 (Netlink)                           │
-      nftables NAPT ポート制限設定                             │
+      デフォルトルート・FMR ルート設定 (Netlink)               │
+      nftables (SNAT / マーク / MSS) + tc (ポート変換)         │
                                                                │
  ▼                                                             │
 Linux ネットワークスタック ◄────────────────────────────────────┘
@@ -131,7 +141,7 @@ Linux ネットワークスタック ◄─────────────�
 
 ---
 
-## mapecd が扱わない事項（明示的除外）
+## mapeced が扱わない事項（明示的除外）
 
 | 項目                                | 理由                             |
 | ----------------------------------- | -------------------------------- |

@@ -64,7 +64,7 @@ OPTION_S46_CONT_MAPE (code 94)          ← MAP-E コンテナ
 ```
 
 - **ea-len**: EA-bits（Embedded Address bits）の長さ。IPv4 サフィックスと PSID の合計ビット数
-- **PSID offset (a)**: 使用禁止ポート範囲の幅を `2^(a+k)` で定義する。a=4 の場合、R=0 のポート範囲（0〜4095）は使用禁止
+- **PSID offset (a)**: ポート番号の上位 a ビット（R）の幅。R=0 のポート範囲（幅 `2^(16-a)`、a=4 なら 0〜4095）は使わない
 - **PSID length (k)**: PSID のビット数。k=8 で 256 ユーザーが 1 つの IPv4 アドレスを共有
 - **PSID**: この CE（Customer Edge）に割り当てられた Port Set ID
 
@@ -86,7 +86,7 @@ CE IPv6 prefix:  [  MAP Rule IPv6 prefix  ][    EA-bits    ][ ... ]
 1. DHCPv6 IA_PD で委任されたプレフィックス（例: `/48`）を取得する
 2. MAP Rule の IPv6 プレフィックス長（rule-prefix-len）に続く ea-len ビットを抽出する
    ```
-   ea_bits = (ce_prefix >> (prefix_len - rule_prefix_len - ea_len)) & ((1 << ea_len) - 1)
+   ea_bits = (ce_prefix >> (128 - rule_prefix_len - ea_len)) & ((1 << ea_len) - 1)
    ```
 
 ### IPv4 アドレスの導出
@@ -102,6 +102,7 @@ ipv4_addr   = ipv4_prefix | ipv4_suffix
 ```
 
 > `psid_bits` は PSID length k と一致する。
+> EA-bits に PSID が含まれない（`ea_len <= ipv4_suffix_len`）場合は、OPTION_S46_PORTPARAMS の PSID を使う。
 
 ### CE の IPv6 アドレスの構成
 
@@ -184,21 +185,21 @@ PSID と offset、length から利用可能なポート番号集合を計算す�
 
 ### パラメータ
 
-| 記号           | 値（v6プラス） | 説明                               |
-| -------------- | -------------- | ---------------------------------- |
-| a              | 4              | PSID offset                        |
-| k              | 8              | PSID length                        |
-| m = 2^a        | 16             | ポートインデックスの範囲           |
-| N = 2^(16-a-k) | 16             | R の最大値 + 1（ポートブロック数） |
+| 記号         | 値（v6プラス） | 説明                                     |
+| ------------ | -------------- | ---------------------------------------- |
+| a            | 4              | PSID offset（R のビット数）              |
+| k            | 8              | PSID length                              |
+| m = 16-a-k   | 4              | ブロック内のポート番号 j のビット数      |
+| 2^a          | 16             | R の値の数（ポートブロック数 + 1）       |
 
 ### ポート番号の算出式
 
 ```
-Port(R, j) = R * 2^(a+k) + PSID * 2^a + j
+Port(R, j) = R * 2^(k+m) + PSID * 2^m + j
 
 ただし:
-  R ∈ [1, N-1]  = [1, 15]    （R=0 は禁止ポート範囲）
-  j ∈ [0, m-1]  = [0, 15]
+  R ∈ [a_min, 2^a - 1] = [1, 15]    （R=0 は使わない。a_min は p_exclude_max から決まる）
+  j ∈ [0, 2^m - 1]     = [0, 15]
 ```
 
 ### ポートセット例（PSID=5 の場合）
@@ -212,17 +213,14 @@ R=15: 15 * 4096 + 5 * 16 + [0..15] = 61536 〜 61551
 
 合計: 15 範囲 × 16 ポート = **240 ポート / ユーザー**
 
-### 禁止ポート範囲
+### 使わないポート範囲
 
-R=0 に該当するポート（0〜4095）は使用禁止。ウェルノウンポート（0〜1023）を含む。
+R=0 に該当するポート（0〜4095）は使わない。ウェルノウンポート（0〜1023）を含む。
+mapeced は `p_exclude_max`（既定 1023）以下のポートを含む R を使わないため、v6プラスでは a_min = 1 となり R=0 が除かれる。
 
 ---
 
-## nftables による NAPT 設定
-
-MAP-E では PSID に属さないポートからの送出を禁止する必要がある。
-
-### ポートマスクを使った判定
+## NAPT 設定
 
 v6プラスの場合（a=4, k=8）、ポート番号の構造は以下の通り:
 
@@ -232,11 +230,8 @@ Port [11:4]  = PSID  (8 bits)
 Port [3:0]   = j     (4 bits)
 ```
 
-あるポート `p` が自分の PSID に属するかの判定:
-
-```
-(p >> 4) & 0xFF == PSID  AND  (p >> 12) != 0
-```
+このポート集合は連続していないため、nftables で同数の連続ポート（32784〜33023）へ SNAT し、tc pedit で上記の集合へ変換する。
+詳細は [mape-port-allocation.md](mape-port-allocation.md) を参照。
 
 ---
 
@@ -248,14 +243,16 @@ Port [3:0]   = j     (4 bits)
 
 ```bash
 # 相当する ip コマンド（実装では Netlink を直接使用）
-ip tunnel add mape0 mode ip4ip6 \
+ip -6 tunnel add mape0 mode ip4ip6 \
   local <CE_IPv6_addr> \
   remote <BR_IPv6_addr> \
-  dev <wan_iface>
+  dev <wan_iface> encaplimit none
 ip link set mape0 up
 ip addr add <CE_IPv4_addr>/32 dev mape0
 ip route add default dev mape0
 ```
+
+v6プラスの BR は Tunnel Encapsulation Limit オプション（Destination Options ヘッダー）付きのパケットを破棄するため、`encaplimit none` が必要。
 
 ### MTU
 
@@ -266,7 +263,7 @@ MAP-E では IPv6 カプセル化により MTU が減少する。
 | IPv6 ヘッダーオーバーヘッド    | 40 bytes   |
 | 推奨 MTU（WAN が 1500 の場合） | 1460 bytes |
 
-MSS クランプも併せて設定することが望ましい。
+mapeced は nftables で TCP MSS をトンネルの経路 MTU に合わせてクランプする。
 
 ---
 
@@ -277,23 +274,25 @@ MSS クランプも併せて設定することが望ましい。
 v6プラスの MAP ルールはアプリケーションに静的に埋め込まれている（`assets/static_rules.json`）。
 IA_PD で委任された IPv6 プレフィックスが取得できれば、埋め込みルールを用いてすべてのパラメータを計算できる。
 
-- mapecd は `/run/systemd/netif/leases/<ifindex>` の変化を監視して IA_PD プレフィックスの更新を検知する
+- mapeced は systemd-networkd に D-Bus（`DescribeLink`）で委任プレフィックスを問い合わせ、その変化を検知する
 - MAP ルール自体の変更は実装のアップデートとして扱う
 
 ### リース更新時の挙動
 
-| 変化                     | 対応                                   |
-| ------------------------ | -------------------------------------- |
-| IA_PD プレフィックス変化 | 全パラメータ再計算・全設定更新         |
-| MAP Rule 変化            | 実装アップデートとして扱う             |
-| BR アドレス変化          | トンネルリモートエンドポイントのみ更新 |
-| PSID 変化                | ポートセット・nftables ルール更新      |
-| 変化なし                 | 何もしない                             |
+パラメータを再計算し、前回の値と比べて次のように更新する（上の行ほど優先）。
+
+| 変化                                         | 対応                                   |
+| -------------------------------------------- | -------------------------------------- |
+| CE IPv6 アドレス変化（IPv4・PSID の変化を含む） | 全設定を削除して適用し直す             |
+| BR アドレス変化                              | トンネルリモートエンドポイントのみ更新 |
+| FMR の有無・プレフィックス変化               | FMR ルートのみ張り替え                 |
+| 変化なし                                     | 何もしない                             |
+| 委任プレフィックスの消失                     | 全設定を削除する                       |
 
 ### systemd-networkd との競合回避
 
-- mapecd は IA_PD の取得を systemd-networkd に委ねる
-- DHCPv6 クライアントポート（UDP 546）を直接使用しないため、競合は発生しない
+- mapeced は IA_PD の取得を systemd-networkd に委ねる
+- DHCPv6 モードでも AF_PACKET ソケットで受信するだけで、DHCPv6 クライアントポート（UDP 546）をバインドしないため、競合は発生しない
 
 ---
 

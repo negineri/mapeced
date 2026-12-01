@@ -1,4 +1,4 @@
-//! Phase 3: nftables / tc 統合テスト（CAP_NET_ADMIN 必要）
+//! nftables / tc 統合テスト（CAP_NET_ADMIN 必要）
 //!
 //! `sudo -E cargo test --test nftables -- --test-threads=1` で実行する。
 
@@ -83,7 +83,7 @@ fn tc_filter_show_egress(iface: &str) -> String {
     String::from_utf8_lossy(&out.stdout).into_owned()
 }
 
-// ── Phase 3-1: nftables ルールセット適用テスト ────────────────────────────────
+// ── nftables ルールセット適用テスト ────────────────────────────────
 
 /// nft_01: apply() — 基本 SNAT ルール適用後にテーブルとチェーンが存在する。
 #[tokio::test(flavor = "current_thread")]
@@ -253,7 +253,7 @@ async fn nft_05_second_apply_replaces_old_rules() {
     );
 }
 
-// ── Phase 3-2: tc qdisc / filter テスト ──────────────────────────────────────
+// ── tc qdisc / filter テスト ──────────────────────────────────────
 
 /// tc_01: apply() — clsact qdisc が作成される。
 #[tokio::test(flavor = "current_thread")]

@@ -9,11 +9,13 @@ authors = ["negineri <negineri@sfc.wide.ad.jp>"]
 [package.metadata.deb]
 maintainer = "negineri <negineri@sfc.wide.ad.jp>"
 extended-description = """\
-mapeced is a MAP-E (RFC 7597) DHCPv6 client daemon for Linux.
-It retrieves MAP-E configuration via DHCPv6 (RFC 7598 OPTION_S46_CONT_MAPE),
+mapeced is a MAP-E (RFC 7597) CE daemon for Linux.
+It receives MAP rules via DHCPv6 (RFC 7598 OPTION_S46_CONT_MAPE) or uses
+built-in static rules, takes the delegated prefix from systemd-networkd,
 calculates EA-bits, PSID and port sets, and configures the Linux kernel
-with IPv6/IPv4 addresses, ip6tnl tunnels, default routes and nftables rules.
-Supports v6plus static rule tables (690 built-in rules)."""
+with IPv6/IPv4 addresses, ip6tnl tunnels, routes, nftables rules and tc filters.
+Supports v6plus and OCN Virtual Connect static rule tables (690 built-in rules)
+and the v6plus fixed IP service."""
 section = "net"
 priority = "optional"
 depends = "$auto, nftables (>= 0.9.3), iproute2"

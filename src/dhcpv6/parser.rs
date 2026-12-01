@@ -20,7 +20,7 @@ const OPTION_S46_CONT_MAPE: u16 = 94;
 /// - `Ok(None)` if no OPTION_S46_CONT_MAPE is present
 /// - `Ok(Some(rules))` if rules were successfully parsed
 /// - `Err(MapEError::MissingBrAddress)` if OPTION_S46_BR is absent inside CONT_MAPE
-/// - `Err(MapEError::InvalidMapRule)` if PORTPARAMS contain invalid values
+/// - `Err(MapEError::InvalidMapRule)` if OPTION_S46_RULE is truncated or PORTPARAMS contain invalid values
 pub fn parse_mape_option(payload: &[u8]) -> Result<Option<Vec<MapRule>>, MapEError> {
     if payload.len() < 4 {
         return Ok(None);
