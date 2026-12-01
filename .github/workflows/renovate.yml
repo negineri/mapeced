@@ -1,0 +1,298 @@
+name: Renovate
+
+on:
+  schedule:
+    # 毎日 06:17 JST と 07:17 JST に Renovate 実行および未リリース Cargo 自動マージのリリース PR 判定を実施
+    - cron: "17 21 * * *"
+    - cron: "17 22 * * *"
+  workflow_dispatch:
+    inputs:
+      log_level:
+        description: "Renovate のログレベル"
+        type: choice
+        default: info
+        options:
+          - info
+          - debug
+      dry_run:
+        description: "Dry run モード（none で通常実行）"
+        type: choice
+        default: none
+        options:
+          - none
+          - extract
+          - lookup
+          - full
+      repo_cache:
+        description: "リポジトリキャッシュの動作"
+        type: choice
+        default: enabled
+        options:
+          - enabled
+          - reset
+          - disabled
+
+permissions:
+  contents: read
+
+concurrency:
+  group: renovate-${{ github.workflow }}
+  cancel-in-progress: false
+
+env:
+  # renovatebot/github-action の env-regex (RENOVATE_*) に一致させない名前を使う
+  CACHE_DIR: /tmp/renovate/cache/renovate/repository
+
+jobs:
+  renovate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    environment: renovate
+    steps:
+      - name: Generate GitHub App token
+        id: app-token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ secrets.RENOVATE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RENOVATE_APP_PRIVATE_KEY }}
+          permission-checks: read
+          permission-contents: write
+          permission-issues: write
+          permission-pull-requests: write
+          permission-statuses: read
+          permission-vulnerability-alerts: read
+          permission-workflows: write
+
+      - name: Restore Renovate cache
+        id: cache-restore
+        if: inputs.repo_cache != 'disabled' && inputs.repo_cache != 'reset'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ env.CACHE_DIR }}
+          key: renovate-cache-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            renovate-cache-
+
+      - name: Fix restored cache ownership
+        if: steps.cache-restore.outputs.cache-matched-key != ''
+        run: sudo chown -R 12021:0 /tmp/renovate
+
+      - name: Configure optional dry-run mode
+        if: inputs.dry_run != '' && inputs.dry_run != 'none'
+        env:
+          DRY_RUN_MODE: ${{ inputs.dry_run }}
+        run: echo "RENOVATE_DRY_RUN=${DRY_RUN_MODE}" >> "${GITHUB_ENV}"
+
+      - name: Run Renovate
+        uses: renovatebot/github-action@6ade2f452bcca36cb9f578a9ca21cb1f16894fa5 # v48.0.1
+        with:
+          token: ${{ steps.app-token.outputs.token }}
+        env:
+          LOG_LEVEL: ${{ inputs.log_level || 'info' }}
+          RENOVATE_PLATFORM: github
+          RENOVATE_REPOSITORIES: ${{ github.repository }}
+          RENOVATE_ONBOARDING: "false"
+          RENOVATE_REQUIRE_CONFIG: required
+          RENOVATE_REPOSITORY_CACHE: ${{ inputs.repo_cache || 'enabled' }}
+
+      - name: Restore cache directory ownership for save
+        if: inputs.repo_cache != 'disabled' && steps.cache-restore.outputs.cache-hit != 'true' && (inputs.dry_run == '' || inputs.dry_run == 'none')
+        run: |
+          if [ -d /tmp/renovate ]; then
+            sudo chown -R "$(id -u):$(id -g)" /tmp/renovate
+          fi
+
+      - name: Save Renovate cache
+        if: inputs.repo_cache != 'disabled' && steps.cache-restore.outputs.cache-hit != 'true' && (inputs.dry_run == '' || inputs.dry_run == 'none')
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ env.CACHE_DIR }}
+          key: renovate-cache-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Check for unreleased Renovate Cargo automerges
+        id: check-release
+        if: inputs.dry_run == '' || inputs.dry_run == 'none'
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          GH_REPO: ${{ github.repository }}
+          APP_SLUG: ${{ steps.app-token.outputs.app-slug }}
+        run: |
+          OPEN_RELEASE_PR="$(gh pr list --state open --base main --json headRefName,url --jq '[.[] | select(.headRefName | startswith("release/v"))] | .[0].url // ""')"
+          if [ -n "${OPEN_RELEASE_PR}" ]; then
+            echo "An open release PR already exists (${OPEN_RELEASE_PR}); skipping."
+            echo "should_release=false" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+
+          CURRENT_VERSION="$(gh api "repos/${GITHUB_REPOSITORY}/contents/Cargo.toml?ref=main" --jq .content | base64 -d | python3 -c '
+          import sys, tomllib
+          print(tomllib.loads(sys.stdin.read())["package"]["version"])
+          ')"
+          echo "Current main Cargo.toml version: ${CURRENT_VERSION}"
+
+          if [[ ! "${CURRENT_VERSION}" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
+            echo "::warning::Skipping automatic patch release because Cargo.toml version (${CURRENT_VERSION}) is not a stable X.Y.Z version."
+            echo "should_release=false" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+
+          if ! TAG_REF="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/v${CURRENT_VERSION}" 2>/dev/null)"; then
+            MAIN_SUBJECT="$(gh api "repos/${GITHUB_REPOSITORY}/commits/main" --jq '.commit.message | split("\n")[0]')"
+            if [[ "${MAIN_SUBJECT}" == "chore(release): v${CURRENT_VERSION}"* ]]; then
+              echo "::warning::Tag v${CURRENT_VERSION} is missing even though main HEAD looks like a release commit (${MAIN_SUBJECT}); auto-tag may have failed."
+            else
+              echo "::notice::Skipping automatic patch release because tag v${CURRENT_VERSION} does not exist yet (version already bumped ahead of latest release)."
+            fi
+            echo "should_release=false" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+
+          TAG_OBJ_TYPE="$(jq -r .object.type <<< "${TAG_REF}")"
+          TAG_SHA="$(jq -r .object.sha <<< "${TAG_REF}")"
+          if [ "${TAG_OBJ_TYPE}" = "tag" ]; then
+            TAG_SHA="$(gh api "repos/${GITHUB_REPOSITORY}/git/tags/${TAG_SHA}" --jq .object.sha)"
+          fi
+
+          MAIN_SHA="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/heads/main" --jq .object.sha)"
+          echo "Latest release tag commit (v${CURRENT_VERSION}): ${TAG_SHA}"
+          echo "Current main HEAD:                               ${MAIN_SHA}"
+          if [ "${TAG_SHA}" = "${MAIN_SHA}" ]; then
+            echo "No commits on main since v${CURRENT_VERSION}; skipping patch release."
+            echo "should_release=false" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+
+          BOT_LOGIN="${APP_SLUG}[bot]"
+          export TAG_SHA MAIN_SHA BOT_LOGIN
+          BOT_SHAS="$(gh api "repos/${GITHUB_REPOSITORY}/compare/${TAG_SHA}...${MAIN_SHA}" | python3 -c '
+          import json, os, sys
+          data = json.load(sys.stdin)
+          base = os.environ["TAG_SHA"]
+          head = os.environ["MAIN_SHA"]
+          bot = os.environ["BOT_LOGIN"]
+          if data.get("total_commits", 0) > len(data.get("commits", [])):
+              print("::warning::Compare API truncated commits (>250); some commits since latest tag may not be inspected.", file=sys.stderr)
+          by_sha = {c["sha"]: c for c in data.get("commits", [])}
+          cur = head
+          seen = set()
+          while cur and cur != base and cur not in seen:
+              seen.add(cur)
+              c = by_sha.get(cur)
+              if not c:
+                  break
+              author = (c.get("author") or {}).get("login") or ""
+              if author == bot:
+                  print(cur)
+              parents = c.get("parents") or []
+              cur = parents[0]["sha"] if parents else ""
+          ')"
+
+          SHOULD_RELEASE="false"
+          for sha in ${BOT_SHAS}; do
+            PR_NUM="$(gh api "repos/${GITHUB_REPOSITORY}/commits/${sha}/pulls" --jq '[.[] | select(.head.ref | startswith("renovate/"))] | .[0].number // ""')"
+            if [ -z "${PR_NUM}" ]; then
+              continue
+            fi
+            MERGED_BY="$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUM}" --jq '.merged_by.login // ""')"
+            if [ "${MERGED_BY}" != "${BOT_LOGIN}" ]; then
+              continue
+            fi
+            CHANGED_FILES="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUM}/files" --jq '.[].filename')"
+            if grep -Eq '^(Cargo\.toml|Cargo\.lock)$' <<< "${CHANGED_FILES}"; then
+              echo "Detected Renovate Cargo automerge commit: ${sha} (PR #${PR_NUM})"
+              SHOULD_RELEASE="true"
+              break
+            fi
+          done
+          echo "should_release=${SHOULD_RELEASE}" >> "${GITHUB_OUTPUT}"
+
+      - name: Checkout main for patch release PR
+        if: steps.check-release.outputs.should_release == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          fetch-depth: 1
+          token: ${{ steps.app-token.outputs.token }}
+          persist-credentials: true
+
+      - name: Create auto-merge patch release PR
+        if: steps.check-release.outputs.should_release == 'true'
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          GH_REPO: ${{ github.repository }}
+          APP_SLUG: ${{ steps.app-token.outputs.app-slug }}
+        run: |
+          CURRENT_VERSION="$(python3 -c '
+          import pathlib, tomllib
+          print(tomllib.loads(pathlib.Path("Cargo.toml").read_text(encoding="utf-8"))["package"]["version"])
+          ')"
+
+          if [[ ! "${CURRENT_VERSION}" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
+            echo "::warning::Unexpected Cargo.toml version (${CURRENT_VERSION}); skipping."
+            exit 0
+          fi
+
+          NEXT_VERSION="${BASH_REMATCH[1]}.${BASH_REMATCH[2]}.$((10#${BASH_REMATCH[3]} + 1))"
+          TAG="v${NEXT_VERSION}"
+          BRANCH="release/${TAG}"
+          echo "Creating release PR: ${BRANCH} (${CURRENT_VERSION} -> ${NEXT_VERSION})"
+
+          if git ls-remote --exit-code --tags origin "refs/tags/${TAG}" >/dev/null 2>&1; then
+            echo "::error::Tag ${TAG} already exists on origin."
+            exit 1
+          fi
+
+          if git ls-remote --exit-code --heads origin "refs/heads/${BRANCH}" >/dev/null 2>&1; then
+            echo "::warning::Branch ${BRANCH} already exists on origin (possibly from a previously closed release PR); delete the branch to re-enable automatic release PR creation. Skipping."
+            exit 0
+          fi
+
+          export CURRENT_VERSION NEXT_VERSION
+          python3 - <<'PY'
+          import os, pathlib, re, tomllib
+
+          current = os.environ["CURRENT_VERSION"]
+          next_ver = os.environ["NEXT_VERSION"]
+
+          toml_path = pathlib.Path("Cargo.toml")
+          toml_text = toml_path.read_text(encoding="utf-8")
+          pkg_pattern = re.compile(
+              r'(?m)(^\[package\]\n(?:(?!^\[)[\s\S])*?^version\s*=\s*")' + re.escape(current) + r'(")'
+          )
+          new_toml, n1 = pkg_pattern.subn(rf'\g<1>{next_ver}\g<2>', toml_text, count=1)
+          assert n1 == 1, f"Failed to update Cargo.toml [package].version (matches={n1})"
+          assert tomllib.loads(new_toml)["package"]["version"] == next_ver
+          toml_path.write_text(new_toml, encoding="utf-8")
+
+          lock_path = pathlib.Path("Cargo.lock")
+          lock_text = lock_path.read_text(encoding="utf-8")
+          lock_pattern = re.compile(
+              r'(?m)(^\[\[package\]\]\nname\s*=\s*"mapeced"\nversion\s*=\s*")' + re.escape(current) + r'(")'
+          )
+          new_lock, n2 = lock_pattern.subn(rf'\g<1>{next_ver}\g<2>', lock_text, count=1)
+          assert n2 == 1, f"Failed to update Cargo.lock mapeced version (matches={n2})"
+          matched = [p for p in tomllib.loads(new_lock)["package"] if p["name"] == "mapeced"]
+          assert len(matched) == 1 and matched[0]["version"] == next_ver
+          lock_path.write_text(new_lock, encoding="utf-8")
+          PY
+
+          git diff --stat
+          APP_USER_ID="$(gh api "users/${APP_SLUG}%5Bbot%5D" --jq .id)"
+          git config user.name "${APP_SLUG}[bot]"
+          git config user.email "${APP_USER_ID}+${APP_SLUG}[bot]@users.noreply.github.com"
+
+          git checkout -b "${BRANCH}"
+          git add Cargo.toml Cargo.lock
+          git commit -m "chore(release): ${TAG}"
+          git push origin "HEAD:refs/heads/${BRANCH}"
+
+          PR_URL="$(gh pr create \
+            --base main \
+            --head "${BRANCH}" \
+            --title "chore(release): ${TAG}" \
+            --body "Renovate による Cargo 依存関係の自動更新に伴うパッチリリースです（\`${CURRENT_VERSION}\` → \`${NEXT_VERSION}\`）。
+
+          必須 CI チェック通過後に自動マージされ、マージ後に \`${TAG}\` タグが自動作成されてリリースワークフローが起動します。")"
+          echo "Created release PR: ${PR_URL}"
+
+          gh pr merge "${PR_URL}" --auto --squash --delete-branch

@@ -155,6 +155,7 @@ jobs:
 
   # ビルド済み musl 成果物（.deb 内バイナリ）を疑似 ISP 環境で E2E 検証
   lab:
+    name: release-lab
     needs: build
     runs-on: ubuntu-24.04
     timeout-minutes: 30
