@@ -124,7 +124,7 @@ pub async fn delete_table() -> Result<(), MapEError> {
 /// nftables と tc で共有するパケットマーク（fwmark の下位 8 ビット）
 ///
 /// egress は nftables の `mapeced-mark` チェインで、ingress は tc の `skbedit` で付与する。
-/// TCP と UDP は最下位ビットだけが異なるため、[`TCP_UDP_MASK`] で両方にマッチできる。
+/// TCP と UDP は最下位ビットだけが異なるため、[`mark::TCP_UDP_MASK`] で両方にマッチできる。
 pub mod mark {
     /// egress TCP（C 空間 → S 空間変換対象）
     pub const EGRESS_TCP: u32 = 0x54;
@@ -214,6 +214,7 @@ impl fmt::Display for TcCommand {
 /// MAP-E のポート（S 空間）は上位から `A`（R ビット, a 個）・PSID（k ビット）・`M`（m ビット）
 /// の順に並ぶ。nftables が SNAT に使う連続レンジ（C 空間）では、R ビットが PSID の位置
 /// （bits[m+a-1:m]）に寄せられ、bit15 が常に立つ。
+/// R ビットを PSID の位置に置くため `a <= k` が前提（`MapRule::try_compute` で検証済み）。
 #[derive(Clone, Copy)]
 struct PortLayout {
     /// m: suffix ビット数
@@ -245,6 +246,13 @@ impl PortLayout {
     /// R ビット `j`（0 = 最下位）の C 空間・S 空間でのビット `(c_bit, s_bit)`
     fn r_bit(&self, j: u32) -> (u32, u32) {
         (1 << (self.m + j), 1 << (self.m + self.k + j))
+    }
+
+    /// S 空間で R ビットが占める上位 a ビットのマスク（bit15 を含む）
+    ///
+    /// ingress で R ビットを C 空間へコピーした後、この領域をクリアして bit15 だけを立てる。
+    fn s_r_area_mask(&self) -> u32 {
+        ((1 << self.a) - 1) << (self.m + self.k)
     }
 
     /// C 空間における最上位 R ビット
@@ -323,7 +331,7 @@ pub async fn cleanup_tc(tunnel_iface: &str) {
 /// u32 match ip protocol + PSID: マーク付け (TCP=0x64, UDP=0x65, ICMP=0x69/0x79/0x89)
 /// u32 match mark 0x64/0xfe: PSID フィールドをゼロクリア
 /// u32 match mark 0x64/0xfe: R ビットを S 空間 bits[M+psid_len+i] → C 空間 bits[M+i] へコピー (a 個)
-/// fw 0x64/0xfe: bit15 セット (C 空間ポートの最上位ビット確立、retain 0xf000)
+/// fw 0x64/0xfe: S 空間の R ビット領域をクリアして bit15 をセット (C 空間ポートの最上位ビット確立)
 /// fw 0x64/0xff: TCP チェックサム更新
 /// fw 0x65/0xff: UDP チェックサム更新
 /// ```
@@ -423,6 +431,7 @@ fn ingress_tcp_udp(l: &PortLayout, push: &mut impl FnMut(String)) {
         psid_mask,
         ..
     } = *l;
+    let r_area = l.s_r_area_mask();
 
     push(format!(
         "handle {UDP:#04x}/{X:#04x} fw action csum ip4h udp continue"
@@ -431,7 +440,7 @@ fn ingress_tcp_udp(l: &PortLayout, push: &mut impl FnMut(String)) {
         "handle {TCP:#04x}/{X:#04x} fw action csum ip4h tcp continue"
     ));
     push(format!(
-        "handle {TCP:#04x}/{TU:#04x} fw action pedit pedit munge offset 22 u16 set 0x8000 retain 0xf000 continue"
+        "handle {TCP:#04x}/{TU:#04x} fw action pedit pedit munge offset 22 u16 set 0x8000 retain 0x{r_area:04x} continue"
     ));
     for (c_bit, s_bit) in l.ingress_r_bits() {
         push(format!(
@@ -458,9 +467,10 @@ fn ingress_icmp_echo_reply(l: &PortLayout, push: &mut impl FnMut(String)) {
         psid_mask,
         ..
     } = *l;
+    let r_area = l.s_r_area_mask();
 
     push(format!(
-        "handle {MARK:#04x}/{X:#04x} fw action pedit pedit munge offset 24 u16 set 0x8000 retain 0xf000 pipe action csum ip4h icmp continue"
+        "handle {MARK:#04x}/{X:#04x} fw action pedit pedit munge offset 24 u16 set 0x8000 retain 0x{r_area:04x} pipe action csum ip4h icmp continue"
     ));
     for (c_bit, s_bit) in l.ingress_r_bits() {
         push(format!(
@@ -486,9 +496,10 @@ fn ingress_icmp_error(l: &PortLayout, icmp_type: u8, mark: u32, push: &mut impl 
         psid_mask,
         ..
     } = *l;
+    let r_area = l.s_r_area_mask();
 
     push(format!(
-        "handle {mark:#04x}/{X:#04x} fw action pedit pedit munge offset 48 u16 set 0x8000 retain 0xf000 pipe action csum ip4h and icmp continue"
+        "handle {mark:#04x}/{X:#04x} fw action pedit pedit munge offset 48 u16 set 0x8000 retain 0x{r_area:04x} pipe action csum ip4h and icmp continue"
     ));
     for (c_bit, s_bit) in l.ingress_r_bits() {
         push(format!(
@@ -641,7 +652,7 @@ mod tests {
     //   --- ingress TCP/UDP ---
     //   [13] UDP csum fw 0x65/0xff
     //   [14] TCP csum fw 0x64/0xff
-    //   [15] bit15 セット fw 0x64/0xfe (ip dport set 0x8000 retain 0xf000)
+    //   [15] bit15 セット fw 0x64/0xfe (ip dport set 0x8000 retain 0xf000 = R ビット領域)
     //   [16] R-bit i=0: ip dport 0x8000 → 0x0080
     //   [17] R-bit i=1: ip dport 0x4000 → 0x0040
     //   [18] R-bit i=2: ip dport 0x2000 → 0x0020
@@ -795,7 +806,7 @@ mod tests {
 
     #[test]
     fn test_generate_tc_commands_ingress_clear_r_area() {
-        // [15]: ingress bit15 セット (fw handle 0x64/0xfe, ip dport set 0x8000 retain 0xf000)
+        // [15]: ingress bit15 セット (fw handle 0x64/0xfe, ip dport set 0x8000 retain 0xf000 = R ビット領域)
         let params = make_v6plus_params(5, 1);
         let cmds = generate_tc_commands(&params, "ip6tnl0");
         let cmd = cmds[15].to_string();
@@ -822,7 +833,7 @@ mod tests {
 
     #[test]
     fn test_generate_tc_commands_ingress_set_bit15() {
-        // [15]: ingress bit15 セット (fw handle 0x64/0xfe, retain 0xf000)
+        // [15]: ingress bit15 セット (fw handle 0x64/0xfe, retain 0xf000 = R ビット領域)
         let params = make_v6plus_params(5, 1);
         let cmds = generate_tc_commands(&params, "ip6tnl0");
         let cmd = cmds[15].to_string();
@@ -952,6 +963,26 @@ mod tests {
                 "no fw filter consumes mark {mark}"
             );
         }
+    }
+
+    #[test]
+    fn test_generate_tc_commands_ingress_clears_whole_r_area() {
+        // psid_offset=6（OCN バーチャルコネクト）では S 空間の R ビットは上位 6 ビット
+        let mut params = make_v6plus_params(5, 1);
+        params.psid_offset = 6;
+        params.psid_len = 6;
+        let cmds: Vec<String> = generate_tc_commands(&params, "ip6tnl0")
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        for off in [22, 24, 48] {
+            let set_bit15 = format!("offset {off} u16 set 0x8000 retain 0xfc00");
+            assert!(
+                cmds.iter().any(|c| c.contains(&set_bit15)),
+                "missing `{set_bit15}`"
+            );
+        }
+        assert!(!cmds.iter().any(|c| c.contains("retain 0xf000")));
     }
 
     #[test]

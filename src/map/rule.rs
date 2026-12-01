@@ -23,10 +23,13 @@ pub struct MapRule {
 impl MapRule {
     /// CE プレフィックスから MAP-E パラメータ一式を計算する。
     ///
-    /// `ce_prefix_len < rule.prefix6_len + rule.ea_len` の場合は `MapEError::InvalidCePrefix`、
-    /// `p_exclude_max` を除くと使えるポートが残らない場合は `MapEError::EmptyPortRanges` を返す。
+    /// 次の場合はエラーを返す。
+    /// - `ce_prefix_len < rule.prefix6_len + rule.ea_len`: `MapEError::InvalidCePrefix`
+    /// - `psid_offset + psid_len >= 16` または `psid_offset > psid_len`: `MapEError::InvalidMapRule`
+    /// - `p_exclude_max` を除くと使えるポートが残らない: `MapEError::EmptyPortRanges`
+    ///
     /// `p_exclude_max` は `Config::p_exclude_max`（デフォルト 1023）を渡す。
-    /// `use_v6plus` は `Config::use_v6plus_static_rules` と同値とする。
+    /// `use_v6plus` は CE IPv6 アドレスを Draft 方式で構成するか（`Config::ce_calc.use_v6plus()`）。
     pub fn try_compute(
         &self,
         ce_prefix: Ipv6Addr,
@@ -46,6 +49,13 @@ impl MapRule {
         if u16::from(psid_offset) + u16::from(psid_len) >= 16 {
             return Err(MapEError::InvalidMapRule(format!(
                 "psid_offset + psid_len must be < 16 (got {psid_offset} + {psid_len})"
+            )));
+        }
+        // 連続レンジ（C 空間）を経由するポート変換は、R ビットを PSID の位置に置くため
+        // psid_offset <= psid_len でなければ表現できない（docs/mape-port-allocation.md）
+        if psid_offset > psid_len {
+            return Err(MapEError::InvalidMapRule(format!(
+                "psid_offset > psid_len is not supported (got {psid_offset} > {psid_len})"
             )));
         }
 
@@ -118,11 +128,10 @@ impl MapRule {
 pub struct PortParams {
     pub psid_offset: u8, // a: PSID offset（v6プラスは 4）
     pub psid_len: u8,    // k: PSID length（v6プラスは 8）
-    /// この CE に割り当てられた PSID 値。
-    /// `Some(v)` の場合は DHCPv6 の OPTION_S46_PORTPARAMS 等で明示的に割り当てられた値を表し、
-    /// `try_compute` はこの値をそのまま使用する。
-    /// `None` の場合は `try_compute` が CE プレフィックスの EA-bits から算出する。
-    /// 静的ルール（v6plus / ocn_vc）では `None` を設定する。
+    /// OPTION_S46_PORTPARAMS で配られた PSID 値（右詰め）。
+    /// `try_compute` は EA-bits に PSID が含まれる（`ea_len` が IPv4 サフィックス長より長い）場合は
+    /// EA-bits から導出した値を使い、この値は EA-bits に PSID が含まれない場合にだけ使う。
+    /// 静的ルールでは `None` を設定する。
     #[serde(default)]
     pub psid: Option<u16>,
 }
@@ -294,6 +303,15 @@ mod tests {
     fn test_try_compute_rejects_invalid_psid_params() {
         let mut rule = v6plus_rule(false);
         rule.port_params.psid_offset = 8;
+        let r = rule.try_compute(ce_prefix(), 80, 1023, false);
+        assert!(matches!(r, Err(MapEError::InvalidMapRule(_))));
+    }
+
+    #[test]
+    fn test_try_compute_rejects_offset_longer_than_psid_len() {
+        let mut rule = v6plus_rule(false);
+        rule.port_params.psid_offset = 6;
+        rule.port_params.psid_len = 4;
         let r = rule.try_compute(ce_prefix(), 80, 1023, false);
         assert!(matches!(r, Err(MapEError::InvalidMapRule(_))));
     }
