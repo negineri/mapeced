@@ -60,7 +60,7 @@ pub struct Config {
     #[serde(default)]
     pub static_rule: bool,
     /// CE IPv6 アドレスの計算方式。デフォルトは `rfc7597`。
-    /// v6プラス・OCN VC 等 Internet Draft 方式の ISP では `v6plus` を指定する。
+    /// v6プラス・OCN VC 等 Internet Draft 方式の ISP では `draft` を指定する。
     #[serde(default)]
     pub ce_calc: CeCalcMethod,
     #[serde(default = "default_p_exclude_max")]

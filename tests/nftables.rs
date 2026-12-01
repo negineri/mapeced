@@ -1,4 +1,4 @@
-//! Phase 3: nftables / tc 統合テスト（CAP_NET_ADMIN 必要）
+//! nftables / tc 統合テスト（CAP_NET_ADMIN 必要）
 //!
 //! `sudo -E cargo test --test nftables -- --test-threads=1` で実行する。
 
@@ -10,7 +10,7 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 
 use mapeced::map::rule::{MapRule, PortParams};
 use mapeced::netlink::tunnel;
-use mapeced::nftables::manager::{NftManager, TcManager};
+use mapeced::nftables::manager as nftables;
 
 use common::TestNetns;
 
@@ -83,7 +83,7 @@ fn tc_filter_show_egress(iface: &str) -> String {
     String::from_utf8_lossy(&out.stdout).into_owned()
 }
 
-// ── Phase 3-1: nftables ルールセット適用テスト ────────────────────────────────
+// ── nftables ルールセット適用テスト ────────────────────────────────
 
 /// nft_01: apply() — 基本 SNAT ルール適用後にテーブルとチェーンが存在する。
 #[tokio::test(flavor = "current_thread")]
@@ -94,10 +94,9 @@ async fn nft_01_apply_creates_table_and_chains() {
     tokio::spawn(conn);
 
     let params = nft_params();
-    let nft = NftManager::new();
-    nft.apply(&params, TNL_NAME)
+    nftables::apply_ruleset(&params, TNL_NAME)
         .await
-        .expect("nft.apply failed");
+        .expect("apply_ruleset failed");
 
     let output = nft_list_table();
     assert!(
@@ -126,11 +125,9 @@ async fn nft_02_apply_contains_port_range() {
     let port_start = params.port_start;
     let port_end = params.port_end;
     let ipv4 = params.ipv4_addr;
-
-    let nft = NftManager::new();
-    nft.apply(&params, TNL_NAME)
+    nftables::apply_ruleset(&params, TNL_NAME)
         .await
-        .expect("nft.apply failed");
+        .expect("apply_ruleset failed");
 
     let output = nft_list_table();
     let expected_snat = format!("snat to {ipv4}:{port_start}-{port_end}");
@@ -149,10 +146,9 @@ async fn nft_03_delete_table_removes_rules() {
     tokio::spawn(conn);
 
     let params = nft_params();
-    let nft = NftManager::new();
-    nft.apply(&params, TNL_NAME)
+    nftables::apply_ruleset(&params, TNL_NAME)
         .await
-        .expect("nft.apply failed");
+        .expect("apply_ruleset failed");
 
     // テーブルが存在することを確認
     assert!(
@@ -160,7 +156,7 @@ async fn nft_03_delete_table_removes_rules() {
         "table should exist before delete"
     );
 
-    nft.delete_table().await.expect("nft.delete_table failed");
+    nftables::delete_table().await.expect("delete_table failed");
 
     // テーブルが消えたことを確認
     let result = std::process::Command::new("nft")
@@ -182,12 +178,11 @@ async fn nft_04_apply_is_idempotent() {
     tokio::spawn(conn);
 
     let params = nft_params();
-    let nft = NftManager::new();
 
-    nft.apply(&params, TNL_NAME)
+    nftables::apply_ruleset(&params, TNL_NAME)
         .await
         .expect("first apply failed");
-    nft.apply(&params, TNL_NAME)
+    nftables::apply_ruleset(&params, TNL_NAME)
         .await
         .expect("second apply failed (idempotency)");
 
@@ -237,12 +232,10 @@ async fn nft_05_second_apply_replaces_old_rules() {
 
     // パラメータが異なることを前提とする
     assert_ne!(old_port_start, new_port_start, "params should differ");
-
-    let nft = NftManager::new();
-    nft.apply(&params1, TNL_NAME)
+    nftables::apply_ruleset(&params1, TNL_NAME)
         .await
         .expect("first apply failed");
-    nft.apply(&params2, TNL_NAME)
+    nftables::apply_ruleset(&params2, TNL_NAME)
         .await
         .expect("second apply failed");
 
@@ -260,7 +253,7 @@ async fn nft_05_second_apply_replaces_old_rules() {
     );
 }
 
-// ── Phase 3-2: tc qdisc / filter テスト ──────────────────────────────────────
+// ── tc qdisc / filter テスト ──────────────────────────────────────
 
 /// tc_01: apply() — clsact qdisc が作成される。
 #[tokio::test(flavor = "current_thread")]
@@ -276,8 +269,9 @@ async fn tc_01_apply_creates_qdisc() {
         .expect("ensure_tunnel failed");
 
     let params = nft_params();
-    let tc = TcManager;
-    tc.apply(&params, TNL_NAME).await.expect("tc.apply failed");
+    nftables::apply_tc(&params, TNL_NAME)
+        .await
+        .expect("apply_tc failed");
 
     let output = tc_qdisc_show(TNL_NAME);
     assert!(
@@ -299,13 +293,14 @@ async fn tc_02_apply_creates_filters() {
         .expect("ensure_tunnel failed");
 
     let params = nft_params();
-    let tc = TcManager;
-    tc.apply(&params, TNL_NAME).await.expect("tc.apply failed");
+    nftables::apply_tc(&params, TNL_NAME)
+        .await
+        .expect("apply_tc failed");
 
     let egress = tc_filter_show_egress(TNL_NAME);
     assert!(
         !egress.is_empty(),
-        "egress filters should exist after tc.apply: {egress}"
+        "egress filters should exist after apply_tc: {egress}"
     );
 }
 
@@ -322,14 +317,15 @@ async fn tc_03_cleanup_removes_qdisc() {
         .expect("ensure_tunnel failed");
 
     let params = nft_params();
-    let tc = TcManager;
-    tc.apply(&params, TNL_NAME).await.expect("tc.apply failed");
+    nftables::apply_tc(&params, TNL_NAME)
+        .await
+        .expect("apply_tc failed");
     assert!(
         tc_qdisc_show(TNL_NAME).contains("clsact"),
         "clsact should exist before cleanup"
     );
 
-    tc.cleanup(TNL_NAME).await;
+    nftables::cleanup_tc(TNL_NAME).await;
 
     assert!(
         !tc_qdisc_show(TNL_NAME).contains("clsact"),
@@ -350,14 +346,13 @@ async fn tc_04_apply_is_idempotent() {
         .expect("ensure_tunnel failed");
 
     let params = nft_params();
-    let tc = TcManager;
 
-    tc.apply(&params, TNL_NAME)
+    nftables::apply_tc(&params, TNL_NAME)
         .await
-        .expect("first tc.apply failed");
-    tc.apply(&params, TNL_NAME)
+        .expect("first apply_tc failed");
+    nftables::apply_tc(&params, TNL_NAME)
         .await
-        .expect("second tc.apply failed (idempotency)");
+        .expect("second apply_tc failed (idempotency)");
 
     // 2 回 apply 後も clsact が存在する
     assert!(

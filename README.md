@@ -11,14 +11,15 @@ mapeced は、ISP が提供する MAP-E サービスに接続するためのデ�
 1. DHCPv6 (RFC 7598 OPTION_S46_CONT_MAPE) で MAP-E ルールを受信（または v6プラス向け静的ルールを使用）
 2. EA-bits・PSID・ポートセットを計算
 3. Linux Netlink を通じて CE IPv6/IPv4 アドレス・ip6tnl トンネル・デフォルトルートを設定
-4. nftables で PSID に従ったポート制限（NAPT）を設定
+4. nftables（SNAT）と tc（ポート変換）で、PSID に従ったポート制限付きの NAPT を設定
 
 詳細な責務分担は [docs/responsibilities.md](docs/responsibilities.md) を参照してください。
 
 ## 必要条件
 
 - Linux（Netlink / nftables を使用するため必須）
-- nftables
+- nftables（`nft`）と iproute2（`tc`）
+- systemd-networkd（委任プレフィックスの取得を任せ、D-Bus で参照するため）
 - `CAP_NET_RAW` および `CAP_NET_ADMIN` 権限（または root）
 
 ## インストール
@@ -181,7 +182,7 @@ NGN（RA + DHCPv6-PD）と v6プラスの BR を Docker で再現し、systemd-n
 cargo build --release
 cd tools/lab
 ./lab.sh up
-./lab.sh test-all   # v6plus と固定 IP の両方を検査
+./lab.sh test-all   # v6plus・固定 IP・DHCPv6 配布の各モードと ICMP エラーの変換を検査
 ./lab.sh down
 ```
 
@@ -200,7 +201,7 @@ mapeced --log-level "mapeced=debug,warn"
 
 v6プラスでは DHCPv6 で MAP ルールが配信されません。
 `static_rule = true` および `ce_calc = "draft"` を設定すると、組み込みの静的 MAP ルールテーブルを使用します。
-静的ルールは `assets/static_rules.json` に格納されています。
+静的ルールは `assets/static_rules.json` に格納されており、`tools/gen_v6plus_rules.py` で生成します（OCN バーチャルコネクトのルールも含みます）。
 
 詳細は [docs/v6plus-spec.md](docs/v6plus-spec.md) を参照してください。
 
@@ -242,9 +243,7 @@ mapeced が作る nftables のテーブル（`table ip mapeced`）は SNAT・マ
 | パス                           | 用途                                                    |
 | ------------------------------ | ------------------------------------------------------- |
 | `/etc/mapeced/config.toml`     | 設定ファイル（デフォルト）                              |
-| `/run/mapeced.pid`             | PID ファイル                                            |
 | `/var/lib/mapeced/rules.cache` | MAP ルールキャッシュ（JSON、`map_rules_cache_file` で指定） |
-| `/var/lib/mapeced/duid`        | DHCPv6 DUID ファイル                                    |
 
 ## 対応プラットフォーム
 

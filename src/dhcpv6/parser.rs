@@ -20,7 +20,7 @@ const OPTION_S46_CONT_MAPE: u16 = 94;
 /// - `Ok(None)` if no OPTION_S46_CONT_MAPE is present
 /// - `Ok(Some(rules))` if rules were successfully parsed
 /// - `Err(MapEError::MissingBrAddress)` if OPTION_S46_BR is absent inside CONT_MAPE
-/// - `Err(MapEError::InvalidConfig)` if PORTPARAMS contain invalid values
+/// - `Err(MapEError::InvalidMapRule)` if OPTION_S46_RULE is truncated or PORTPARAMS contain invalid values
 pub fn parse_mape_option(payload: &[u8]) -> Result<Option<Vec<MapRule>>, MapEError> {
     if payload.len() < 4 {
         return Ok(None);
@@ -113,7 +113,7 @@ fn find_option(options: &[u8], target_code: u16) -> Option<&[u8]> {
 ///   then: sub-options (may include OPTION_S46_PORTPARAMS)
 fn parse_s46_rule(data: &[u8]) -> Result<MapRule, MapEError> {
     if data.len() < 8 {
-        return Err(MapEError::InvalidConfig("S46_RULE too short".to_string()));
+        return Err(MapEError::InvalidMapRule("S46_RULE too short".to_string()));
     }
 
     let flags = data[0];
@@ -127,7 +127,7 @@ fn parse_s46_rule(data: &[u8]) -> Result<MapRule, MapEError> {
     let ipv6_bytes_needed = (ipv6_prefix_len as usize).div_ceil(8);
 
     if data.len() < 8 + ipv6_bytes_needed {
-        return Err(MapEError::InvalidConfig(
+        return Err(MapEError::InvalidMapRule(
             "S46_RULE IPv6 prefix truncated".to_string(),
         ));
     }
@@ -169,14 +169,16 @@ fn parse_s46_rule(data: &[u8]) -> Result<MapRule, MapEError> {
 /// Bytes 2-3: PSID left-aligned (>> (16 - psid_len) to right-align; if psid_len == 0, psid = 0)
 fn parse_portparams(data: &[u8]) -> Result<PortParams, MapEError> {
     if data.len() < 4 {
-        return Err(MapEError::InvalidConfig("PORTPARAMS too short".to_string()));
+        return Err(MapEError::InvalidMapRule(
+            "PORTPARAMS too short".to_string(),
+        ));
     }
 
     let psid_offset = data[0];
     let psid_len = data[1];
 
     if psid_offset as u16 + psid_len as u16 >= 16 {
-        return Err(MapEError::InvalidConfig(
+        return Err(MapEError::InvalidMapRule(
             "psid_offset + psid_len >= 16".to_string(),
         ));
     }
@@ -296,7 +298,7 @@ mod tests {
 
     #[test]
     fn test_invalid_portparams() {
-        // PORTPARAMS with psid_offset=8, psid_len=8 → sum=16 ≥ 16 → InvalidConfig
+        // PORTPARAMS with psid_offset=8, psid_len=8 → sum=16 ≥ 16 → InvalidMapRule
         // In VALID_REPLY, PORTPARAMS data byte is at offset:
         // header(4) + CONT_MAPE_hdr(4) + RULE_hdr(4) + flags/ea/prefix4(3) + ipv4(4) + ipv6len(1) + ipv6(8) = 28
         // then PORTPARAMS_hdr(4) then data byte at 32
@@ -317,7 +319,7 @@ mod tests {
         let mut packet = VALID_REPLY.to_vec();
         packet[32] = 0x08; // offset=8, psid_len=8 → 8+8=16 ≥ 16
         let result = parse_mape_option(&packet);
-        assert!(matches!(result, Err(MapEError::InvalidConfig(_))));
+        assert!(matches!(result, Err(MapEError::InvalidMapRule(_))));
     }
 
     #[test]

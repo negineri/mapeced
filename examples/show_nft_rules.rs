@@ -7,8 +7,8 @@
 /// デフォルトは v6プラス相当（psid_offset=4, psid_len=8, psid=0xab, a_min=1）
 use std::net::{Ipv4Addr, Ipv6Addr};
 
-use mapeced::map::rule::{MapeParams, PortParams};
-use mapeced::nftables::manager::NftManager;
+use mapeced::map::rule::MapeParams;
+use mapeced::nftables::manager::generate_ruleset;
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -28,22 +28,15 @@ fn main() {
         ipv4_addr: Ipv4Addr::new(192, 0, 2, 1),
         ce_ipv6_addr: Ipv6Addr::UNSPECIFIED,
         br_ipv6_addr: Ipv6Addr::UNSPECIFIED,
+        psid_offset: psid_offset as u8,
+        psid_len: psid_len as u8,
         psid: psid as u16,
-        port_params: PortParams {
-            psid_offset: psid_offset as u8,
-            psid_len: psid_len as u8,
-            psid: Some(psid as u16),
-        },
-        port_ranges: vec![],
         port_start: (1u16 << 15) + (a_min as u16) * 16,
         port_end: (1u16 << 15) + (a_min as u16) * 16 + 240 - 1,
-        is_fmr: false,
-        fmr_ipv4_prefix: Ipv4Addr::UNSPECIFIED,
-        fmr_prefix4_len: 0,
+        fmr: None,
     };
 
-    let mgr = NftManager::new();
-    let ruleset = mgr.generate_ruleset(&params, &iface);
+    let ruleset = generate_ruleset(&params, &iface);
 
     println!("# nft ruleset  iface={iface}  psid=0x{psid:02x}  a_min={a_min}\n");
     print!("{ruleset}");

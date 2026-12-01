@@ -55,7 +55,7 @@ struct DelegatedPrefix {
 /// DHCPv6 クライアント情報やプレフィックスが無い場合は `None`。
 pub fn parse_describe_link(json: &str) -> Result<Option<(Ipv6Addr, u8)>, MapEError> {
     let desc: DescribeLink = serde_json::from_str(json)
-        .map_err(|e| MapEError::NetlinkError(format!("DescribeLink JSON parse failed: {e}")))?;
+        .map_err(|e| MapEError::DbusError(format!("DescribeLink JSON parse failed: {e}")))?;
 
     let Some(client) = desc.dhcpv6_client else {
         return Ok(None);
@@ -79,7 +79,7 @@ async fn query_prefix(
     ifindex: u32,
 ) -> Result<Option<(Ipv6Addr, u8)>, MapEError> {
     let ifindex_i32 = i32::try_from(ifindex)
-        .map_err(|_| MapEError::NetlinkError(format!("ifindex out of range: {ifindex}")))?;
+        .map_err(|_| MapEError::DbusError(format!("ifindex out of range: {ifindex}")))?;
 
     let reply = conn
         .call_method(
@@ -90,12 +90,12 @@ async fn query_prefix(
             &(ifindex_i32,),
         )
         .await
-        .map_err(|e| MapEError::NetlinkError(format!("networkd DescribeLink failed: {e}")))?;
+        .map_err(|e| MapEError::DbusError(format!("networkd DescribeLink failed: {e}")))?;
 
     let json: String = reply
         .body()
         .deserialize()
-        .map_err(|e| MapEError::NetlinkError(format!("DescribeLink reply decode failed: {e}")))?;
+        .map_err(|e| MapEError::DbusError(format!("DescribeLink reply decode failed: {e}")))?;
 
     parse_describe_link(&json)
 }
@@ -128,15 +128,13 @@ pub async fn run_lease_watcher(
     tx: watch::Sender<Option<(Ipv6Addr, u8)>>,
 ) -> Result<(), MapEError> {
     use netlink_sys::{AsyncSocket, AsyncSocketExt};
-    use nix::net::if_::if_nametoindex;
     use tracing::{debug, info, warn};
 
-    let ifindex = if_nametoindex(ifname)
-        .map_err(|e| MapEError::NetlinkError(format!("if_nametoindex({ifname}): {e}")))?;
+    let ifindex = crate::netlink::ifindex(ifname)?;
 
     let conn = zbus::Connection::system()
         .await
-        .map_err(|e| MapEError::NetlinkError(format!("D-Bus system bus connect failed: {e}")))?;
+        .map_err(|e| MapEError::DbusError(format!("D-Bus system bus connect failed: {e}")))?;
 
     let events = subscribe_netlink()?;
     let mut ticker = tokio::time::interval(POLL_INTERVAL);

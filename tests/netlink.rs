@@ -1,4 +1,4 @@
-//! Phase 2: Netlink 統合テスト（CAP_NET_ADMIN 必要）
+//! Netlink 統合テスト（CAP_NET_ADMIN 必要）
 //!
 //! `sudo -E cargo test --test netlink -- --test-threads=1` で実行する。
 
@@ -34,7 +34,7 @@ fn remote() -> Ipv6Addr {
     REMOTE_V6.parse().unwrap()
 }
 
-// ── Phase 2-1: トンネル管理テスト ────────────────────────────────────────────
+// ── トンネル管理テスト ────────────────────────────────────────────
 
 /// tnl_01: ensure_tunnel() — 新規作成でインターフェースが出現する。
 #[tokio::test(flavor = "current_thread")]
@@ -154,7 +154,7 @@ async fn tnl_06_delete_nonexistent_tunnel_is_ok() {
         .expect("delete_tunnel of non-existent interface should succeed");
 }
 
-// ── Phase 2-2: アドレス管理テスト ─────────────────────────────────────────────
+// ── アドレス管理テスト ─────────────────────────────────────────────
 
 /// addr_01: add_ipv6_addr() — WAN インターフェース（lo）に IPv6 アドレスが付与される。
 #[tokio::test(flavor = "current_thread")]
@@ -247,7 +247,7 @@ async fn addr_04_del_addr_removes_address() {
     );
 }
 
-// ── Phase 2-3: ルート管理テスト ──────────────────────────────────────────────
+// ── ルート管理テスト ──────────────────────────────────────────────
 
 /// rt_01: add_default_route() — 0.0.0.0/0 ルートがトンネル経由で設定される。
 #[tokio::test(flavor = "current_thread")]

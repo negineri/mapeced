@@ -17,12 +17,30 @@ pub enum MapEError {
     #[error("OPTION_S46_BR is missing")]
     MissingBrAddress,
 
-    /// calc_port_ranges の結果が空（nftables 適用ガード）
+    /// p_exclude_max を除くと使えるポートが残らない
     #[error("port ranges are empty")]
     EmptyPortRanges,
 
+    /// DHCPv6 で受け取った、またはキャッシュから読んだ MAP Rule が不正
+    #[error("invalid MAP rule: {0}")]
+    InvalidMapRule(String),
+
+    #[error("interface {name} not found: {reason}")]
+    InterfaceNotFound { name: String, reason: String },
+
     #[error("netlink error: {0}")]
     NetlinkError(String),
+
+    /// systemd-networkd との D-Bus 通信の失敗
+    #[error("D-Bus error: {0}")]
+    DbusError(String),
+
+    /// DHCPv6 パケットキャプチャ用ソケットの失敗
+    #[error("packet capture error: {0}")]
+    CaptureError(String),
+
+    #[error("signal handler error: {0}")]
+    SignalError(String),
 
     #[error("nft error: {0}")]
     NftError(String),

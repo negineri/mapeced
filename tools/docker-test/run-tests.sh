@@ -15,9 +15,9 @@
 #   -h, --help      このヘルプを表示する
 #
 # テスト名（省略時はすべて実行）:
-#   netlink    Phase 2: Netlink 統合テスト
-#   nftables   Phase 3: nftables / tc 統合テスト
-#   lifecycle  Phase 4: ライフサイクル統合テスト
+#   netlink    Netlink 統合テスト
+#   nftables   nftables / tc 統合テスト
+#   lifecycle  ライフサイクル統合テスト
 #   all        上記すべて（デフォルト）
 #   unit       ユニットテストと非特権統合テスト（cargo test）
 #

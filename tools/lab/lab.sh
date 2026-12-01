@@ -6,6 +6,7 @@
 #                            mapeced の設定を切り替えて再起動する
 #   ./lab.sh test            現在のモードで疎通・アドレス・ポートを検査する
 #   ./lab.sh test-dhcp       DHCPv6 で MAP ルールを受け取る流れとキャッシュを検査する
+#   ./lab.sh test-icmp       ICMP Time Exceeded の埋め込みポートが変換されることを検査する
 #   ./lab.sh test-all        v6plus・fixed・dhcp をすべて検査する
 #   ./lab.sh logs [svc]      ログを表示する（ce は mapeced の journal）
 #   ./lab.sh shell <svc>     コンテナに入る
@@ -134,6 +135,13 @@ cmd_test() {
         sh -c "${COMPOSE[*]} exec -T ce ip -4 addr show dev mape0 | grep -q ' ${expect_v4}/32'"
     log "[$mode] CE IPv6 ${expect_v6} / IPv4 ${expect_v4}: ok"
 
+    # dhcp モードでは MAP ルールを FMR として配っているため、FMR ルートが張られていること
+    if [ "$mode" = dhcp ]; then
+        ce ip -4 route show "$FMR_PREFIX" dev mape0 | grep -q . \
+            || fail "[$mode] FMR route ${FMR_PREFIX} dev mape0 not found"
+        log "[$mode] FMR route ${FMR_PREFIX} dev mape0: ok"
+    fi
+
     ce ping -4 -c 2 -W 2 "$CORE_INET" >/dev/null || fail "[$mode] ping ${CORE_INET}"
     log "[$mode] ping ${CORE_INET}: ok"
 
@@ -186,9 +194,51 @@ cmd_test_dhcp() {
     cmd_test
 }
 
+# ICMP Time Exceeded（type 11）の検査
+#   inet 宛て UDP の TTL を CE の nftables で 1 にして送り、isp で Time Exceeded を返させる。
+#   CE の tc が mark 0x89 を付けて埋め込みポートを S 空間から C 空間へ戻せていれば、
+#   conntrack はこの ICMP を送信した UDP の related と判定する。
+ICMP_TEST_PORT=33434
+
+cmd_test_icmp() {
+    local mode ok invalid i
+    mode=$(current_mode)
+    [ "$mode" != fixed ] || fail "test-icmp needs v6plus or dhcp mode (fixed IP has no port translation)"
+    log "[$mode] ICMP time exceeded for UDP to ${CORE_INET}:${ICMP_TEST_PORT}"
+
+    ce nft delete table ip labicmp >/dev/null 2>&1 || true
+    ce nft -f - <<EOF
+table ip labicmp {
+	chain out {
+		type filter hook output priority filter; policy accept;
+		ip daddr ${CORE_INET} udp dport ${ICMP_TEST_PORT} ip ttl set 1
+	}
+	chain in {
+		type filter hook input priority filter; policy accept;
+		icmp type time-exceeded meta mark & 0xff == 0x89 ct state related counter comment "ok"
+		icmp type time-exceeded ct state invalid counter comment "invalid"
+	}
+}
+EOF
+    # Linux は ICMP Time Exceeded の送信をレート制限するため間隔を空ける
+    for i in 1 2 3; do
+        ce bash -c "echo probe > /dev/udp/${CORE_INET}/${ICMP_TEST_PORT}" || true
+        sleep 1.2
+    done
+
+    ok=$(ce nft list chain ip labicmp in | sed -nE 's/.*packets ([0-9]+) bytes [0-9]+ comment "ok".*/\1/p')
+    invalid=$(ce nft list chain ip labicmp in | sed -nE 's/.*packets ([0-9]+) bytes [0-9]+ comment "invalid".*/\1/p')
+    ce nft delete table ip labicmp
+    log "[$mode] time exceeded: related with mark 0x89 = ${ok:-0}, invalid = ${invalid:-0}"
+    [ "${ok:-0}" -gt 0 ] || fail "[$mode] no ICMP time exceeded was translated with mark 0x89"
+    [ "${invalid:-0}" -eq 0 ] || fail "[$mode] ${invalid} ICMP time exceeded were not matched by conntrack"
+    log "[$mode] ICMP time exceeded: ok"
+}
+
 cmd_test_all() {
     set_mode v6plus
     cmd_test
+    cmd_test_icmp
     set_mode fixed
     cmd_test
     cmd_test_dhcp
@@ -211,8 +261,9 @@ case "${1:-}" in
     mode) set_mode "${2:?mode required (v6plus | fixed)}" ;;
     test) cmd_test ;;
     test-dhcp) cmd_test_dhcp ;;
+    test-icmp) cmd_test_icmp ;;
     test-all) cmd_test_all ;;
     logs) cmd_logs "${2:-}" ;;
     shell) "${COMPOSE[@]}" exec "${2:?service required}" bash ;;
-    *) sed -n '2,14p' "$0"; exit 1 ;;
+    *) sed -n '2,15p' "$0"; exit 1 ;;
 esac

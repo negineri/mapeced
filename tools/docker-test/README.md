@@ -9,7 +9,7 @@ root に Rust がインストールされていない環境で、`CAP_NET_ADMIN`
 
 ## 使い方
 
-### すべての統合テスト（Phase 2–4）を実行
+### すべての統合テスト（netlink・nftables・lifecycle）を実行
 
 ```bash
 ./tools/docker-test/run-tests.sh
@@ -18,16 +18,16 @@ root に Rust がインストールされていない環境で、`CAP_NET_ADMIN`
 ### テスト種別を指定して実行
 
 ```bash
-# Netlink テストのみ（Phase 2）
+# Netlink テストのみ
 ./tools/docker-test/run-tests.sh netlink
 
-# nftables / tc テストのみ（Phase 3）
+# nftables / tc テストのみ
 ./tools/docker-test/run-tests.sh nftables
 
-# ライフサイクルテストのみ（Phase 4）
+# ライフサイクルテストのみ
 ./tools/docker-test/run-tests.sh lifecycle
 
-# ユニットテスト + 非特権統合テスト（Phase 1）
+# ユニットテスト + 非特権統合テスト（cargo test）
 ./tools/docker-test/run-tests.sh unit
 
 # 複数指定

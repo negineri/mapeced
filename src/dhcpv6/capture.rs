@@ -1,7 +1,6 @@
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 
 use libc;
-use nix::net::if_::if_nametoindex;
 use tokio::io::unix::AsyncFd;
 use tokio::sync::mpsc;
 use tracing::{debug, warn};
@@ -98,7 +97,7 @@ fn create_packet_socket(ifindex: u32) -> Result<OwnedFd, MapEError> {
         )
     };
     if fd < 0 {
-        return Err(MapEError::NetlinkError(format!(
+        return Err(MapEError::CaptureError(format!(
             "socket() failed: {}",
             std::io::Error::last_os_error()
         )));
@@ -121,7 +120,7 @@ fn create_packet_socket(ifindex: u32) -> Result<OwnedFd, MapEError> {
     if ret < 0 {
         let err = std::io::Error::last_os_error();
         unsafe { libc::close(fd) };
-        return Err(MapEError::NetlinkError(format!(
+        return Err(MapEError::CaptureError(format!(
             "setsockopt SO_ATTACH_FILTER failed: {err}"
         )));
     }
@@ -142,7 +141,7 @@ fn create_packet_socket(ifindex: u32) -> Result<OwnedFd, MapEError> {
     if ret < 0 {
         let err = std::io::Error::last_os_error();
         unsafe { libc::close(fd) };
-        return Err(MapEError::NetlinkError(format!("bind() failed: {err}")));
+        return Err(MapEError::CaptureError(format!("bind() failed: {err}")));
     }
 
     Ok(unsafe { OwnedFd::from_raw_fd(fd) })
@@ -188,12 +187,11 @@ fn extract_dhcpv6_payload(frame: &[u8]) -> Option<&[u8]> {
 
 /// Capture DHCPv6 packets on the given interface and send parsed MAP rules via `tx`.
 pub async fn run_capture(ifname: &str, tx: mpsc::Sender<Vec<MapRule>>) -> Result<(), MapEError> {
-    let ifindex = if_nametoindex(ifname)
-        .map_err(|e| MapEError::NetlinkError(format!("if_nametoindex({ifname}): {e}")))?;
+    let ifindex = crate::netlink::ifindex(ifname)?;
 
     let owned_fd = create_packet_socket(ifindex)?;
     let async_fd = AsyncFd::new(owned_fd)
-        .map_err(|e| MapEError::NetlinkError(format!("AsyncFd::new failed: {e}")))?;
+        .map_err(|e| MapEError::CaptureError(format!("AsyncFd::new failed: {e}")))?;
 
     let mut buf = vec![0u8; 65535];
 
@@ -201,7 +199,7 @@ pub async fn run_capture(ifname: &str, tx: mpsc::Sender<Vec<MapRule>>) -> Result
         let mut guard = async_fd
             .readable()
             .await
-            .map_err(|e| MapEError::NetlinkError(format!("readable() failed: {e}")))?;
+            .map_err(|e| MapEError::CaptureError(format!("readable() failed: {e}")))?;
 
         let result = guard.try_io(|fd| {
             let n = unsafe {

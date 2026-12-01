@@ -1,4 +1,4 @@
-//! Phase 1: DHCPv6 パーサー E2E テスト（非特権）
+//! DHCPv6 パーサー E2E テスト（非特権）
 //!
 //! バイト列は RFC 7598 の形式（OPTION_S46_PORTPARAMS は offset 8 bit / PSID-len 8 bit / PSID 16 bit の 4 バイト）。
 //!
@@ -148,8 +148,7 @@ fn dhcp_e2e_03_parse_to_try_compute() {
         params.ce_ipv6_addr,
         "2404:9200:225:100:0:6a49::".parse::<Ipv6Addr>().unwrap()
     );
-    // ポートレンジが空でないことを確認
-    assert!(!params.port_ranges.is_empty());
+    // SNAT 用ポートレンジが正しい順序であることを確認
     assert!(params.port_start <= params.port_end);
 }
 
