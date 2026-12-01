@@ -263,7 +263,8 @@ table ip labicmp {
 	}
 }
 EOF
-    # Linux は ICMP Time Exceeded の送信をレート制限するため間隔を空ける
+    # Linux は ICMP Time Exceeded の送信をレート制限するためプローブ間隔を空ける
+    # 最後のプローブ後は ICMP 応答の到着待ちのみでよい
     for i in 1 2 3; do
         ce bash -c "echo probe > /dev/udp/${CORE_INET}/${ICMP_TEST_PORT}" || true
         if [ "$i" -lt 3 ]; then
@@ -283,7 +284,7 @@ EOF
 }
 
 cmd_test_all() {
-    [ "$(current_mode 2>/dev/null || true)" = v6plus ] || set_mode v6plus
+    set_mode v6plus
     cmd_test
     cmd_test_icmp
     set_mode fixed
