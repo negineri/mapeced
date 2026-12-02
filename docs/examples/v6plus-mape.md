@@ -84,7 +84,7 @@ RequiredForOnline=no
 # - IPv6: WAN（eth0）の委任プレフィックスからサブネット ID 0x1 の /64 を割り当て、RA で広告する。
 #   RA の RDNSS には HGW 自身の LAN 側リンクローカルアドレスを載せる（DNS=_link_local。固定の IPv6 アドレス不要）。
 #   systemd-resolved が DNSStubListenerExtra=:: でこれを受け、ISP から通知された DNS サーバーへ転送する。
-# - IPv4Forwarding= / IPv6Forwarding= で、このリンクでのパケット転送を有効にする。
+# - パケット転送は networkd.conf.d/forwarding.conf で全体に有効にしている（リンク単位の IPv6Forwarding= だけでは IPv6 は転送されない）。
 
 [Match]
 Name=lan0
@@ -94,8 +94,6 @@ Address=192.168.1.1/24
 DHCPServer=yes
 IPv6SendRA=yes
 DHCPPrefixDelegation=yes
-IPv4Forwarding=yes
-IPv6Forwarding=yes
 
 [DHCPServer]
 PoolOffset=100
@@ -133,7 +131,6 @@ Name=mape0
 [Network]
 KeepConfiguration=yes
 LinkLocalAddressing=no
-IPv4Forwarding=yes
 
 [Route]
 Destination=0.0.0.0/0
@@ -141,6 +138,27 @@ Destination=0.0.0.0/0
 [Link]
 ActivationPolicy=manual
 RequiredForOnline=no
+```
+
+### パケット転送: `networkd.conf.d/forwarding.conf`
+
+実ファイル: [`configs/v6plus-mape/networkd.conf.d/forwarding.conf`](./configs/v6plus-mape/networkd.conf.d/forwarding.conf)
+
+`/etc/systemd/networkd.conf.d/forwarding.conf` に配置します。IPv6 の転送には `.network` のリンク単位の設定ではなく、この全体設定が必要です（[README](README.md#パケット転送) を参照）。
+
+```ini
+# /etc/systemd/networkd.conf.d/forwarding.conf
+#
+# HGW として IPv4 / IPv6 のパケット転送を全インターフェースで有効にする。
+#
+# - IPv6 は .network のリンク単位の IPv6Forwarding= だけでは転送されず、この全体設定
+#   （net.ipv6.conf.all.forwarding）が必要。IPv4 もここで有効にすれば、各 .network での指定は不要になる。
+# - WAN・トンネル側でも転送が有効になるが、nftables の forward チェイン（policy drop）で許可した通信だけが転送される。
+# - 反映には systemd-networkd の再起動（systemctl restart systemd-networkd）が必要。
+
+[Network]
+IPv4Forwarding=yes
+IPv6Forwarding=yes
 ```
 
 ## 2. nftables
@@ -263,13 +281,15 @@ DNSStubListenerExtra=::
 
 ```bash
 sudo cp docs/examples/configs/v6plus-mape/networkd/*.network /etc/systemd/network/
+sudo mkdir -p /etc/systemd/networkd.conf.d
+sudo cp docs/examples/configs/v6plus-mape/networkd.conf.d/forwarding.conf /etc/systemd/networkd.conf.d/forwarding.conf
 sudo cp docs/examples/configs/v6plus-mape/nftables.conf /etc/nftables.conf
 sudo mkdir -p /etc/mapeced
 sudo cp docs/examples/configs/v6plus-mape/mapeced.toml /etc/mapeced/config.toml
 sudo mkdir -p /etc/systemd/resolved.conf.d
 sudo cp docs/examples/configs/v6plus-mape/resolved/lan.conf /etc/systemd/resolved.conf.d/lan.conf
 
-sudo networkctl reload
+sudo systemctl restart systemd-networkd
 sudo nft -c -f /etc/nftables.conf
 # 初期セットアップで nftables を有効化済みでも新しい /etc/nftables.conf を読み込むよう reload する
 sudo systemctl enable nftables

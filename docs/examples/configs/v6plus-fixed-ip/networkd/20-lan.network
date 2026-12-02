@@ -6,7 +6,7 @@
 # - IPv6: WAN（eth0）の委任プレフィックスからサブネット ID 0x1 の /64 を割り当て、RA で広告する。
 #   RA の RDNSS には HGW 自身の LAN 側リンクローカルアドレスを載せる（DNS=_link_local。固定の IPv6 アドレス不要）。
 #   systemd-resolved が DNSStubListenerExtra=:: でこれを受け、ISP から通知された DNS サーバーへ転送する。
-# - IPv4Forwarding= / IPv6Forwarding= で、このリンクでのパケット転送を有効にする。
+# - パケット転送は networkd.conf.d/forwarding.conf で全体に有効にしている（リンク単位の IPv6Forwarding= だけでは IPv6 は転送されない）。
 # - IP8 /29 〜 IP64 /26 契約では、Address= に割り当てられたグローバル IPv4 サブネットを指定する。
 
 [Match]
@@ -17,8 +17,6 @@ Address=192.168.1.1/24
 DHCPServer=yes
 IPv6SendRA=yes
 DHCPPrefixDelegation=yes
-IPv4Forwarding=yes
-IPv6Forwarding=yes
 
 [DHCPServer]
 PoolOffset=100

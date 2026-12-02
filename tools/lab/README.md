@@ -53,7 +53,7 @@ cd tools/lab
 | `./lab.sh test-ra` | RA のみ（DHCPv6-PD なし）環境での MAP-E・固定 IP・LAN `/64` 経路共存を検査する（下記） |
 | `./lab.sh test-dual` | MAP-E（`mape0`）と固定 IP（`fixip0`）の複数トンネル同時併用を検査する |
 | `./lab.sh test-dslite` | DS-Lite（静的 AFTR FQDN・DHCPv6 `OPTION_AFTR_NAME`・停止時の WAN IPv6 保持）を検査する |
-| `./lab.sh test-examples` | `docs/examples/configs/` の Debian 13 HGW 設定例（`v6plus-mape`・`v6plus-fixed-ip`・`multi-tunnel-vlan`・`dslite`）を実ファイルそのまま適用し、`lanclient` からの LAN / VLAN 転送と、ISP から通知された DNS サーバー（DHCPv6 / RA RDNSS）による LAN 側の名前解決（IPv4 の HGW アドレス・RA RDNSS で広告する HGW リンクローカルアドレス経由）を検査する |
+| `./lab.sh test-examples` | `docs/examples/configs/` の Debian 13 HGW 設定例（`v6plus-mape`・`v6plus-fixed-ip`・`multi-tunnel-vlan`・`dslite`）を実ファイルそのまま適用し、`lanclient` からの LAN / VLAN 転送（IPv4、および委任プレフィックスのあるシナリオでは IPv6）と、ISP から通知された DNS サーバー（DHCPv6 / RA RDNSS）による LAN 側の名前解決（IPv4 の HGW アドレス・RA RDNSS で広告する HGW リンクローカルアドレス経由）を検査する |
 | `./lab.sh test-icmp` | ICMP Time Exceeded の埋め込みポートが変換されることを検査する（下記） |
 | `./lab.sh test-all` | すべてのモードを検査する（v6plus・ocn・ra は ICMP を含む） |
 | `./lab.sh logs [ce\|isp\|inet]` | ログを表示する（ce は mapeced と networkd の journal） |

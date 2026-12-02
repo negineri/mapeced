@@ -5,6 +5,7 @@
 #   DNS には HGW 自身（192.168.20.1、systemd-resolved が resolved/lan.conf で待ち受け）を通知する。
 # - IPv6: WAN（eth0）の委任プレフィックスからサブネット ID 0x20 の /64 を割り当て、RA で広告する。
 #   RA の RDNSS には HGW 自身の VLAN 側リンクローカルアドレスを載せる（DNS=_link_local）。
+# - パケット転送は networkd.conf.d/forwarding.conf で全体に有効にしている（リンク単位の IPv6Forwarding= だけでは IPv6 は転送されない）。
 # - [RoutingPolicyRule] From=192.168.20.0/24 → Table=101（Priority=1101）で、
 #   VLAN 20 発の IPv4 通信だけを経路表 101（fixip0 のデフォルト経路）へ振り分ける。
 # - HGW 宛て・サブネット間の通信を main で処理する全体ルール（SuppressPrefixLength=0）は 21-vlan10.network にある。
@@ -17,8 +18,6 @@ Address=192.168.20.1/24
 DHCPServer=yes
 IPv6SendRA=yes
 DHCPPrefixDelegation=yes
-IPv4Forwarding=yes
-IPv6Forwarding=yes
 
 [DHCPServer]
 PoolOffset=100

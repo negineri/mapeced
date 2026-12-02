@@ -567,7 +567,10 @@ cmd_test_dslite() {
 examples_reset_ce() {
     ce systemctl stop mapeced >/dev/null 2>&1 || true
     ce systemctl stop systemd-resolved >/dev/null 2>&1 || true
-    ce rm -rf /run/systemd/resolved.conf.d /etc/netns/lanclient
+    ce rm -rf /run/systemd/resolved.conf.d /etc/netns/lanclient /run/systemd/networkd.conf.d
+    # networkd は設定を外しても sysctl を戻さないため、設定例の forwarding.conf が転送を有効にすることを検査できるよう戻す
+    ce sysctl -qw net.ipv4.conf.all.forwarding=0 net.ipv4.conf.default.forwarding=0 \
+        net.ipv6.conf.all.forwarding=0 net.ipv6.conf.default.forwarding=0 >/dev/null 2>&1 || true
     ce nft delete table inet hgw >/dev/null 2>&1 || true
     ce nft delete table ip hgw_nat >/dev/null 2>&1 || true
     ce ip netns del lanclient >/dev/null 2>&1 || true
@@ -602,8 +605,14 @@ install_example_networkd() {
             [ -f \"\$f\" ] || continue
             cp \"\$f\" \"/run/systemd/network/25-example-\$(basename \"\$f\")\"
         done
+        mkdir -p /run/systemd/networkd.conf.d
+        cp /etc/mapeced-examples/${scenario}/networkd.conf.d/forwarding.conf /run/systemd/networkd.conf.d/
     "
-    ce networkctl reload
+    # networkd.conf.d（IPv4 / IPv6 転送の全体設定）は reload では反映されないため再起動する
+    ce systemctl restart systemd-networkd
+    [ "$(ce sysctl -n net.ipv6.conf.all.forwarding)" = 1 ] && [ "$(ce sysctl -n net.ipv4.conf.all.forwarding)" = 1 ] \
+        || fail "[examples:${scenario}] networkd.conf.d/forwarding.conf did not enable IPv4 / IPv6 forwarding"
+    log "[examples:${scenario}] IPv4 / IPv6 forwarding enabled by networkd.conf.d/forwarding.conf: ok"
 }
 
 # ce 内に LAN 側 veth（lan0 <-> lanclient:eth0）を作成する
@@ -683,6 +692,22 @@ verify_lanclient_dns() {
     lanclient_lookup "$label" "IPv6 RDNSS" "${rdnss}%${client_if}"
 }
 
+# lanclient から ISP 側の IPv6 アドレス（ISP の DNS サーバー）への通信が HGW で転送されることを検査する
+#   lanclient は HGW の RA（委任プレフィックスから配分した /64）で SLAAC アドレスを得る。
+#   実 ISP と同様に、疑似 ISP 側の委任プレフィックスの経路を CE のリンクローカルアドレス宛てにする
+verify_lanclient_ipv6() {
+    local label=$1 client_if=$2 ce_lla src
+    ce_lla=$(ce ip -6 addr show dev eth0 scope link | awk '/inet6/ { sub("/.*", "", $2); print $2; exit }')
+    [ -n "$ce_lla" ] || fail "[examples:${label}] no link-local address on ce eth0"
+    isp ip -6 route replace "${PD_PREFIX}/${PD_LEN}" via "$ce_lla" dev wan0
+    wait_for "[examples:${label}] SLAAC address on lanclient ${client_if}" 30 \
+        sh -c "${COMPOSE[*]} exec -T ce ip netns exec lanclient ip -6 addr show dev '${client_if}' scope global -tentative | grep -q inet6"
+    src=$(ce ip netns exec lanclient ip -6 addr show dev "$client_if" scope global | awk '/inet6/ { sub("/.*", "", $2); print $2; exit }')
+    wait_for "[examples:${label}] IPv6 ping from lanclient ${src} to ${LAB_DNS_IPV6}" 30 \
+        sh -c "${COMPOSE[*]} exec -T ce ip netns exec lanclient ping -6 -c 1 -W 2 '${LAB_DNS_IPV6}'"
+    log "[examples:${label}] IPv6 forwarding lanclient ${src} -> ${LAB_DNS_IPV6}: ok"
+}
+
 # lanclient からの HTTP 疎通と送信元 IP（および MAP-E の場合は PSID ポート）を検査する
 verify_lanclient_http() {
     local label=$1 expect_v4=$2 psid=${3:-} psid_offset=${4:-0} psid_len=${5:-0} port_min=${6:-0}
@@ -736,6 +761,7 @@ cmd_test_examples() {
     verify_lanclient_http "v6plus-mape" "$EXPECTED_MAPE_IPV4" \
         "$EXPECTED_PSID" "$V6PLUS_PSID_OFFSET" "$V6PLUS_PSID_LEN" "$V6PLUS_PORT_MIN"
     verify_lanclient_dns "v6plus-mape" 192.168.1.1 lan0 eth0
+    verify_lanclient_ipv6 "v6plus-mape" eth0
 
     # 3. v6plus-fixed-ip（固定 IP IP1 /32 + nftables masquerade + LAN 転送）
     log "[examples:v6plus-fixed-ip] testing Debian 13 HGW example"
@@ -756,6 +782,7 @@ cmd_test_examples() {
     ce ip netns exec lanclient ip route replace default via 192.168.1.1 dev eth0
     verify_lanclient_http "v6plus-fixed-ip" "$FIXED_IPV4"
     verify_lanclient_dns "v6plus-fixed-ip" 192.168.1.1 lan0 eth0
+    verify_lanclient_ipv6 "v6plus-fixed-ip" eth0
 
     # 4. multi-tunnel-vlan（MAP-E mape0 + 固定 IP fixip0、LAN VLAN 10 / 20 振り分け）
     log "[examples:multi-tunnel-vlan] testing Debian 13 HGW multi-tunnel + VLAN 10/20 example"
@@ -794,11 +821,13 @@ cmd_test_examples() {
     verify_lanclient_http "multi-tunnel-vlan/vlan10" "$EXPECTED_MAPE_IPV4" \
         "$EXPECTED_PSID" "$V6PLUS_PSID_OFFSET" "$V6PLUS_PSID_LEN" "$V6PLUS_PORT_MIN"
     verify_lanclient_dns "multi-tunnel-vlan/vlan10" 192.168.10.1 vlan10 eth0.10
+    verify_lanclient_ipv6 "multi-tunnel-vlan/vlan10" eth0.10
 
     # VLAN 20 → fixip0（固定 IP）
     ce ip netns exec lanclient ip route replace default via 192.168.20.1 dev eth0.20
     verify_lanclient_http "multi-tunnel-vlan/vlan20" "$FIXED_IPV4"
     verify_lanclient_dns "multi-tunnel-vlan/vlan20" 192.168.20.1 vlan20 eth0.20
+    verify_lanclient_ipv6 "multi-tunnel-vlan/vlan20" eth0.20
 
     # 5. dslite（DS-Lite dslite0 + B4 NAT なし LAN 転送、AFTR 側で CGNAT）
     log "[examples:dslite] testing Debian 13 HGW DS-Lite example"
@@ -819,6 +848,7 @@ cmd_test_examples() {
     ce ip netns exec lanclient ip route replace default via 192.168.1.1 dev eth0
     verify_lanclient_http "dslite" "$DSLITE_AFTR_PUBLIC_IPV4"
     verify_lanclient_dns "dslite" 192.168.1.1 lan0 eth0
+    # 疑似 AFTR（dslite プロファイル）は委任プレフィックスを配らず LAN に IPv6 が無いため、IPv6 転送は検査しない
 
     examples_reset_ce
     trap - EXIT

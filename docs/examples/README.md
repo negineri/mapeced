@@ -2,7 +2,7 @@
 
 WAN / LAN の 2 NIC を持つ Debian 13（trixie）マシンをホームゲートウェイ（HGW / ルーター）として構成する際の、`systemd-networkd`・`nftables`・`mapeced` の設定例をまとめています。
 
-すべての設定ファイル実体は [`configs/`](configs/) 配下に配置されており、疑似 ISP 環境（[`tools/lab`](../../tools/lab/README.md) の `./lab.sh test-examples`）で実際に Debian 13 コンテナ上での読み込み・構文検査・LAN 側からの E2E 通信と、ISP から通知された DNS サーバーによる LAN 側の名前解決（HGW の `systemd-resolved` 経由。IPv4 は DHCPv4 で配布するアドレス、IPv6 は RA の RDNSS で広告するリンクローカルアドレス宛て）を自動検証しています。
+すべての設定ファイル実体は [`configs/`](configs/) 配下に配置されており、疑似 ISP 環境（[`tools/lab`](../../tools/lab/README.md) の `./lab.sh test-examples`）で実際に Debian 13 コンテナ上での読み込み・構文検査・LAN 側からの E2E 通信（IPv4、および DHCPv6-PD のあるシナリオでは IPv6 の転送）と、ISP から通知された DNS サーバーによる LAN 側の名前解決（HGW の `systemd-resolved` 経由。IPv4 は DHCPv4 で配布するアドレス、IPv6 は RA の RDNSS で広告するリンクローカルアドレス宛て）を自動検証しています。
 
 ## 前提環境
 
@@ -25,6 +25,18 @@ sudo apt-get install -y nftables iproute2
 # systemd-networkd と nftables の有効化（ifupdown / NetworkManager と併用しないこと）
 sudo systemctl enable --now systemd-networkd nftables
 ```
+
+### パケット転送
+
+HGW として転送を有効にするため、各シナリオの `networkd.conf.d/forwarding.conf` を `/etc/systemd/networkd.conf.d/` に配置し、`systemd-networkd` を再起動します（`networkctl reload` では反映されません）。
+
+```bash
+sudo mkdir -p /etc/systemd/networkd.conf.d
+sudo cp docs/examples/configs/<シナリオ>/networkd.conf.d/forwarding.conf /etc/systemd/networkd.conf.d/forwarding.conf
+sudo systemctl restart systemd-networkd
+```
+
+> **注意**: `.network` のリンク単位の `IPv6Forwarding=yes`（`IPv6SendRA=yes` でも暗黙に有効）は、そのインターフェースの `forwarding` を切り替えるだけで、IPv6 パケットは転送されません。IPv6 の転送には `networkd.conf` の全体設定（`net.ipv6.conf.all.forwarding`）が必要です。IPv4 も同じファイルで全インターフェースの転送を有効にしています。転送させる通信は `nftables` の forward チェイン（`policy drop`）で制限します。
 
 > **注意**: Debian 既定の `/etc/nftables.conf` 先頭にある `flush ruleset` は残さないでください。`nftables` の再読み込みのたびに `mapeced` が管理する `table ip mapeced`（MAP-E のポート制限付き SNAT・`tc` 用マーク）まで削除され、MAP-E の IPv4 通信が止まります。各設定例のように、自分で管理するテーブルだけを `flush table` してください。
 
@@ -51,9 +63,8 @@ sudo systemctl restart systemd-resolved
 各設定ファイルを配置した後は以下で反映します。
 
 ```bash
-# systemd-networkd の設定反映
-sudo networkctl reload
-sudo networkctl reconfigure eth0 lan0
+# systemd-networkd の設定反映（networkd.conf.d を追加・変更した場合は restart）
+sudo systemctl restart systemd-networkd
 
 # nftables の構文チェックと反映
 sudo nft -c -f /etc/nftables.conf

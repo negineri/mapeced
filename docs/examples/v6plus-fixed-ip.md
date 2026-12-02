@@ -13,6 +13,7 @@ ISP (NGN) ──[eth0]── Debian 13 HGW (fixip0) ──[lan0]── LAN
 - `/etc/systemd/network/10-wan.network` → [`10-wan.network`](configs/v6plus-fixed-ip/networkd/10-wan.network)
 - `/etc/systemd/network/20-lan.network` → [`20-lan.network`](configs/v6plus-fixed-ip/networkd/20-lan.network)
 - `/etc/systemd/network/30-fixip0.network` → [`30-fixip0.network`](configs/v6plus-fixed-ip/networkd/30-fixip0.network)
+- `/etc/systemd/networkd.conf.d/forwarding.conf` → [`forwarding.conf`](configs/v6plus-fixed-ip/networkd.conf.d/forwarding.conf)（IPv4 / IPv6 転送の全体設定。反映には `systemctl restart systemd-networkd`）
 
 ## 2. `nftables`
 

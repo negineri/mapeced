@@ -25,6 +25,7 @@ ISP (NGN) ──[eth0]── HGW ──┤                                      
 - `/etc/systemd/network/22-vlan20.network` → [`22-vlan20.network`](configs/multi-tunnel-vlan/networkd/22-vlan20.network)
 - `/etc/systemd/network/30-mape0.network` → [`30-mape0.network`](configs/multi-tunnel-vlan/networkd/30-mape0.network)
 - `/etc/systemd/network/30-fixip0.network` → [`30-fixip0.network`](configs/multi-tunnel-vlan/networkd/30-fixip0.network)
+- `/etc/systemd/networkd.conf.d/forwarding.conf` → [`forwarding.conf`](configs/multi-tunnel-vlan/networkd.conf.d/forwarding.conf)（IPv4 / IPv6 転送の全体設定。反映には `systemctl restart systemd-networkd`）
 
 `21-vlan10.network` に `SuppressPrefixLength=0`（Priority 1000）を置くことで、HGW 宛てやサブネット間のローカル経路を優先しつつ、デフォルト経路だけを VLAN ごとの経路表（100 / 101）へ振り分けます。このルールは送信元を限定しない全体ルールで `vlan20` 側の戻り通信にも効くため、`21-vlan10.network` を削除・改名する場合は別の `.network` へ移してください。
 

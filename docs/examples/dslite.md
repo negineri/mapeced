@@ -14,6 +14,7 @@ DS-Lite では NAPT を AFTR 側で行うため、`mapeced` は AFTR FQDN の名
   - `aftr` を省略して DHCPv6 `OPTION_AFTR_NAME`（RFC 6334）から取得する場合は、`[DHCPv6]` に `RequestOptions=64` を含めて ORO で要求します（設定例には記載済み）。
 - `/etc/systemd/network/20-lan.network` → [`20-lan.network`](configs/dslite/networkd/20-lan.network)
 - `/etc/systemd/network/30-dslite0.network` → [`30-dslite0.network`](configs/dslite/networkd/30-dslite0.network)
+- `/etc/systemd/networkd.conf.d/forwarding.conf` → [`forwarding.conf`](configs/dslite/networkd.conf.d/forwarding.conf)（IPv4 / IPv6 転送の全体設定。反映には `systemctl restart systemd-networkd`）
 
 ## 2. `nftables`
 
