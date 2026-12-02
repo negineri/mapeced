@@ -16,6 +16,11 @@ PoolSize=100
 EmitDNS=yes
 DNS=192.168.10.1
 
+[IPv6SendRA]
+# RDNSS として HGW 自身の LAN 側リンクローカルアドレスを広告する（固定値不要）。
+# 問い合わせは systemd-resolved（resolved/lan.conf の DNSStubListenerExtra=::）が受け、ISP の DNS へ転送する
+DNS=_link_local
+
 [DHCPPrefixDelegation]
 UplinkInterface=eth0
 SubnetId=0x10

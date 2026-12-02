@@ -618,26 +618,63 @@ install_example_resolved() {
     ce systemctl restart systemd-resolved
 }
 
+# systemd-resolved の待ち受け状況とログを表示する（DNS 検査失敗時の診断用）
+dump_resolved_state() {
+    echo "---- ce: DNS listeners (ss -lnup / -lntp sport 53) ----" >&2
+    ce ss -lnup 'sport = :53' >&2 || true
+    ce ss -lntp 'sport = :53' >&2 || true
+    echo "---- ce: journalctl -u systemd-resolved ----" >&2
+    ce journalctl -u systemd-resolved --no-pager -n 50 >&2 || true
+}
+
+dns_fail() {
+    dump_resolved_state
+    fail "$@"
+}
+
+# lanclient の /etc/resolv.conf（ip netns exec で重ねる）を指定の DNS サーバーにして名前解決・HTTP を検査する
+lanclient_lookup() {
+    local label=$1 desc=$2 nameserver=$3 got out
+    ce sh -c "mkdir -p /etc/netns/lanclient && echo 'nameserver ${nameserver}' > /etc/netns/lanclient/resolv.conf"
+    for _ in $(seq 30); do
+        got=$(ce ip netns exec lanclient getent ahostsv4 "$LAB_DNS_NAME" 2>/dev/null | awk 'NR == 1 { print $1 }') || true
+        [ -n "$got" ] && break
+        sleep 1
+    done
+    [ "$got" = "$CORE_INET" ] \
+        || dns_fail "[examples:${label}] ${LAB_DNS_NAME} resolved to '${got}' via ${desc} ${nameserver}, expected ${CORE_INET}"
+    out=$(ce ip netns exec lanclient curl -4 -sS -m 5 "http://${LAB_DNS_NAME}/") \
+        || dns_fail "[examples:${label}] HTTP to ${LAB_DNS_NAME} from lanclient (${desc})"
+    log "[examples:${label}] ${desc} DNS ${nameserver} -> ISP DNS (${LAB_DNS_NAME} = ${got}, HTTP seen from ${out}): ok"
+}
+
 # ISP から通知された DNS サーバーが LAN 側で使われることを検査する
 #   1. CE の systemd-resolved が WAN（eth0）の DHCPv6 / RA から ISP の DNS サーバーを取得している
-#   2. lanclient が HGW の LAN 側アドレス（DHCPServer の DNS=）に問い合わせ、ISP の DNS でのみ解決できる名前を解決できる
-# （systemd-networkd の LAN 側 RA は静的な DNS= しか RDNSS に載せないため、RDNSS は検査しない）
+#   2. IPv4: HGW の LAN 側 IPv4 アドレス（DHCPServer の DNS=）経由で、ISP の DNS でのみ解決できる名前を解決できる
+#   3. IPv6: HGW が LAN へ送る RA の RDNSS が HGW 自身の LAN 側リンクローカルアドレス（DNS=_link_local）であり、
+#      そのアドレス宛ての問い合わせ（systemd-resolved の DNSStubListenerExtra=::）で同じ名前を解決できる
 verify_lanclient_dns() {
-    local label=$1 gw=$2 got out
+    local label=$1 gw=$2 hgw_if=$3 client_if=$4 lla rdnss
     wait_for "[examples:${label}] ISP DNS ${LAB_DNS_IPV6} on ce eth0 (systemd-resolved)" 60 \
         sh -c "${COMPOSE[*]} exec -T ce resolvectl dns eth0 | grep -qF '${LAB_DNS_IPV6}'"
     log "[examples:${label}] resolved learned ISP DNS ${LAB_DNS_IPV6} on eth0: ok"
 
-    # ip netns exec は /etc/netns/<name>/resolv.conf を /etc/resolv.conf に重ねる（DHCPv4 で受け取る DNS= を模す）
-    ce sh -c "mkdir -p /etc/netns/lanclient && echo 'nameserver ${gw}' > /etc/netns/lanclient/resolv.conf"
-    wait_for "[examples:${label}] DNS lookup of ${LAB_DNS_NAME} via ${gw}" 30 \
-        sh -c "${COMPOSE[*]} exec -T ce ip netns exec lanclient getent ahostsv4 '${LAB_DNS_NAME}' | grep -q ."
-    got=$(ce ip netns exec lanclient getent ahostsv4 "$LAB_DNS_NAME" | awk 'NR == 1 { print $1 }')
-    [ "$got" = "$CORE_INET" ] \
-        || fail "[examples:${label}] ${LAB_DNS_NAME} resolved to '${got}' via ${gw}, expected ${CORE_INET}"
-    out=$(ce ip netns exec lanclient curl -4 -sS -m 5 "http://${LAB_DNS_NAME}/") \
-        || fail "[examples:${label}] HTTP to ${LAB_DNS_NAME} from lanclient"
-    log "[examples:${label}] DNS via ${gw} -> ISP DNS (${LAB_DNS_NAME} = ${got}, HTTP seen from ${out}): ok"
+    lanclient_lookup "$label" "IPv4" "$gw"
+
+    lla=$(ce ip -6 addr show dev "$hgw_if" scope link | awk '/inet6/ { sub("/.*", "", $2); print $2; exit }')
+    [ -n "$lla" ] || dns_fail "[examples:${label}] no link-local address on ce ${hgw_if}"
+    rdnss=""
+    for _ in $(seq 30); do
+        rdnss=$(ce ip netns exec lanclient rdisc6 -1 -w 3000 "$client_if" 2>/dev/null \
+            | awk 'tolower($0) ~ /recursive dns server/ { print $NF; exit }') || true
+        [ -n "$rdnss" ] && break
+        sleep 1
+    done
+    [ "$rdnss" = "$lla" ] \
+        || dns_fail "[examples:${label}] RA RDNSS on lanclient ${client_if} is '${rdnss}', expected HGW ${hgw_if} link-local ${lla}"
+    log "[examples:${label}] RA RDNSS advertises HGW link-local ${lla}: ok"
+
+    lanclient_lookup "$label" "IPv6 RDNSS" "${rdnss}%${client_if}"
 }
 
 # lanclient からの HTTP 疎通と送信元 IP（および MAP-E の場合は PSID ポート）を検査する
@@ -692,7 +729,7 @@ cmd_test_examples() {
     ce ip netns exec lanclient ip route replace default via 192.168.1.1 dev eth0
     verify_lanclient_http "v6plus-mape" "$EXPECTED_MAPE_IPV4" \
         "$EXPECTED_PSID" "$V6PLUS_PSID_OFFSET" "$V6PLUS_PSID_LEN" "$V6PLUS_PORT_MIN"
-    verify_lanclient_dns "v6plus-mape" 192.168.1.1
+    verify_lanclient_dns "v6plus-mape" 192.168.1.1 lan0 eth0
 
     # 3. v6plus-fixed-ip（固定 IP IP1 /32 + nftables masquerade + LAN 転送）
     log "[examples:v6plus-fixed-ip] testing Debian 13 HGW example"
@@ -712,7 +749,7 @@ cmd_test_examples() {
     ce ip netns exec lanclient ip addr replace 192.168.1.10/24 dev eth0
     ce ip netns exec lanclient ip route replace default via 192.168.1.1 dev eth0
     verify_lanclient_http "v6plus-fixed-ip" "$FIXED_IPV4"
-    verify_lanclient_dns "v6plus-fixed-ip" 192.168.1.1
+    verify_lanclient_dns "v6plus-fixed-ip" 192.168.1.1 lan0 eth0
 
     # 4. multi-tunnel-vlan（MAP-E mape0 + 固定 IP fixip0、LAN VLAN 10 / 20 振り分け）
     log "[examples:multi-tunnel-vlan] testing Debian 13 HGW multi-tunnel + VLAN 10/20 example"
@@ -750,12 +787,12 @@ cmd_test_examples() {
     ce ip netns exec lanclient ip route replace default via 192.168.10.1 dev eth0.10
     verify_lanclient_http "multi-tunnel-vlan/vlan10" "$EXPECTED_MAPE_IPV4" \
         "$EXPECTED_PSID" "$V6PLUS_PSID_OFFSET" "$V6PLUS_PSID_LEN" "$V6PLUS_PORT_MIN"
-    verify_lanclient_dns "multi-tunnel-vlan/vlan10" 192.168.10.1
+    verify_lanclient_dns "multi-tunnel-vlan/vlan10" 192.168.10.1 vlan10 eth0.10
 
     # VLAN 20 → fixip0（固定 IP）
     ce ip netns exec lanclient ip route replace default via 192.168.20.1 dev eth0.20
     verify_lanclient_http "multi-tunnel-vlan/vlan20" "$FIXED_IPV4"
-    verify_lanclient_dns "multi-tunnel-vlan/vlan20" 192.168.20.1
+    verify_lanclient_dns "multi-tunnel-vlan/vlan20" 192.168.20.1 vlan20 eth0.20
 
     # 5. dslite（DS-Lite dslite0 + B4 NAT なし LAN 転送、AFTR 側で CGNAT）
     log "[examples:dslite] testing Debian 13 HGW DS-Lite example"
@@ -775,7 +812,7 @@ cmd_test_examples() {
     ce ip netns exec lanclient ip addr replace 192.168.1.10/24 dev eth0
     ce ip netns exec lanclient ip route replace default via 192.168.1.1 dev eth0
     verify_lanclient_http "dslite" "$DSLITE_AFTR_PUBLIC_IPV4"
-    verify_lanclient_dns "dslite" 192.168.1.1
+    verify_lanclient_dns "dslite" 192.168.1.1 lan0 eth0
 
     examples_reset_ce
     trap - EXIT
