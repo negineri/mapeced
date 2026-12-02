@@ -1,57 +1,46 @@
-# VLAN 10: MAP-E（mape0 / 経路表 100）へルーティング
+# VLAN 10: MAP-E トンネル mape0（経路表 100）へルーティング
+#
+# - 15-vlan10.netdev で作成し、20-lan.network で lan0 に収容する VLAN インターフェース。
+# - IPv4: HGW のアドレス 192.168.10.1/24 をゲートウェイとし、DHCPv4 で .100〜.199 を配布する。
+#   DNS には HGW 自身（192.168.10.1、systemd-resolved が resolved/lan.conf で待ち受け）を通知する。
+# - IPv6: WAN（eth0）の委任プレフィックスからサブネット ID 0x10 の /64 を割り当て、RA で広告する。
+#   RA の RDNSS には HGW 自身の VLAN 側リンクローカルアドレスを載せる（DNS=_link_local）。
+# - [RoutingPolicyRule] From=192.168.10.0/24 → Table=100（Priority=1100）で、
+#   VLAN 10 発の IPv4 通信だけを経路表 100（mape0 のデフォルト経路）へ振り分ける。
+# - [RoutingPolicyRule] Table=main SuppressPrefixLength=0（Priority=1000）で、HGW 宛て・サブネット間の通信は
+#   main の接続経路で処理し、デフォルト経路だけを VLAN ごとの経路表へ回す。
+#   送信元を限定しない全体ルールで VLAN 20 側の戻り通信にも効くため、このファイルを消す場合は別の .network へ移す。
+
 [Match]
-# 15-vlan10.netdev で作成した VLAN インターフェース名
 Name=vlan10
 
 [Network]
-# VLAN 10 のゲートウェイ IPv4 アドレス
 Address=192.168.10.1/24
-# VLAN 10 向け IPv4 DHCP サーバーを有効化する
 DHCPServer=yes
-# VLAN 10 側へ IPv6 RA（SLAAC / デフォルト経路 / RDNSS）を広告する
 IPv6SendRA=yes
-# WAN で受け取った DHCPv6-PD プレフィックスから /64 を自動配分する
 DHCPPrefixDelegation=yes
-# IPv4 パケット転送を有効化する
 IPv4Forwarding=yes
-# IPv6 パケット転送を有効化する
 IPv6Forwarding=yes
 
 [DHCPServer]
-# 払い出し開始オフセット（192.168.10.100 から配布）
 PoolOffset=100
-# 払い出しアドレス数（192.168.10.100〜192.168.10.199 の 100 個）
 PoolSize=100
-# DHCPv4 応答に DNS サーバー情報を含める
 EmitDNS=yes
-# VLAN 10 クライアントへ通知する IPv4 DNS サーバー（HGW 上の systemd-resolved）
 DNS=192.168.10.1
 
 [IPv6SendRA]
-# RDNSS として HGW 自身の LAN 側リンクローカルアドレスを広告する（固定値不要）。
-# 問い合わせは systemd-resolved（resolved/lan.conf の DNSStubListenerExtra=::）が受け、ISP の DNS へ転送する
 DNS=_link_local
 
 [DHCPPrefixDelegation]
-# プレフィックスの取得元となる WAN 側インターフェース名
 UplinkInterface=eth0
-# 委任された /56 のうち VLAN 10 へ割り当てる /64 のサブネット ID（例: ::10::/64）
 SubnetId=0x10
 
-# ローカル・サブネット間通信は main の接続経路で処理（default 経路は無視）
 [RoutingPolicyRule]
-# main 経路表を参照する
 Table=main
-# プレフィックス長 0（0.0.0.0/0 のデフォルト経路）を無視し、ローカル接続経路のみヒットさせる
 SuppressPrefixLength=0
-# ポリシールールの評価優先度（小さいほど先に評価。VLAN 個別ルール 1100/1101 より優先）
 Priority=1000
 
-# VLAN 10 発のインターネット向け通信を経路表 100（mape0）へ振り分ける
 [RoutingPolicyRule]
-# 対象となる送信元サブネット（VLAN 10）
 From=192.168.10.0/24
-# 参照する経路表番号（30-mape0.network の Table=100 と一致させる）
 Table=100
-# 評価優先度（Priority=1000 の後に評価）
 Priority=1100

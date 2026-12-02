@@ -1,22 +1,23 @@
 # 固定 IP トンネルの経路管理（systemd-networkd 委譲）
+#
+# - Name=fixip0 は mapeced.toml の [[fixed_ip]] tunnel_interface と一致させる。
+# - トンネルの作成・アドレス付与・UP は mapeced が行う。networkd は経路だけを管理する。
+#   - ActivationPolicy=manual: networkd がリンクを UP/DOWN しない（mapeced が nftables・tc の準備後に UP する）。
+#   - KeepConfiguration=yes: mapeced が付与したアドレスを networkd が削除しない。
+#   - LinkLocalAddressing=no: トンネルに IPv6 リンクローカルアドレスを付けない。
+# - [Route] Destination=0.0.0.0/0 で IPv4 デフォルト経路をこのトンネルへ向ける。
+
 [Match]
-# mapeced.toml の [[fixed_ip]] tunnel_interface と一致させる
 Name=fixip0
 
 [Network]
-# mapeced がトンネルに付与した IPv4 アドレス等を networkd が上書き・削除しないようにする
 KeepConfiguration=yes
-# トンネルデバイス上の不要なリンクローカルアドレス生成を抑止する
 LinkLocalAddressing=no
-# トンネル経由の IPv4 パケット転送を有効化する
 IPv4Forwarding=yes
 
 [Route]
-# IPv4 デフォルト経路を fixip0 へ向ける
 Destination=0.0.0.0/0
 
 [Link]
-# リンクの生成・UP/DOWN は mapeced 側で制御する
 ActivationPolicy=manual
-# 起動時に systemd-networkd-wait-online の完了待ち対象にしない
 RequiredForOnline=no

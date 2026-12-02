@@ -585,16 +585,22 @@ examples_reset_ce() {
 
 # /etc/mapeced-examples/<scenario>/networkd/ の設定を /run/systemd/network/ に配置する
 # （30-*.network は /etc/systemd/network/30-*.network より先にマッチするよう 25-example-* として配置）
+#
+# 10-wan.network は配置せず、疑似 ISP に合わせた lab 側の WAN 設定（ce/10-wan.network と mode ごとの drop-in）を使う。
+# そのため設定例の 10-wan.network（特に dslite の UseAddress=yes・RequestOptions=64）は test-examples では適用されない。
+# 同等の WAN 設定は test-dslite（dslite-dhcp モード）で検証している。
 install_example_networkd() {
     local scenario=$1
     ce sh -c "
         set -e
         dir=/etc/mapeced-examples/${scenario}/networkd
         for f in \"\$dir\"/15-*.netdev \"\$dir\"/20-*.network \"\$dir\"/21-*.network \"\$dir\"/22-*.network; do
-            [ -f \"\$f\" ] && cp \"\$f\" /run/systemd/network/
+            [ -f \"\$f\" ] || continue
+            cp \"\$f\" /run/systemd/network/
         done
         for f in \"\$dir\"/30-*.network; do
-            [ -f \"\$f\" ] && cp \"\$f\" \"/run/systemd/network/25-example-\$(basename \"\$f\")\"
+            [ -f \"\$f\" ] || continue
+            cp \"\$f\" \"/run/systemd/network/25-example-\$(basename \"\$f\")\"
         done
     "
     ce networkctl reload

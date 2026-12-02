@@ -1,10 +1,8 @@
-# LAN VLAN 20（固定 IP 出口向けサブネット）
+# LAN VLAN 20（固定 IP 出口向けサブネット）。20-lan.network の VLAN= で lan0 に収容する
+
 [NetDev]
-# 作成する VLAN 仮想インターフェース名
 Name=vlan20
-# 仮想デバイス種別（IEEE 802.1Q VLAN）
 Kind=vlan
 
 [VLAN]
-# IEEE 802.1Q VLAN ID（1〜4094）
 Id=20

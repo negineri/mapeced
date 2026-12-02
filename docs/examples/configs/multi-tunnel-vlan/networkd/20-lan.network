@@ -1,11 +1,12 @@
 # LAN 物理 NIC（トランクポートとして VLAN 10 / 20 を収容）
+#
+# - Name=lan0 は LAN 側 NIC 名。環境に合わせて enp2s0 等へ読み替える。
+# - lan0 自体にはアドレスを付けず（LinkLocalAddressing=no）、VLAN 10 / 20 のインターフェースだけを載せる。
+
 [Match]
-# LAN 側物理 NIC 名（環境に合わせて enp2s0 等へ変更）
 Name=lan0
 
 [Network]
-# 物理トランク NIC 自体には IP アドレスを持たせず、配下の VLAN インターフェースで L3 を終端する
 LinkLocalAddressing=no
-# この物理 NIC に収容する VLAN 仮想インターフェース（15-vlan*.netdev で定義）
 VLAN=vlan10
 VLAN=vlan20

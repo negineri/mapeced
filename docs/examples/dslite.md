@@ -26,16 +26,19 @@ DS-Lite（RFC 6333）では NAPT を AFTR 側で行うため、B4（HGW）側で
 - `/etc/mapeced/config.toml` → [`mapeced.toml`](configs/dslite/mapeced.toml)
 
 ```toml
-# WAN 側インターフェース名（環境に合わせて enp1s0 等へ変更）
+# mapeced 設定: DS-Lite（transix / クロスパス / v6 コネクト等）
+#
+# - upstream_interface: WAN 側 NIC 名。環境に合わせて読み替える。
+# - aftr: AFTR の FQDN。transix は "gw.transix.jp"、クロスパスは "dgw.xpass.jp"、v6 コネクトは "dslite.v6connect.net"。
+#   省略すると DHCPv6 の OPTION_AFTR_NAME（RFC 6334）から取得する（10-wan.network の RequestOptions=64 が必要）。
+# - トンネルの送信元には WAN の既存グローバル IPv6 アドレスを使い、トンネルに B4 アドレス 192.0.0.2 を付与する。
+# - tunnel_mtu = 1460: WAN MTU 1500 から IPv6 ヘッダー 40 バイトを引いた値。
+
 upstream_interface = "eth0"
 
 [dslite]
-# mapeced が作成・管理する ip6tnl トンネルインターフェース名
 tunnel_interface = "dslite0"
-# トンネル MTU（IPv6 ヘッダ 40 バイト分を引いた 1460 バイト）
 tunnel_mtu       = 1460
-# AFTR FQDN（例: transix = "gw.transix.jp", クロスパス = "dgw.xpass.jp", v6 コネクト = "dslite.v6connect.net"）
-# 省略すると DHCPv6 OPTION_AFTR_NAME（RFC 6334）から自動取得する
 aftr = "gw.transix.jp"
 ```
 
