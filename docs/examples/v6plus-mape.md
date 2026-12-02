@@ -6,27 +6,26 @@ Debian 13（trixie）の 2 NIC 構成（WAN: `eth0` / LAN: `lan0`）で、v6プ�
 
 ## 構成と役割分担
 
-```
+```text
 [LAN クライアント 192.168.1.0/24]
-        │
-     lan0 (192.168.1.1/24, DHCPv4 + IPv6 PD)
-  ┌─────┴──────────────────────────┐
-  │ Debian 13 HGW                  │
-  │  - systemd-networkd:           │
-  │      eth0: RA + DHCPv6-PD      │
-  │      lan0: IPv4 /24 + DHCPv4   │
-  │            + IPv6 PD 払い出し  │
-  │      mape0: IPv4 デフォルト経路│
-  │  - nftables:                   │
-  │      SPI ファイアウォール      │
-  │      TCP MSS クランピング      │
-  │  - mapeced:                    │
-  │      eth0 の /56 を監視        │
-  │      mape0 トンネル生成・維持  │
-  │      PSID ポート制限 SNAT      │
-  │      tc pedit（ポート集合変換）│
-  └─────┬──────────────────────────┘
-     eth0 (IPv6 /56 PD 受領) ──▶ mape0 (ip6tnl) ──▶ BR
+    │
+  lan0  192.168.1.1/24
+    │
+  Debian 13 HGW
+    ├─ systemd-networkd
+    │    ├─ eth0 : RA + DHCPv6-PD（/56 を受領）
+    │    ├─ lan0 : IPv4 /24 + DHCPv4、IPv6 PD 払い出し + RA
+    │    └─ mape0: IPv4 デフォルト経路
+    ├─ nftables
+    │    ├─ SPI ファイアウォール
+    │    └─ TCP MSS クランプ
+    └─ mapeced
+         ├─ eth0 の /56 を監視
+         ├─ mape0 トンネルの生成・維持
+         ├─ PSID ポート制限 SNAT
+         └─ tc pedit（ポート集合変換）
+
+  eth0 ──▶ mape0（ip6tnl, IPv4 over IPv6）──▶ BR
 ```
 
 > **ポイント**: MAP-E（PSID によるポート共有）では、LAN からの送信元ポートを割り当てられたポート範囲に制限する必要があるため、SNAT は `mapeced` が管理する `table ip mapeced` に任せます。ユーザーの `/etc/nftables.conf` 側では `mape0` 向けの `masquerade` を書かないでください。
