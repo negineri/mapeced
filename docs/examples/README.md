@@ -26,6 +26,20 @@ sudo apt-get install -y nftables iproute2
 sudo systemctl enable --now systemd-networkd nftables
 ```
 
+> **注意**: Debian 既定の `/etc/nftables.conf` 先頭にある `flush ruleset` は残さないでください。`nftables` の再読み込みのたびに `mapeced` が管理する `table ip mapeced`（MAP-E のポート制限付き SNAT・`tc` 用マーク）まで削除され、MAP-E の IPv4 通信が止まります。各設定例のように、自分で管理するテーブルだけを `flush table` してください。
+
+### LAN 向け DNS
+
+各設定例の `[DHCPServer]` は HGW 自身（例: `192.168.1.1`）を DNS サーバーとして配布しますが、Debian 13 の既定状態では LAN 側で DNS を待ち受けるサービスがありません。`systemd-resolved` を使う場合は、WAN の DHCPv6 / RA で取得した DNS サーバーへ転送するスタブリスナーを LAN 側アドレスに追加します（`dnsmasq` や `unbound` など別の DNS サーバーを使っても構いません）。
+
+```bash
+sudo apt-get install -y systemd-resolved
+sudo mkdir -p /etc/systemd/resolved.conf.d
+# 複数トンネル + VLAN 構成では 192.168.10.1 / 192.168.20.1 をそれぞれ 1 行ずつ指定する
+printf '[Resolve]\nDNSStubListenerExtra=192.168.1.1\n' | sudo tee /etc/systemd/resolved.conf.d/lan.conf
+sudo systemctl restart systemd-resolved
+```
+
 各設定ファイルを配置した後は以下で反映します。
 
 ```bash

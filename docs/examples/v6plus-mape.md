@@ -24,7 +24,7 @@ Debian 13（trixie）の 2 NIC 構成（WAN: `eth0` / LAN: `lan0`）で、v6プ�
   │      eth0 の /56 を監視        │
   │      mape0 トンネル生成・維持  │
   │      PSID ポート制限 SNAT      │
-  │      tc pedit (ICMP)           │
+  │      tc pedit（ポート集合変換）│
   └─────┬──────────────────────────┘
      eth0 (IPv6 /56 PD 受領) ──▶ mape0 (ip6tnl) ──▶ BR
 ```
@@ -192,7 +192,7 @@ tunnel_mtu       = 1460
 p_exclude_max    = 4095
 ```
 
-> **補足**: `static_rule = true` により、JPNE v6プラス等の組み込み静的ルールから `eth0` の委任プレフィックスに合致する BMR が自動選択されます。DHCPv6 経由でルールを受け取る場合は `dhcp_rule = true` を使います（詳細は [`config.example.toml`](../../config.example.toml) を参照）。
+> **補足**: `static_rule = true` により、JPNE v6プラス等の組み込み静的ルールから `eth0` の委任プレフィックスに合致する BMR が自動選択されます。DHCPv6（`OPTION_S46_CONT_MAPE`）経由でルールを受け取る場合は `static_rule` を省略（既定 `false`）し、必要に応じて `map_rules_cache_file` を指定します（詳細は [`docs/config-format.md`](../config-format.md) を参照）。
 
 ## 4. 適用と動作確認
 
