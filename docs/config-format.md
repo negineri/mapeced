@@ -115,12 +115,12 @@ Name=mape0
 [Network]
 KeepConfiguration=yes
 LinkLocalAddressing=no
-ConfigureWithoutCarrier=yes
 
 [Route]
 Destination=0.0.0.0/0
 
 [Link]
+ActivationPolicy=manual
 RequiredForOnline=no
 ```
 
@@ -135,13 +135,13 @@ Name=fixip0
 [Network]
 KeepConfiguration=yes
 LinkLocalAddressing=no
-ConfigureWithoutCarrier=yes
 
 [Route]
 Destination=0.0.0.0/0
 Table=101
 
 [Link]
+ActivationPolicy=manual
 RequiredForOnline=no
 ```
 
