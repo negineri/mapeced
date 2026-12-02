@@ -6,6 +6,7 @@
     "rebind-timer": 40,
     "preferred-lifetime": 12600,
     "valid-lifetime": 14400,
+    "option-data": [ { "name": "dns-servers", "data": "${LAB_DNS_IPV6}" } ],
     "subnet6": [ ${KEA_SUBNET6} ],
     "loggers": [
       { "name": "kea-dhcp6", "output-options": [ { "output": "stdout" } ], "severity": "INFO" }

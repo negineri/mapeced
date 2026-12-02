@@ -194,15 +194,29 @@ p_exclude_max    = 4095
 
 > **補足**: `static_rule = true` により、JPNE v6プラス等の組み込み静的ルールから `eth0` の委任プレフィックスに合致する BMR が自動選択されます。DHCPv6（`OPTION_S46_CONT_MAPE`）経由でルールを受け取る場合は `static_rule` を省略（既定 `false`）し、必要に応じて `map_rules_cache_file` を指定します（詳細は [`docs/config-format.md`](../config-format.md) を参照）。
 
-## 4. 適用と動作確認
+## 4. LAN 向け DNS（`systemd-resolved`）
+
+実ファイル: [`configs/v6plus-mape/resolved/lan.conf`](./configs/v6plus-mape/resolved/lan.conf)
+
+`/etc/systemd/resolved.conf.d/lan.conf` に配置します（`apt-get install systemd-resolved` が必要）。LAN の IPv4 端末が問い合わせる `192.168.1.1` で待ち受け、ISP から通知された DNS サーバーへ転送します（[README](README.md#lan-向け-dns) を参照）。
+
+```ini
+[Resolve]
+DNSStubListenerExtra=192.168.1.1
+```
+
+## 5. 適用と動作確認
 
 ```bash
 sudo cp docs/examples/configs/v6plus-mape/networkd/*.network /etc/systemd/network/
 sudo cp docs/examples/configs/v6plus-mape/nftables.conf /etc/nftables.conf
 sudo cp docs/examples/configs/v6plus-mape/mapeced.toml /etc/mapeced/config.toml
+sudo mkdir -p /etc/systemd/resolved.conf.d
+sudo cp docs/examples/configs/v6plus-mape/resolved/lan.conf /etc/systemd/resolved.conf.d/lan.conf
 
 sudo networkctl reload
 sudo systemctl enable --now nftables mapeced
+sudo systemctl restart systemd-resolved
 ```
 
 確認コマンド:
@@ -212,6 +226,7 @@ ip -d link show mape0
 ip -4 route show default
 sudo nft list table ip mapeced
 sudo nft list table inet hgw
+resolvectl dns eth0   # ISP から通知された DNS サーバー
 ```
 
 `tools/lab` での自動検証は `./lab.sh test-examples` で実行できます。

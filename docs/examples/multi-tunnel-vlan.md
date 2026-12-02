@@ -59,3 +59,9 @@ ipv4_addr        = "203.0.113.10"
 br_addr          = "2404:9200:225:100::65"
 interface_id     = "::12:3456:789a:bc00"
 ```
+
+## 4. LAN 向け DNS（`systemd-resolved`）
+
+- `/etc/systemd/resolved.conf.d/lan.conf` → [`lan.conf`](configs/multi-tunnel-vlan/resolved/lan.conf)
+
+ISP から通知された DNS サーバーへ LAN 側の名前解決を転送します（[README](README.md#lan-向け-dns) を参照）。

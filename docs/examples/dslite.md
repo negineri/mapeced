@@ -34,3 +34,9 @@ tunnel_mtu       = 1460
 # AFTR FQDN（省略時は DHCPv6 OPTION_AFTR_NAME から自動取得）
 aftr = "gw.transix.jp"
 ```
+
+## 4. LAN 向け DNS（`systemd-resolved`）
+
+- `/etc/systemd/resolved.conf.d/lan.conf` → [`lan.conf`](configs/dslite/resolved/lan.conf)
+
+ISP から通知された DNS サーバーへ LAN 側の名前解決を転送します（[README](README.md#lan-向け-dns) を参照）。
