@@ -86,6 +86,11 @@ PoolSize=100
 EmitDNS=yes
 DNS=192.168.1.1
 
+[IPv6SendRA]
+# RDNSS として HGW 自身の LAN 側リンクローカルアドレスを広告する（固定値不要）。
+# 問い合わせは systemd-resolved（resolved/lan.conf の DNSStubListenerExtra=::）が受け、ISP の DNS へ転送する
+DNS=_link_local
+
 [DHCPPrefixDelegation]
 UplinkInterface=eth0
 SubnetId=0x1
@@ -198,11 +203,17 @@ p_exclude_max    = 4095
 
 実ファイル: [`configs/v6plus-mape/resolved/lan.conf`](./configs/v6plus-mape/resolved/lan.conf)
 
-`/etc/systemd/resolved.conf.d/lan.conf` に配置します（`apt-get install systemd-resolved` が必要）。LAN の IPv4 端末が問い合わせる `192.168.1.1` で待ち受け、ISP から通知された DNS サーバーへ転送します（[README](README.md#lan-向け-dns) を参照）。
+`/etc/systemd/resolved.conf.d/lan.conf` に配置します（`apt-get install systemd-resolved` が必要）。LAN の IPv4 端末が問い合わせる `192.168.1.1` と、`20-lan.network` の `[IPv6SendRA] DNS=_link_local` で広告する LAN 側リンクローカルアドレス（`::` で待ち受け）で受け、ISP から通知された DNS サーバーへ転送します（[README](README.md#lan-向け-dns) を参照）。
 
 ```ini
+# /etc/systemd/resolved.conf.d/lan.conf
+# LAN 向け DNS: HGW の LAN 側アドレスでも systemd-resolved のスタブリスナーを待ち受け、
+# WAN（eth0）の DHCPv6 / RA で ISP から通知された DNS サーバーへ転送する
 [Resolve]
 DNSStubListenerExtra=192.168.1.1
+# LAN 側 RA で広告するリンクローカルアドレス（[IPv6SendRA] DNS=_link_local）宛ての問い合わせを受けるため、
+# IPv6 は全アドレスで待ち受ける（固定値不要）。WAN・トンネルからの 53 番は nftables の input で破棄される
+DNSStubListenerExtra=::
 ```
 
 ## 5. 適用と動作確認

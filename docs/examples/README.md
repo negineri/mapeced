@@ -2,7 +2,7 @@
 
 WAN / LAN の 2 NIC を持つ Debian 13（trixie）マシンをホームゲートウェイ（HGW / ルーター）として構成する際の、`systemd-networkd`・`nftables`・`mapeced` の設定例をまとめています。
 
-すべての設定ファイル実体は [`configs/`](configs/) 配下に配置されており、疑似 ISP 環境（[`tools/lab`](../../tools/lab/README.md) の `./lab.sh test-examples`）で実際に Debian 13 コンテナ上での読み込み・構文検査・LAN 側からの E2E 通信と、ISP から通知された DNS サーバーによる LAN 側の名前解決（HGW の `systemd-resolved` 経由）を自動検証しています。
+すべての設定ファイル実体は [`configs/`](configs/) 配下に配置されており、疑似 ISP 環境（[`tools/lab`](../../tools/lab/README.md) の `./lab.sh test-examples`）で実際に Debian 13 コンテナ上での読み込み・構文検査・LAN 側からの E2E 通信と、ISP から通知された DNS サーバーによる LAN 側の名前解決（HGW の `systemd-resolved` 経由。IPv4 は DHCPv4 で配布するアドレス、IPv6 は RA の RDNSS で広告するリンクローカルアドレス宛て）を自動検証しています。
 
 ## 前提環境
 
@@ -33,10 +33,11 @@ sudo systemctl enable --now systemd-networkd nftables
 ISP から通知された DNS サーバー（IPv6）は、次の経路で LAN 側の名前解決に使われます。
 
 1. WAN（`eth0`）の DHCPv6 / RA で受け取った ISP の DNS サーバーを、`systemd-networkd` が HGW 上の `systemd-resolved` に渡します。
-2. `[DHCPServer]` は HGW 自身（例: `192.168.1.1`）を DNS サーバーとして LAN へ配布し、`systemd-resolved` がこのアドレスで待ち受けて ISP の DNS サーバーへ転送します。
-3. LAN 端末は（IPv6 の名前解決も含めて）DHCPv4 で受け取った HGW へ IPv4 で問い合わせます。
+2. LAN 端末には HGW 自身を DNS サーバーとして通知し、`systemd-resolved` が受けた問い合わせを ISP の DNS サーバーへ転送します。
+   - **IPv4**: `[DHCPServer]` が HGW の LAN 側アドレス（例: `192.168.1.1`）を配布し、`resolved/lan.conf` の `DNSStubListenerExtra=192.168.1.1` で待ち受けます。
+   - **IPv6**: LAN 側 RA の `[IPv6SendRA] DNS=_link_local` が HGW 自身の LAN 側リンクローカルアドレスを RDNSS として広告し、`DNSStubListenerExtra=::`（IPv6 の全アドレス）で待ち受けます。IPv6 アドレスを設定ファイルに固定で書く必要はありません。
 
-> **補足**: `systemd-networkd` の LAN 側 RA（`IPv6SendRA=yes`）が RDNSS として広告するのは `DNS=` に静的に書いたアドレスだけで、WAN の DHCPv6 / RA で受け取った ISP の DNS サーバーは広告しません。設定例では RDNSS を広告しないため、IPv6 のみで動作する端末は名前解決できません。そうした端末がある場合は、HGW の LAN 側 IPv6 アドレスを `[IPv6SendRA] DNS=` と `DNSStubListenerExtra=` の両方に指定してください。
+> **補足**: `systemd-networkd` の RA は `DNS=` を指定しないと RDNSS を広告しません（WAN で受け取った ISP の DNS サーバーを LAN へそのまま中継する機能はありません）。そのため `DNS=_link_local` で HGW 自身を広告し、`systemd-resolved` 経由で ISP の DNS サーバーを使います。`DNSStubListenerExtra=::` は WAN・トンネル側でも待ち受けますが、設定例の `nftables` の input チェインがそれらからの 53 番ポートを破棄します。
 
 Debian 13 の既定状態では `systemd-resolved` が入っておらず、LAN 側で DNS を待ち受けるサービスがありません。各シナリオの `resolved/lan.conf` を配置してください（`dnsmasq` や `unbound` など別の DNS サーバーを使う場合は、ISP の DNS サーバーを転送先に設定してください）。
 
