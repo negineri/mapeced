@@ -43,20 +43,31 @@ IPv4 のデフォルト経路は経路表 100 / 101 にしかないため、HGW 
 - `/etc/mapeced/config.toml` → [`mapeced.toml`](configs/multi-tunnel-vlan/mapeced.toml)
 
 ```toml
+# WAN 側インターフェース名（環境に合わせて enp1s0 等へ変更）
 upstream_interface = "eth0"
 
 [mape]
+# MAP-E 用 ip6tnl トンネルインターフェース名（VLAN 10 の出口）
 tunnel_interface = "mape0"
+# true: 組み込み静的ルール（JPNE v6プラス等）から自動選択 / false: DHCPv6 から取得
 static_rule      = true
+# CE IPv6 アドレスの計算方式（v6プラス等の draft 実装は "draft"、RFC 準拠は "rfc7597"）
 ce_calc          = "draft"
+# トンネル MTU（IPv6 ヘッダ 40 バイト分を引いた 1460 バイト）
 tunnel_mtu       = 1460
+# 除外ポート上限値（0〜4095 を除外し、4096 以上のポート集合のみを使用）
 p_exclude_max    = 4095
 
 [[fixed_ip]]
+# 固定 IP 用 ip6tnl トンネルインターフェース名（VLAN 20 の出口）
 tunnel_interface = "fixip0"
+# トンネル MTU（IPv6 ヘッダ 40 バイト分を引いた 1460 バイト）
 tunnel_mtu       = 1460
+# 契約した固定 IPv4 アドレス（IP1 /32 契約時のみ指定。IP8〜IP64 のアンナンバード構成では省略）
 ipv4_addr        = "203.0.113.10"
+# ISP から通知された固定 IP サービス用 BR（Border Relay）の IPv6 アドレス
 br_addr          = "2404:9200:225:100::65"
+# ISP から通知された CE 側のインターフェース ID（上位 64 bit は 0。委任プレフィックスの先頭 /64 と結合される）
 interface_id     = "::12:3456:789a:bc00"
 ```
 

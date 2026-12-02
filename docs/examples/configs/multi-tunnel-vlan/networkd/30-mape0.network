@@ -1,17 +1,25 @@
 # MAP-E トンネル（経路表 100）
 # ※ HGW 自身の通信も mape0 から出したい場合は main にも default を入れるか Table=100 を省略する
 [Match]
+# mapeced.toml の [mape] tunnel_interface と一致させる
 Name=mape0
 
 [Network]
+# mapeced がトンネルに付与した IPv4 アドレス等を networkd が上書き・削除しないようにする
 KeepConfiguration=yes
+# トンネルデバイス上の不要なリンクローカルアドレス生成を抑止する
 LinkLocalAddressing=no
+# トンネル経由の IPv4 パケット転送を有効化する
 IPv4Forwarding=yes
 
 [Route]
+# IPv4 デフォルト経路を mape0 へ向ける
 Destination=0.0.0.0/0
+# 登録先の経路表番号（21-vlan10.network の [RoutingPolicyRule] Table=100 と一致させる）
 Table=100
 
 [Link]
+# リンクの生成・UP/DOWN は mapeced 側で制御する
 ActivationPolicy=manual
+# 起動時に systemd-networkd-wait-online の完了待ち対象にしない
 RequiredForOnline=no

@@ -28,13 +28,19 @@ ISP (NGN) ──[eth0]── Debian 13 HGW (fixip0) ──[lan0]── LAN
 ### IP1（`/32`）契約の場合
 
 ```toml
+# WAN 側インターフェース名（環境に合わせて enp1s0 等へ変更）
 upstream_interface = "eth0"
 
 [[fixed_ip]]
+# mapeced が作成・管理する ip6tnl トンネルインターフェース名
 tunnel_interface = "fixip0"
+# トンネル MTU（IPv6 ヘッダ 40 バイト分を引いた 1460 バイト）
 tunnel_mtu       = 1460
+# 契約した固定 IPv4 アドレス（IP1 /32 契約時のみ指定）
 ipv4_addr        = "203.0.113.10"
+# ISP から通知された固定 IP サービス用 BR（Border Relay）の IPv6 アドレス
 br_addr          = "2404:9200:225:100::65"
+# ISP から通知された CE 側のインターフェース ID（上位 64 bit は 0。委任プレフィックスの先頭 /64 と結合される）
 interface_id     = "::12:3456:789a:bc00"
 ```
 
@@ -43,12 +49,17 @@ interface_id     = "::12:3456:789a:bc00"
 `ipv4_addr` を省略するとトンネルに `/32` を付与せず、LAN 側サブネットをそのままルーティングできます。
 
 ```toml
+# WAN 側インターフェース名（環境に合わせて enp1s0 等へ変更）
 upstream_interface = "eth0"
 
 [[fixed_ip]]
+# mapeced が作成・管理する ip6tnl トンネルインターフェース名
 tunnel_interface = "fixip0"
+# トンネル MTU（IPv6 ヘッダ 40 バイト分を引いた 1460 バイト）
 tunnel_mtu       = 1460
+# ISP から通知された固定 IP サービス用 BR（Border Relay）の IPv6 アドレス
 br_addr          = "2404:9200:225:100::65"
+# ISP から通知された CE 側のインターフェース ID（上位 64 bit は 0。委任プレフィックスの先頭 /64 と結合される）
 interface_id     = "::12:3456:789a:bc00"
 ```
 

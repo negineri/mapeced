@@ -1,7 +1,10 @@
 # LAN VLAN 10（MAP-E 出口向けサブネット）
 [NetDev]
+# 作成する VLAN 仮想インターフェース名
 Name=vlan10
+# 仮想デバイス種別（IEEE 802.1Q VLAN）
 Kind=vlan
 
 [VLAN]
+# IEEE 802.1Q VLAN ID（1〜4094）
 Id=10

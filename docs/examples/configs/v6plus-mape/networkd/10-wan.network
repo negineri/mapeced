@@ -1,21 +1,34 @@
 # WAN（ONU / HGW 直結・DHCPv6-PD /56）
 [Match]
+# WAN 側 NIC 名（環境に合わせて enp1s0 等へ変更）
 Name=eth0
 
 [Network]
+# IPv6 のみ DHCPv6 を有効化（IPv4 は MAP-E トンネル経由）
 DHCP=ipv6
+# 上流ルーターからの RA（デフォルト経路・DNS 等）を受信する
 IPv6AcceptRA=yes
+# IPv6 リンクローカルアドレスのみ自動生成する
 LinkLocalAddressing=ipv6
+# networkd 再起動・停止時にも DHCPv6 リース（委任プレフィックス）を保持する
 KeepConfiguration=dhcp-on-stop
 
 [DHCPv6]
+# RA の M/O フラグに依存せず DHCPv6 Solicit を送信する（NGN / ひかり電話なし環境向け）
 WithoutRA=solicit
+# ISP に /56 プレフィックスの委任（IA_PD）を希望するヒント
 PrefixDelegationHint=::/56
+# 委任されたプレフィックスを LAN 側インターフェースへの配分に利用する
 UseDelegatedPrefix=yes
+# IA_NA（単体 IPv6 アドレス）は要求せず、IA_PD のみ取得する
 UseAddress=no
+# ホスト名を DHCPv6 サーバーへ送信しない
 SendHostname=no
+# Rapid Commit を無効化（通常の 4 ウェイハンドシェイクを使用）
 RapidCommit=no
+# DUID にリンク層アドレス（DUID-LL）を使用する
 DUIDType=link-layer
 
 [Link]
+# 起動時に systemd-networkd-wait-online の完了待ち対象にしない
 RequiredForOnline=no

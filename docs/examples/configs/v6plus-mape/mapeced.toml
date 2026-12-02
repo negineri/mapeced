@@ -1,8 +1,14 @@
+# WAN 側インターフェース名（環境に合わせて enp1s0 等へ変更）
 upstream_interface = "eth0"
 
 [mape]
+# mapeced が作成・管理する ip6tnl トンネルインターフェース名
 tunnel_interface = "mape0"
+# true: 組み込み静的ルール（JPNE v6プラス等）から自動選択 / false: DHCPv6 から取得
 static_rule      = true
+# CE IPv6 アドレスの計算方式（v6プラス等の draft 実装は "draft"、RFC 準拠は "rfc7597"）
 ce_calc          = "draft"
+# トンネル MTU（IPv6 ヘッダ 40 バイト分を引いた 1460 バイト）
 tunnel_mtu       = 1460
+# 除外ポート上限値（0〜4095 を除外し、4096 以上のポート集合のみを使用）
 p_exclude_max    = 4095
