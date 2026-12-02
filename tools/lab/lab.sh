@@ -566,6 +566,10 @@ cmd_test_dslite() {
 # docs/examples/configs/ の設定例検証用ヘルパー
 examples_reset_ce() {
     ce systemctl stop mapeced >/dev/null 2>&1 || true
+    ce systemctl stop lan-ipv6-relay radvd ndppd >/dev/null 2>&1 || true
+    ce rm -f /run/systemd/system/lan-ipv6-relay.service /usr/local/sbin/lan-ipv6-relay \
+        /etc/radvd.conf /etc/ndppd.conf /run/lan-ipv6-relay.state
+    ce systemctl daemon-reload >/dev/null 2>&1 || true
     ce systemctl stop systemd-resolved >/dev/null 2>&1 || true
     ce rm -rf /run/systemd/resolved.conf.d /etc/netns/lanclient /run/systemd/networkd.conf.d
     # networkd は設定を外しても sysctl を戻さないため、設定例の forwarding.conf が転送を有効にすることを検査できるよう戻す
@@ -708,6 +712,36 @@ verify_lanclient_ipv6() {
     log "[examples:${label}] IPv6 forwarding lanclient ${src} -> ${LAB_DNS_IPV6}: ok"
 }
 
+# /etc/mapeced-examples/<scenario>/lan-ipv6-relay/ の補助スクリプトとユニットを配置して起動する
+install_example_relay() {
+    local scenario=$1 dir=/etc/mapeced-examples/$1/lan-ipv6-relay
+    ce install -m 0755 "${dir}/lan-ipv6-relay" /usr/local/sbin/lan-ipv6-relay
+    ce cp "${dir}/lan-ipv6-relay.service" /run/systemd/system/lan-ipv6-relay.service
+    ce systemctl daemon-reload
+    ce systemctl start lan-ipv6-relay
+    wait_for "[examples:${scenario}] radvd / ndppd started by lan-ipv6-relay" 60 \
+        sh -c "${COMPOSE[*]} exec -T ce systemctl is-active --quiet radvd ndppd"
+    log "[examples:${scenario}] lan-ipv6-relay: $(ce journalctl -u lan-ipv6-relay --no-pager -o cat | grep sharing | tail -n 1)"
+}
+
+# WAN の RA /64 を LAN と共有する構成（lan-ipv6-relay）で、lanclient の IPv6 通信が往復することを検査する
+#   疑似 ISP（ra プロファイル）は RA の /64 を wan0 のオンリンクとして扱う（経路は変えない）。
+#   LAN 端末宛ての近隣要請に ndppd が代理応答しないと戻り通信が届かない
+verify_lanclient_ipv6_shared() {
+    local label=$1 client_if=$2 ra_match="${RA_PREFIX%::}:" src ce_mac
+    wait_for "[examples:${label}] SLAAC address in ${RA_PREFIX}/${RA_LEN} on lanclient ${client_if}" 60 \
+        sh -c "${COMPOSE[*]} exec -T ce ip netns exec lanclient ip -6 addr show dev '${client_if}' scope global -tentative | grep -qE 'inet6 ${ra_match}'"
+    src=$(ce ip netns exec lanclient ip -6 addr show dev "$client_if" scope global \
+        | awk -v m="$ra_match" '$1 == "inet6" && index($2, m) == 1 { sub("/.*", "", $2); print $2; exit }')
+    log "[examples:${label}] lanclient got ${src} from the shared WAN /64 (radvd): ok"
+    wait_for "[examples:${label}] IPv6 ping from lanclient ${src} to ${LAB_DNS_IPV6}" 30 \
+        sh -c "${COMPOSE[*]} exec -T ce ip netns exec lanclient ping -6 -c 1 -W 2 -I '${src}' '${LAB_DNS_IPV6}'"
+    ce_mac=$(ce cat /sys/class/net/eth0/address)
+    isp ip -6 neigh show "$src" dev wan0 | grep -qi "lladdr ${ce_mac}" \
+        || fail "[examples:${label}] ISP neighbor entry for ${src} is not the CE (${ce_mac}); NDP proxy (ndppd) did not answer"
+    log "[examples:${label}] IPv6 lanclient ${src} <-> ${LAB_DNS_IPV6} via ndppd (ISP sees ${src} at CE ${ce_mac}): ok"
+}
+
 # lanclient からの HTTP 疎通と送信元 IP（および MAP-E の場合は PSID ポート）を検査する
 verify_lanclient_http() {
     local label=$1 expect_v4=$2 psid=${3:-} psid_offset=${4:-0} psid_len=${5:-0} port_min=${6:-0}
@@ -735,7 +769,7 @@ cmd_test_examples() {
     trap 'examples_reset_ce; set_mode v6plus >/dev/null 2>&1 || true' EXIT
 
     # 1. 全 4 シナリオの nftables.conf 構文検証
-    for scenario in v6plus-mape v6plus-fixed-ip multi-tunnel-vlan dslite; do
+    for scenario in v6plus-mape v6plus-mape-ra64 v6plus-fixed-ip multi-tunnel-vlan dslite; do
         ce nft -c -f "/etc/mapeced-examples/${scenario}/nftables.conf" \
             || fail "[examples] nft syntax check failed for ${scenario}/nftables.conf"
         log "[examples] nft -c -f ${scenario}/nftables.conf: ok"
@@ -829,7 +863,35 @@ cmd_test_examples() {
     verify_lanclient_dns "multi-tunnel-vlan/vlan20" 192.168.20.1 vlan20 eth0.20
     verify_lanclient_ipv6 "multi-tunnel-vlan/vlan20" eth0.20
 
-    # 5. dslite（DS-Lite dslite0 + B4 NAT なし LAN 転送、AFTR 側で CGNAT）
+    # 5. v6plus-mape-ra64（WAN が RA の /64 のみ。lan-ipv6-relay で WAN の /64 を LAN と共有）
+    #    設定例の 10-wan.network（UseOnLinkPrefix=no）に相当する lab の ra-no-onlink を WAN に使う
+    log "[examples:v6plus-mape-ra64] testing Debian 13 HGW example (WAN RA /64 only, shared with LAN)"
+    examples_reset_ce
+    switch_isp_profile ra
+    configure_ce_wan_network ra-no-onlink
+    ce networkctl reconfigure eth0
+    wait_for "RA SLAAC address (UseOnLinkPrefix=no) on ce" 60 \
+        sh -c "${COMPOSE[*]} exec -T ce ip -6 addr show dev eth0 scope global | grep -qE 'inet6 ${RA_PREFIX%::}:[^ ]+/${RA_LEN} '"
+    install_example_networkd v6plus-mape-ra64
+    setup_example_lan
+    wait_for "lan0 IPv4 192.168.1.1/24" 30 \
+        sh -c "${COMPOSE[*]} exec -T ce ip -4 addr show dev lan0 | grep -q ' 192.168.1.1/24'"
+    ce nft -f /etc/mapeced-examples/v6plus-mape-ra64/nftables.conf
+    install_example_resolved v6plus-mape-ra64
+    install_example_relay v6plus-mape-ra64
+    ce cp /etc/mapeced-examples/v6plus-mape-ra64/mapeced.toml /etc/mapeced/config.toml
+    ce systemctl start mapeced
+    wait_for "mapeced apply (v6plus-mape-ra64)" 60 since_start 'configuration applied'
+    wait_for "default route via mape0" 30 \
+        sh -c "${COMPOSE[*]} exec -T ce ip -4 route show default dev mape0 | grep -q ."
+    ce ip netns exec lanclient ip addr replace 192.168.1.10/24 dev eth0
+    ce ip netns exec lanclient ip route replace default via 192.168.1.1 dev eth0
+    verify_lanclient_http "v6plus-mape-ra64" "$EXPECTED_MAPE_IPV4" \
+        "$EXPECTED_PSID" "$V6PLUS_PSID_OFFSET" "$V6PLUS_PSID_LEN" "$V6PLUS_PORT_MIN"
+    verify_lanclient_dns "v6plus-mape-ra64" 192.168.1.1 lan0 eth0
+    verify_lanclient_ipv6_shared "v6plus-mape-ra64" eth0
+
+    # 6. dslite（DS-Lite dslite0 + B4 NAT なし LAN 転送、AFTR 側で CGNAT）
     log "[examples:dslite] testing Debian 13 HGW DS-Lite example"
     examples_reset_ce
     switch_isp_profile dslite

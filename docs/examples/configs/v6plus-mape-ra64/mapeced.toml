@@ -1,0 +1,18 @@
+# mapeced 設定: v6プラス MAP-E（単一トンネル、WAN が RA の /64 のみの回線）
+#
+# - upstream_interface: WAN 側 NIC 名。環境に合わせて読み替える。
+# - prefix_source は既定の auto（DHCPv6-PD が無いため RA の /64 から CE アドレスを計算する）。
+# - static_rule = true: 組み込みの静的 MAP ルール（v6プラス等）から WAN の /64 に合うものを選ぶ。
+#   省略（false）すると DHCPv6（OPTION_S46_CONT_MAPE）でルールを受け取る。
+# - ce_calc = "draft": v6プラス・OCN バーチャルコネクト等の CE IPv6 アドレス計算方式（RFC 準拠は "rfc7597"）。
+# - tunnel_mtu = 1460: WAN MTU 1500 から IPv6 ヘッダー 40 バイトを引いた値。
+# - p_exclude_max = 4095: v6プラスでは 0〜4095 のポートを使わない（BR が破棄する）。
+
+upstream_interface = "eth0"
+
+[mape]
+tunnel_interface = "mape0"
+static_rule      = true
+ce_calc          = "draft"
+tunnel_mtu       = 1460
+p_exclude_max    = 4095

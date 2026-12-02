@@ -80,6 +80,7 @@ sudo journalctl -u mapeced -n 50 --no-pager
 | シナリオ | ドキュメント | 実ファイル | 概要 |
 | --- | --- | --- | --- |
 | **v6プラス MAP-E（単一）** | [v6plus-mape.md](v6plus-mape.md) | [`configs/v6plus-mape/`](configs/v6plus-mape/) | DHCPv6-PD `/56` + 単一 MAP-E トンネル（`mape0`） |
+| **v6プラス MAP-E（WAN が RA の /64 のみ）** | [v6plus-mape-ra64.md](v6plus-mape-ra64.md) | [`configs/v6plus-mape-ra64/`](configs/v6plus-mape-ra64/) | DHCPv6-PD なし（光ネクストのひかり電話なし等）。WAN の `/64` を補助スクリプトで LAN と共有（RA 中継 + NDP プロキシ） |
 | **v6プラス 固定 IP（単一）** | [v6plus-fixed-ip.md](v6plus-fixed-ip.md) | [`configs/v6plus-fixed-ip/`](configs/v6plus-fixed-ip/) | IP1（`/32`）および IP8〜IP64（`/29`〜`/26`）向け設定 |
 | **複数トンネル + LAN VLAN 分割** | [multi-tunnel-vlan.md](multi-tunnel-vlan.md) | [`configs/multi-tunnel-vlan/`](configs/multi-tunnel-vlan/) | `lan0` に VLAN 10（MAP-E）と VLAN 20（固定 IP）を切って出口を分離 |
 | **DS-Lite** | [dslite.md](dslite.md) | [`configs/dslite/`](configs/dslite/) | transix / クロスパス / v6 コネクト向け DS-Lite トンネル（`dslite0`） |
