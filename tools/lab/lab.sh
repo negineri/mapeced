@@ -620,10 +620,10 @@ install_example_resolved() {
 
 # ISP から通知された DNS サーバーが LAN 側で使われることを検査する
 #   1. CE の systemd-resolved が WAN（eth0）の DHCPv6 / RA から ISP の DNS サーバーを取得している
-#   2. IPv4: lanclient が HGW の LAN 側アドレス（DHCPServer の DNS=）に問い合わせ、ISP の DNS で解決できる
-#   3. IPv6: HGW が LAN へ送る RA の RDNSS に ISP の DNS サーバーが入っている
+#   2. lanclient が HGW の LAN 側アドレス（DHCPServer の DNS=）に問い合わせ、ISP の DNS でのみ解決できる名前を解決できる
+# （systemd-networkd の LAN 側 RA は静的な DNS= しか RDNSS に載せないため、RDNSS は検査しない）
 verify_lanclient_dns() {
-    local label=$1 gw=$2 client_if=$3 got out
+    local label=$1 gw=$2 got out
     wait_for "[examples:${label}] ISP DNS ${LAB_DNS_IPV6} on ce eth0 (systemd-resolved)" 60 \
         sh -c "${COMPOSE[*]} exec -T ce resolvectl dns eth0 | grep -qF '${LAB_DNS_IPV6}'"
     log "[examples:${label}] resolved learned ISP DNS ${LAB_DNS_IPV6} on eth0: ok"
@@ -637,11 +637,7 @@ verify_lanclient_dns() {
         || fail "[examples:${label}] ${LAB_DNS_NAME} resolved to '${got}' via ${gw}, expected ${CORE_INET}"
     out=$(ce ip netns exec lanclient curl -4 -sS -m 5 "http://${LAB_DNS_NAME}/") \
         || fail "[examples:${label}] HTTP to ${LAB_DNS_NAME} from lanclient"
-    log "[examples:${label}] IPv4 DNS via ${gw} -> ISP DNS (${LAB_DNS_NAME} = ${got}, HTTP seen from ${out}): ok"
-
-    wait_for "[examples:${label}] RA RDNSS ${LAB_DNS_IPV6} on lanclient ${client_if}" 30 \
-        sh -c "${COMPOSE[*]} exec -T ce ip netns exec lanclient rdisc6 -1 -w 3000 '${client_if}' | grep -i 'recursive dns server' | grep -qF '${LAB_DNS_IPV6}'"
-    log "[examples:${label}] IPv6 RA RDNSS advertises ISP DNS ${LAB_DNS_IPV6}: ok"
+    log "[examples:${label}] DNS via ${gw} -> ISP DNS (${LAB_DNS_NAME} = ${got}, HTTP seen from ${out}): ok"
 }
 
 # lanclient からの HTTP 疎通と送信元 IP（および MAP-E の場合は PSID ポート）を検査する
@@ -696,7 +692,7 @@ cmd_test_examples() {
     ce ip netns exec lanclient ip route replace default via 192.168.1.1 dev eth0
     verify_lanclient_http "v6plus-mape" "$EXPECTED_MAPE_IPV4" \
         "$EXPECTED_PSID" "$V6PLUS_PSID_OFFSET" "$V6PLUS_PSID_LEN" "$V6PLUS_PORT_MIN"
-    verify_lanclient_dns "v6plus-mape" 192.168.1.1 eth0
+    verify_lanclient_dns "v6plus-mape" 192.168.1.1
 
     # 3. v6plus-fixed-ip（固定 IP IP1 /32 + nftables masquerade + LAN 転送）
     log "[examples:v6plus-fixed-ip] testing Debian 13 HGW example"
@@ -716,7 +712,7 @@ cmd_test_examples() {
     ce ip netns exec lanclient ip addr replace 192.168.1.10/24 dev eth0
     ce ip netns exec lanclient ip route replace default via 192.168.1.1 dev eth0
     verify_lanclient_http "v6plus-fixed-ip" "$FIXED_IPV4"
-    verify_lanclient_dns "v6plus-fixed-ip" 192.168.1.1 eth0
+    verify_lanclient_dns "v6plus-fixed-ip" 192.168.1.1
 
     # 4. multi-tunnel-vlan（MAP-E mape0 + 固定 IP fixip0、LAN VLAN 10 / 20 振り分け）
     log "[examples:multi-tunnel-vlan] testing Debian 13 HGW multi-tunnel + VLAN 10/20 example"
@@ -754,12 +750,12 @@ cmd_test_examples() {
     ce ip netns exec lanclient ip route replace default via 192.168.10.1 dev eth0.10
     verify_lanclient_http "multi-tunnel-vlan/vlan10" "$EXPECTED_MAPE_IPV4" \
         "$EXPECTED_PSID" "$V6PLUS_PSID_OFFSET" "$V6PLUS_PSID_LEN" "$V6PLUS_PORT_MIN"
-    verify_lanclient_dns "multi-tunnel-vlan/vlan10" 192.168.10.1 eth0.10
+    verify_lanclient_dns "multi-tunnel-vlan/vlan10" 192.168.10.1
 
     # VLAN 20 → fixip0（固定 IP）
     ce ip netns exec lanclient ip route replace default via 192.168.20.1 dev eth0.20
     verify_lanclient_http "multi-tunnel-vlan/vlan20" "$FIXED_IPV4"
-    verify_lanclient_dns "multi-tunnel-vlan/vlan20" 192.168.20.1 eth0.20
+    verify_lanclient_dns "multi-tunnel-vlan/vlan20" 192.168.20.1
 
     # 5. dslite（DS-Lite dslite0 + B4 NAT なし LAN 転送、AFTR 側で CGNAT）
     log "[examples:dslite] testing Debian 13 HGW DS-Lite example"
@@ -779,7 +775,7 @@ cmd_test_examples() {
     ce ip netns exec lanclient ip addr replace 192.168.1.10/24 dev eth0
     ce ip netns exec lanclient ip route replace default via 192.168.1.1 dev eth0
     verify_lanclient_http "dslite" "$DSLITE_AFTR_PUBLIC_IPV4"
-    verify_lanclient_dns "dslite" 192.168.1.1 eth0
+    verify_lanclient_dns "dslite" 192.168.1.1
 
     examples_reset_ce
     trap - EXIT

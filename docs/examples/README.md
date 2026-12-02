@@ -2,7 +2,7 @@
 
 WAN / LAN の 2 NIC を持つ Debian 13（trixie）マシンをホームゲートウェイ（HGW / ルーター）として構成する際の、`systemd-networkd`・`nftables`・`mapeced` の設定例をまとめています。
 
-すべての設定ファイル実体は [`configs/`](configs/) 配下に配置されており、疑似 ISP 環境（[`tools/lab`](../../tools/lab/README.md) の `./lab.sh test-examples`）で実際に Debian 13 コンテナ上での読み込み・構文検査・LAN 側からの E2E 通信と、ISP から通知された DNS サーバーによる LAN 側の名前解決（IPv4: HGW 経由、IPv6: RA RDNSS）を自動検証しています。
+すべての設定ファイル実体は [`configs/`](configs/) 配下に配置されており、疑似 ISP 環境（[`tools/lab`](../../tools/lab/README.md) の `./lab.sh test-examples`）で実際に Debian 13 コンテナ上での読み込み・構文検査・LAN 側からの E2E 通信と、ISP から通知された DNS サーバーによる LAN 側の名前解決（HGW の `systemd-resolved` 経由）を自動検証しています。
 
 ## 前提環境
 
@@ -30,10 +30,13 @@ sudo systemctl enable --now systemd-networkd nftables
 
 ### LAN 向け DNS
 
-ISP から通知された DNS サーバー（IPv6）は、次の経路で LAN へ届きます。
+ISP から通知された DNS サーバー（IPv6）は、次の経路で LAN 側の名前解決に使われます。
 
-- **IPv6 端末**: LAN 側 RA（`IPv6SendRA=yes`）が、WAN（`eth0`）の DHCPv6 / RA で受け取った ISP の DNS サーバーをそのまま RDNSS として広告します。
-- **IPv4 端末**: `[DHCPServer]` は HGW 自身（例: `192.168.1.1`）を DNS サーバーとして配布します。HGW 上の `systemd-resolved` がこのアドレスで待ち受け、ISP の DNS サーバーへ転送します。
+1. WAN（`eth0`）の DHCPv6 / RA で受け取った ISP の DNS サーバーを、`systemd-networkd` が HGW 上の `systemd-resolved` に渡します。
+2. `[DHCPServer]` は HGW 自身（例: `192.168.1.1`）を DNS サーバーとして LAN へ配布し、`systemd-resolved` がこのアドレスで待ち受けて ISP の DNS サーバーへ転送します。
+3. LAN 端末は（IPv6 の名前解決も含めて）DHCPv4 で受け取った HGW へ IPv4 で問い合わせます。
+
+> **補足**: `systemd-networkd` の LAN 側 RA（`IPv6SendRA=yes`）が RDNSS として広告するのは `DNS=` に静的に書いたアドレスだけで、WAN の DHCPv6 / RA で受け取った ISP の DNS サーバーは広告しません。設定例では RDNSS を広告しないため、IPv6 のみで動作する端末は名前解決できません。そうした端末がある場合は、HGW の LAN 側 IPv6 アドレスを `[IPv6SendRA] DNS=` と `DNSStubListenerExtra=` の両方に指定してください。
 
 Debian 13 の既定状態では `systemd-resolved` が入っておらず、LAN 側で DNS を待ち受けるサービスがありません。各シナリオの `resolved/lan.conf` を配置してください（`dnsmasq` や `unbound` など別の DNS サーバーを使う場合は、ISP の DNS サーバーを転送先に設定してください）。
 

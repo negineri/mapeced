@@ -6,7 +6,7 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends \
         systemd systemd-sysv dbus iproute2 nftables \
         tcpdump curl iputils-ping procps ca-certificates \
-        systemd-resolved ndisc6 netbase \
+        systemd-resolved netbase \
     && rm -rf /var/lib/apt/lists/*
 
 # systemd-networkd で WAN を管理する。コンテナに不要なユニットは止める
