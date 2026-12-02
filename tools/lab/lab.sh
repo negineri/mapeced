@@ -126,6 +126,8 @@ IPv6AcceptRA=yes
 WithoutRA=solicit
 UseAddress=yes
 UseDelegatedPrefix=no
+# OPTION_AFTR_NAME（RFC 6334）は ORO で要求しないとサーバーは返さない
+RequestOptions=64
 EOF'
             ;;
         *) fail "unknown CE WAN network kind: $kind" ;;

@@ -83,7 +83,7 @@ nftables は SNAT に非連続なポートレンジを指定できないため�
 nftables では SNAT と tc で使うパケットマークの付与のみを行う（TCP MSS クランプは静的設定で済むため利用者の `nftables` の責務）。
 詳細は [mape-port-allocation.md](mape-port-allocation.md) を参照すること。
 
-固定 IP サービスや DS-Lite などポート制限がないトンネルでは、SNAT（`masquerade` / `snat`）も利用者の `nftables` で静的に記述できるため、`mapeced` は `table ip mapeced` にも `tc` にもルールを生成しない（ポート制限付き MAP-E トンネルが 1 本もない場合、`table ip mapeced` 自体を作成しない）。また DS-Lite では WAN インターフェースへの IPv6 `/128` 付与・削除も行わず、systemd-networkd が管理する WAN 側 IPv6 アドレスの変化を `DescribeLink` で監視する。
+固定 IP サービスや DS-Lite などポート制限がないトンネルでは、必要な SNAT（固定 IP の `masquerade` / `snat`。DS-Lite は AFTR が NAPT を行うため B4 での NAT は不要）も利用者の `nftables` で静的に記述できるため、`mapeced` は `table ip mapeced` にも `tc` にもルールを生成しない（ポート制限付き MAP-E トンネルが 1 本もない場合、`table ip mapeced` 自体を作成しない）。また DS-Lite では WAN インターフェースへの IPv6 `/128` 付与・削除も行わず、systemd-networkd が管理する WAN 側 IPv6 アドレスの変化を `DescribeLink` で監視する。
 
 **入力**: PSID offset、PSID length、PSID、`p_exclude_max`、トンネルインターフェース名、CE IPv4 アドレス
 **出力**: nftables ルールセット（`table ip mapeced`）と tc フィルタ（トンネルインターフェースの clsact qdisc）
@@ -151,7 +151,7 @@ Linux ネットワークスタック ◄─────────────�
 | DHCPv4 / DHCPv6 サーバー                   | systemd-networkd の責務                                            |
 | DNS / mDNS                                 | systemd-resolved の責務                                            |
 | WAN 側リンクの物理管理                     | systemd-networkd の責務                                            |
-| ファイアウォール・TCP MSS クランプ・通常 NAT（固定 IP / DS-Lite） | 利用者の `nftables`（`/etc/nftables.conf`）で静的に記述可能（[nftables-example.conf](../contrib/nftables-example.conf)） |
+| ファイアウォール・TCP MSS クランプ・通常 NAT（固定 IP） | 利用者の `nftables`（`/etc/nftables.conf`）で静的に記述可能（[nftables-example.conf](../contrib/nftables-example.conf)） |
 | IPv6 RA 送出・RA リレー・NDP Proxy（LAN）  | systemd-networkd / odhcpd / radvd + ndppd 等外部コンポーネントの責務 |
 
 ---

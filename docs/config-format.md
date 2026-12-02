@@ -100,7 +100,14 @@ CE の IPv6 アドレスは、委任プレフィックスの先頭 `/64` と `in
 | `b4_ipv4_addr`               | string  | いいえ   | `"192.0.0.2"`        | B4 トンネルインターフェースに付与する IPv4 アドレス（RFC 6333）                              |
 | `aftr_resolve_interval_secs` | integer | いいえ   | `300`                | AFTR FQDN を定期再解決する間隔（秒、10〜86400）                                              |
 
-DS-Lite ではトンネル `local` に WAN の既存グローバル IPv6 アドレスをそのまま使用する（WAN への `/128` 付与・削除は行わない）。ポート制限がないため `mapeced` は `nftables` / `tc` ルールを生成せず、経路設定は `systemd-networkd`（`KeepConfiguration=yes` + `[Route]`）、LAN 側の NAT（`masquerade` / `snat`）および TCP MSS クランプは利用者の `nftables` で構成する。
+DS-Lite ではトンネル `local` に WAN の既存グローバル IPv6 アドレスをそのまま使用する（WAN への `/128` 付与・削除は行わない）。`[mape]` / `[[fixed_ip]]` 用に `mapeced` が WAN へ付与する CE IPv6 アドレスは `local` の候補から除外する。ポート制限がないため `mapeced` は `nftables` / `tc` ルールを生成せず、経路設定は `systemd-networkd`（`KeepConfiguration=yes` + `[Route]`）、TCP MSS クランプは利用者の `nftables` で構成する。NAPT は AFTR 側で行われるため、B4 での LAN 側 NAT は不要である。
+
+`aftr` を省略して DHCPv6 から取得する場合、RFC 6334 によりサーバーはクライアントが要求（ORO）した場合にのみ `OPTION_AFTR_NAME` を返すため、WAN 側 `.network` の `[DHCPv6]` に `RequestOptions=64` を追加する。
+
+```ini
+[DHCPv6]
+RequestOptions=64
+```
 
 ---
 

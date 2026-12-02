@@ -149,6 +149,7 @@ $(ra_prefix_block "$RA_ULA_PREFIX" 64)"
         ;;
     dslite)
         # DS-Lite 疑似 AFTR: DHCPv6 IA_NA で固定 WAN IPv6 と OPTION_AFTR_NAME（RFC 6334）を配布
+        # （実 ISP と同様、OPTION_AFTR_NAME はクライアントが ORO で要求した場合のみ返す）
         add_pd_route "$DSLITE_WAN_PREFIX" "$DSLITE_WAN_LEN"
         add_br br-dslite "$DSLITE_AFTR_IPV6" "$DSLITE_CE_IPV6" "$DSLITE_B4_IPV4"
         envsubst < /etc/lab/br-dslite.nft.in | nft -f -
@@ -164,7 +165,7 @@ $(ra_prefix_block "$RA_ULA_PREFIX" 64)"
           { \"pool\": \"${DSLITE_CE_IPV6}-${DSLITE_CE_IPV6}\" }
         ],
         \"option-data\": [
-          { \"name\": \"aftr-name\", \"data\": \"${DSLITE_AFTR_FQDN}\", \"always-send\": true }
+          { \"name\": \"aftr-name\", \"data\": \"${DSLITE_AFTR_FQDN}\" }
         ]
       }"
         desc="DS-Lite (WAN ${DSLITE_CE_IPV6}, AFTR ${DSLITE_AFTR_FQDN} -> ${DSLITE_AFTR_IPV6})"

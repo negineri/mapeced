@@ -137,6 +137,11 @@ pub async fn run(config: Config) -> Result<(), MapEError> {
             // AFTR IPv6 アドレス解決・更新（DS-Lite 用）
             result = watch_changed_or_pending(aftr_addr_rx.as_mut()) => {
                 if result.is_err() {
+                    // 解決タスクは target 送信側（このループが保持）が生きている限り終了しないため、
+                    // ここに来るのはパニック等の異常終了。systemd に再起動させるためエラー終了する
+                    exit_err = Some(MapEError::AftrResolutionError(
+                        "AFTR resolver task exited unexpectedly".to_string(),
+                    ));
                     break;
                 }
                 let aftr_ipv6 = aftr_addr_rx.as_mut().and_then(|r| *r.borrow_and_update());
@@ -431,6 +436,31 @@ fn spawn_aftr_capture(
     (rx, handle)
 }
 
+/// DS-Lite の `local` 候補から、mapeced 自身が MAP-E / 固定 IP 用に WAN へ付与する
+/// CE IPv6 アドレス（`manage_wan_ipv6 = true`）を除外する（優先順は維持）。
+///
+/// これらは対応するトンネルの撤去・再作成で WAN から削除されるため、DS-Lite の `local` に流用すると
+/// 他トンネルのライフサイクルに巻き込まれて DS-Lite トンネルが通信不能になる。
+fn exclude_managed_wan_addrs(
+    wan_addrs: &[WanIpv6Candidate],
+    state: &DaemonState,
+    desired: &[DesiredTunnel],
+) -> Vec<WanIpv6Candidate> {
+    let managed: HashSet<Ipv6Addr> = state
+        .applied
+        .values()
+        .map(|a| &a.params)
+        .chain(desired.iter().map(|d| &d.params))
+        .filter(|p| p.manage_wan_ipv6)
+        .map(|p| p.ce_ipv6_addr)
+        .collect();
+    wan_addrs
+        .iter()
+        .filter(|c| !managed.contains(&c.addr))
+        .copied()
+        .collect()
+}
+
 /// WAN IPv6 アドレス候補から DS-Lite トンネルの `local` アドレスを選ぶ。
 fn select_wan_ipv6(
     current: Option<Ipv6Addr>,
@@ -476,7 +506,8 @@ async fn reconcile_all(
             .applied
             .get(&dslite_cfg.tunnel_interface)
             .map(|a| a.params.ce_ipv6_addr);
-        if let Some(selected_wan) = select_wan_ipv6(current_wan, wan_addrs) {
+        let wan_addrs = exclude_managed_wan_addrs(wan_addrs, state, &desired);
+        if let Some(selected_wan) = select_wan_ipv6(current_wan, &wan_addrs) {
             if let Some(aftr_addr) = aftr_ipv6 {
                 let params =
                     MapeParams::dslite(selected_wan.addr, aftr_addr, dslite_cfg.b4_ipv4_addr);
@@ -691,14 +722,18 @@ fn ipv6_prefix_matches(addr: Ipv6Addr, prefix: Ipv6Addr, prefix_len: u8) -> bool
 #[cfg(test)]
 mod tests {
     use super::{
-        compute_desired_tunnels, ipv6_prefix_matches, load_cached_rules, save_cached_rules,
-        select_from_candidates,
+        compute_desired_tunnels, exclude_managed_wan_addrs, ipv6_prefix_matches, load_cached_rules,
+        save_cached_rules, select_from_candidates,
     };
     use crate::config::{Config, FixedIpConfig, MapeConfig, PrefixSource};
+    use crate::daemon::lifecycle::DesiredTunnel;
+    use crate::daemon::state::AppliedTunnel;
     use crate::daemon::state::DaemonState;
     use crate::error::MapEError;
+    use crate::map::rule::MapeParams;
     use crate::map::rule::{MapRule, PortParams};
     use crate::map::static_rules::CeCalcMethod;
+    use crate::prefix_watcher::WanIpv6Candidate;
     use crate::prefix_watcher::{PrefixCandidate, PrefixOrigin};
     use std::collections::BTreeMap;
     use std::net::{Ipv4Addr, Ipv6Addr};
@@ -911,5 +946,69 @@ mod tests {
             .map(|d| d.tunnel_interface.as_str())
             .collect();
         assert_eq!(names, vec!["mape0", "fixip0"]);
+    }
+
+    #[test]
+    fn test_exclude_managed_wan_addrs_skips_mapeced_ce_addresses() {
+        let wan = |addr: &str, foreign: bool| WanIpv6Candidate {
+            addr: addr.parse().unwrap(),
+            prefix_len: if foreign { 128 } else { 64 },
+            deprecated: false,
+            temporary: false,
+            foreign,
+        };
+        let slaac = wan("2404:8e00:1234:5600::100", false);
+        let applied_ce = wan("2404:8e00:1234:5600:12:3456:789a:bc00", true);
+        let desired_ce = wan("2404:8e00:1234:5600:12:3456:789a:bc01", true);
+        let other_foreign = wan("2404:8e00:1234:5600::200", true);
+
+        let fixed = |iid: u64| {
+            MapeParams::fixed_ip(
+                "2404:8e00:1234:5600::".parse().unwrap(),
+                56,
+                None,
+                "2001:db8::65".parse().unwrap(),
+                iid,
+            )
+            .unwrap()
+        };
+        let mut applied = BTreeMap::new();
+        applied.insert(
+            "fixip0".to_string(),
+            AppliedTunnel {
+                params: fixed(0x0012_3456_789a_bc00),
+                tunnel_ifindex: 10,
+            },
+        );
+        // DS-Lite 自身（manage_wan_ipv6 = false）の local は除外対象にしない
+        applied.insert(
+            "dslite0".to_string(),
+            AppliedTunnel {
+                params: MapeParams::dslite(
+                    slaac.addr,
+                    "2001:db8::1".parse().unwrap(),
+                    Ipv4Addr::new(192, 0, 0, 2),
+                ),
+                tunnel_ifindex: 11,
+            },
+        );
+        let state = DaemonState {
+            applied,
+            pending_map_rules: Vec::new(),
+            wan_ifindex: 1,
+            nft_out_of_sync: false,
+        };
+        let desired = vec![DesiredTunnel {
+            tunnel_interface: "fixip1".to_string(),
+            tunnel_mtu: None,
+            params: fixed(0x0012_3456_789a_bc01),
+        }];
+
+        let filtered = exclude_managed_wan_addrs(
+            &[applied_ce, slaac, desired_ce, other_foreign],
+            &state,
+            &desired,
+        );
+        assert_eq!(filtered, vec![slaac, other_foreign]);
     }
 }

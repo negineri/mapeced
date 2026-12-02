@@ -61,7 +61,7 @@ mapeced が対応している IPv4 over IPv6 の方式と、日本の主要な I
 
 ### DS-Lite（transix、クロスパス、v6 コネクト）
 
-実装済み（`[dslite]` セクション）。疑似 ISP 環境（`tools/lab` の `dslite` / `dslite-dhcp` モード）で、静的 AFTR FQDN の名前解決・DHCPv6 `OPTION_AFTR_NAME`（RFC 6334）・B4 アドレス付与・ポート制限なし SNAT・停止時の WAN IPv6 アドレス保持を確認済み。実回線での確認が残っている。
+実装済み（`[dslite]` セクション）。疑似 ISP 環境（`tools/lab` の `dslite` / `dslite-dhcp` モード）で、静的 AFTR FQDN の名前解決・DHCPv6 `OPTION_AFTR_NAME`（RFC 6334）・B4 アドレス付与・停止時の WAN IPv6 アドレス保持を確認済み。実回線での確認が残っている。
 
 ### IPIP 固定 IP の汎用化（transix、クロスパス、v6 コネクトの固定 IP）
 
