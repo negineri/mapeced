@@ -50,6 +50,7 @@ fn empty_state() -> DaemonState {
         applied: BTreeMap::new(),
         pending_map_rules: vec![],
         wan_ifindex: LO_IFINDEX,
+        nft_out_of_sync: false,
     }
 }
 

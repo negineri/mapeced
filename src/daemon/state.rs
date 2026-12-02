@@ -19,4 +19,7 @@ pub struct DaemonState {
     pub pending_map_rules: Vec<MapRule>,
     /// WAN インターフェースの ifindex（起動時に取得）
     pub wan_ifindex: u32,
+    /// `table ip mapeced` が `applied` と一致していない可能性がある（直前の nftables 適用が失敗した）。
+    /// `true` の間は次回の `reconcile` でトンネル差分の有無にかかわらず nftables を再適用する。
+    pub nft_out_of_sync: bool,
 }

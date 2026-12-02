@@ -127,7 +127,7 @@ WAN インターフェース (例: eth0)
       EA-bits / PSID / ポートレンジ計算                        │
       CE IPv6 / IPv4 アドレス設定 (Netlink)                    │
       ip6tnl トンネル作成・管理 (Netlink)                      │
-      nftables (SNAT / マーク / MSS) + tc (ポート変換)         │
+      nftables (MAP-E SNAT / マーク) + tc (ポート変換)         │
                                                                │
  ▼                                                             │
 Linux ネットワークスタック ◄────────────────────────────────────┘

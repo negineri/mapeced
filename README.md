@@ -337,7 +337,8 @@ CE の IPv6 アドレスは、委任プレフィックスの先頭 /64 と `inte
 ## ファイアウォール
 
 mapeced は受信フィルタを設定しません（責務外。[docs/responsibilities.md](docs/responsibilities.md)）。
-mapeced が作る nftables のテーブル（`table ip mapeced`）は SNAT・マーク付け・MSS クランプ専用なので、受信フィルタは別のテーブルに書けば干渉しません。
+mapeced が作る nftables のテーブル（`table ip mapeced`）はポート制限付き MAP-E の SNAT・マーク付け専用なので、受信フィルタは別のテーブルに書けば干渉しません。
+TCP MSS クランプと固定 IP 向けの SNAT/Masquerade も mapeced は設定しないため、利用者の nftables に記述してください。
 例を [contrib/nftables-example.conf](contrib/nftables-example.conf) に置いています。
 
 受信フィルタを書くときは、次の点に注意してください。

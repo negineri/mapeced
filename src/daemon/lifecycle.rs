@@ -143,8 +143,9 @@ pub async fn reconcile(
         }
     }
 
-    // 4. 変更があった場合、適用中の全トンネル分の nftables ルールを 1 回だけ原子置換
-    if nft_dirty {
+    // 4. 変更があった場合（または前回の nftables 適用が失敗していた場合）、
+    //    適用中の全トンネル分の nftables ルールを 1 回だけ原子置換
+    if nft_dirty || state.nft_out_of_sync {
         let nft_rules: Vec<TunnelNftRule<'_>> = state
             .applied
             .iter()
@@ -155,6 +156,9 @@ pub async fn reconcile(
             .collect();
 
         if let Err(e) = nftables::apply_ruleset_multi(&nft_rules).await {
+            // in-place 更新・撤去済みトンネルの分は `state.applied` が先行しているため、
+            // 次回の reconcile で差分がなくても nftables を再適用させる
+            state.nft_out_of_sync = true;
             warn!("nftables apply failed ({e}), rolling back newly created tunnels");
             for (iface, tunnel_ifindex) in newly_created {
                 if let Some(applied) = state.applied.remove(&iface) {
@@ -170,6 +174,7 @@ pub async fn reconcile(
             }
             return Err(e);
         }
+        state.nft_out_of_sync = false;
     }
 
     // 5. nftables 適用後に新規・再作成トンネルを UP にする
@@ -194,7 +199,10 @@ pub async fn reconcile(
                         params: &a.params,
                     })
                     .collect();
-                let _ = nftables::apply_ruleset_multi(&remaining).await;
+                if let Err(nft_err) = nftables::apply_ruleset_multi(&remaining).await {
+                    error!("failed to remove nftables rules for '{iface}': {nft_err}");
+                    state.nft_out_of_sync = true;
+                }
             }
             if first_err.is_none() {
                 first_err = Some(e);
@@ -294,7 +302,7 @@ pub async fn cleanup(
     state: &mut DaemonState,
     rtnetlink: &rtnetlink::Handle,
 ) -> Result<(), MapEError> {
-    if state.applied.is_empty() {
+    if state.applied.is_empty() && !state.nft_out_of_sync {
         return Ok(());
     }
 
@@ -316,10 +324,14 @@ pub async fn cleanup(
         }
     }
 
-    if let Err(e) = nftables::delete_table().await {
-        error!("cleanup step 'nftables::delete_table' failed: {e}");
-        if first_err.is_none() {
-            first_err = Some(e);
+    match nftables::delete_table().await {
+        Ok(()) => state.nft_out_of_sync = false,
+        Err(e) => {
+            error!("cleanup step 'nftables::delete_table' failed: {e}");
+            state.nft_out_of_sync = true;
+            if first_err.is_none() {
+                first_err = Some(e);
+            }
         }
     }
 

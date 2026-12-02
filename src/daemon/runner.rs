@@ -29,6 +29,7 @@ pub async fn run(config: Config) -> Result<(), MapEError> {
         applied: BTreeMap::new(),
         pending_map_rules: initial_rules(&config),
         wan_ifindex,
+        nft_out_of_sync: false,
     };
 
     let (mut prefix_rx, prefix_handle) = spawn_prefix_watcher(&config);
@@ -277,7 +278,7 @@ async fn handle_prefix_change(
     rtnetlink: &rtnetlink::Handle,
 ) {
     if prefixes.is_empty() {
-        if !state.applied.is_empty() {
+        if !state.applied.is_empty() || state.nft_out_of_sync {
             info!("IPv6 prefix removed, cleaning up all tunnel configurations");
             if let Err(e) = lifecycle::cleanup(state, rtnetlink).await {
                 error!("cleanup error: {e}");
@@ -288,7 +289,7 @@ async fn handle_prefix_change(
 
     let desired = compute_desired_tunnels(state, config, prefixes);
     if desired.is_empty() {
-        if !state.applied.is_empty() {
+        if !state.applied.is_empty() || state.nft_out_of_sync {
             warn!(
                 "cleaning up stale tunnel configurations because no usable params exist for [{}]",
                 format_candidates(prefixes)
@@ -680,6 +681,7 @@ mod tests {
             applied: BTreeMap::new(),
             pending_map_rules: Vec::new(),
             wan_ifindex: 1,
+            nft_out_of_sync: false,
         };
         let desired_no_rules = compute_desired_tunnels(&state_no_rules, &config, &prefixes);
         assert_eq!(desired_no_rules.len(), 2);
@@ -690,6 +692,7 @@ mod tests {
             applied: BTreeMap::new(),
             pending_map_rules: vec![v6plus_rule()],
             wan_ifindex: 1,
+            nft_out_of_sync: false,
         };
         let desired = compute_desired_tunnels(&state_with_rules, &config, &prefixes);
         let names: Vec<&str> = desired
