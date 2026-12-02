@@ -16,7 +16,7 @@ mapeced は、Linux のネットワーク管理を **`systemd-networkd` に委�
 1. DHCPv6（RFC 7598 `OPTION_S46_CONT_MAPE`）または組み込み静的ルールから MAP ルールを取得
 2. 委任プレフィックス（DHCPv6-PD / RA）から EA-bits・PSID・ポートセット・CE IPv6/IPv4 アドレスを計算
 3. Linux Netlink を通じて CE IPv6/IPv4 アドレスと `ip6tnl` トンネルを作成・更新・削除（経路テーブルには一切関与しない）
-4. nftables（SNAT・MSS クランプ）と tc（非連続ポート集合の変換）を設定したうえでトンネルを UP にする
+4. ポート制限付き MAP-E トンネルに対してのみ、動的ポート範囲の nftables（SNAT・マーク）と tc（非連続ポート集合の変換）を設定したうえでトンネルを UP にする（TCP MSS クランプや固定 IP 向けの通常 NAT は利用者の `nftables` に委譲。設定例: [contrib/nftables-example.conf](contrib/nftables-example.conf)）
 
 詳細な責務分担は [docs/responsibilities.md](docs/responsibilities.md) を参照してください。
 
@@ -192,21 +192,44 @@ journalctl -u mapeced
 
 デフォルトパス: `/etc/mapeced/config.toml`
 
-最小構成（WAN インターフェースとトンネル名のみ指定）:
+最小構成（DHCPv6 で MAP ルールを取得する単一 MAP-E トンネル）:
 
 ```toml
 upstream_interface = "eth0"
-tunnel_interface   = "mape0"
+
+[mape]
+tunnel_interface = "mape0"
 ```
 
-v6プラス向け典型的な設定:
+v6プラス向け典型的な設定（単一トンネル）:
 
 ```toml
 upstream_interface = "eth0"
-tunnel_interface   = "mape0"
-static_rule        = true
-ce_calc            = "draft"
-tunnel_mtu         = 1460
+
+[mape]
+tunnel_interface = "mape0"
+static_rule      = true
+ce_calc          = "draft"
+tunnel_mtu       = 1460
+```
+
+v6プラス MAP-E と固定 IP サービスの複数トンネル同時併用:
+
+```toml
+upstream_interface = "eth0"
+
+[mape]
+tunnel_interface = "mape0"
+static_rule      = true
+ce_calc          = "draft"
+tunnel_mtu       = 1460
+
+[[fixed_ip]]
+tunnel_interface = "fixip0"
+ipv4_addr        = "203.0.113.10"
+br_addr          = "2404:9200:225:100::65"
+interface_id     = "::12:3456:789a:bc00"
+tunnel_mtu       = 1460
 ```
 
 設定ファイルの全フィールドは [docs/config-format.md](docs/config-format.md) を参照してください。
@@ -314,7 +337,8 @@ CE の IPv6 アドレスは、委任プレフィックスの先頭 /64 と `inte
 ## ファイアウォール
 
 mapeced は受信フィルタを設定しません（責務外。[docs/responsibilities.md](docs/responsibilities.md)）。
-mapeced が作る nftables のテーブル（`table ip mapeced`）は SNAT・マーク付け・MSS クランプ専用なので、受信フィルタは別のテーブルに書けば干渉しません。
+mapeced が作る nftables のテーブル（`table ip mapeced`）はポート制限付き MAP-E の SNAT・マーク付け専用なので、受信フィルタは別のテーブルに書けば干渉しません。
+TCP MSS クランプと固定 IP 向けの SNAT/Masquerade も mapeced は設定しないため、利用者の nftables に記述してください。
 例を [contrib/nftables-example.conf](contrib/nftables-example.conf) に置いています。
 
 受信フィルタを書くときは、次の点に注意してください。

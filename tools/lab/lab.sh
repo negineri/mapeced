@@ -2,11 +2,12 @@
 # mapeced 疑似 ISP 環境の操作スクリプト
 #
 #   ./lab.sh up              ビルドして起動し、veth で配線して mapeced を v6plus モードで起動する
-#   ./lab.sh mode <v6plus|fixed|dhcp|ocn|ra|ra-fixed>
+#   ./lab.sh mode <v6plus|fixed|dhcp|ocn|ra|ra-fixed|dual>
 #                            mapeced の設定（と必要なら isp のプロファイル）を切り替えて再起動する
 #   ./lab.sh test            現在のモードで疎通・アドレス・ポートを検査する
 #   ./lab.sh test-dhcp       DHCPv6 で MAP ルールを受け取る流れとキャッシュを検査する
 #   ./lab.sh test-ra         RA のみ（DHCPv6-PD なし）環境での MAP-E / 固定 IP / LAN /64 経路共存を検査する
+#   ./lab.sh test-dual       MAP-E（mape0）+ 固定 IP（fixip0）の複数トンネル同時併用を検査する
 #   ./lab.sh test-icmp       ICMP Time Exceeded の埋め込みポートが変換されることを検査する
 #   ./lab.sh test-all        すべてのモードを検査する
 #   ./lab.sh logs [svc]      ログを表示する（ce は mapeced の journal）
@@ -70,7 +71,7 @@ wait_for() {
     fail "timed out waiting for $desc"
 }
 
-MODES="v6plus | fixed | dhcp | ocn | ra | ra-fixed"
+MODES="v6plus | fixed | dhcp | ocn | ra | ra-fixed | dual"
 
 # CE のモードに対応する isp のプロファイル（isp/profile.sh）
 isp_profile_for() {
@@ -216,8 +217,8 @@ cmd_test() {
             psid_len=$OCN_PSID_LEN
             port_min=$OCN_PORT_MIN
             ;;
-        v6plus | dhcp | ra)
-            # v6plus（静的ルール）、dhcp（DHCPv6 で受け取るルール）、ra（RA /64）はいずれも同じルールなので期待値は同じ
+        v6plus | dhcp | ra | dual)
+            # v6plus（静的ルール）、dhcp（DHCPv6 で受け取るルール）、ra（RA /64）、dual の mape0 側はいずれも同じルール
             expect_v6=$EXPECTED_MAPE_CE_IPV6
             expect_v4=$EXPECTED_MAPE_IPV4
             psid=$EXPECTED_PSID
@@ -447,6 +448,51 @@ cmd_test_ordering() {
     trap - EXIT
 }
 
+# 複数トンネル（MAP-E mape0 + 固定 IP fixip0）同時併用の検査
+cmd_test_dual() {
+    local out addr i
+    trap 'ce ip rule del from "${FIXED_IPV4}" table 101 pref 100 2>/dev/null || true; set_mode v6plus >/dev/null 2>&1 || true' EXIT
+
+    log "[dual] testing simultaneous MAP-E (mape0) + fixed IP (fixip0)"
+    set_mode dual
+
+    # mape0 側の検査（CE IPv6 / IPv4 / default route / ping / HTTP + PSID ポート検証）
+    cmd_test
+
+    # fixip0 側の検査（CE IPv6 / IPv4 / table 101 default route）
+    wait_for "fixed CE IPv6 ${FIXED_CE_IPV6} on eth0" 30 \
+        sh -c "${COMPOSE[*]} exec -T ce ip -6 addr show dev eth0 | grep -q ' ${FIXED_CE_IPV6}/128'"
+    wait_for "fixed IPv4 ${FIXED_IPV4} on fixip0" 30 \
+        sh -c "${COMPOSE[*]} exec -T ce ip -4 addr show dev fixip0 | grep -q ' ${FIXED_IPV4}/32'"
+    wait_for "default route via fixip0 in table 101 (systemd-networkd)" 30 \
+        sh -c "${COMPOSE[*]} exec -T ce ip -4 route show table 101 default dev fixip0 | grep -q ."
+    log "[dual] fixip0 CE IPv6 / IPv4 / table 101 route: ok"
+
+    # tc: mape0 には clsact あり、fixip0 には clsact なし
+    ce tc qdisc show dev mape0 | grep -q clsact \
+        || fail "[dual] expected tc clsact on mape0"
+    if ce tc qdisc show dev fixip0 | grep -q clsact; then
+        fail "[dual] unexpected tc clsact on fixip0"
+    fi
+    log "[dual] tc clsact only on mape0 (not fixip0): ok"
+
+    # ポリシールーティング経由で fixip0 から通信し、送信元が FIXED_IPV4 であることを検証
+    ce ip rule add from "${FIXED_IPV4}" table 101 pref 100
+    for i in 1 2 3; do
+        out=$(ce curl -4 --interface "${FIXED_IPV4}" -sS -m 5 "http://${CORE_INET}/") \
+            || fail "[dual] HTTP via fixip0 to ${CORE_INET}"
+        addr=${out%:*}
+        [ "$addr" = "$FIXED_IPV4" ] \
+            || fail "[dual] fixip0 source address ${addr}, expected ${FIXED_IPV4}"
+        log "[dual] fixip0 HTTP #$i seen from ${out}: ok"
+    done
+
+    ce ip rule del from "${FIXED_IPV4}" table 101 pref 100
+    trap - EXIT
+    set_mode v6plus
+    log "[dual] ALL DUAL-TUNNEL CHECKS PASS"
+}
+
 cmd_test_all() {
     cmd_test_ordering
     set_mode v6plus
@@ -459,6 +505,7 @@ cmd_test_all() {
     cmd_test
     cmd_test_icmp
     cmd_test_ra
+    cmd_test_dual
     set_mode v6plus
     log "ALL PASS"
 }
@@ -479,6 +526,7 @@ case "${1:-}" in
     test) cmd_test ;;
     test-dhcp) cmd_test_dhcp ;;
     test-ra) cmd_test_ra ;;
+    test-dual) cmd_test_dual ;;
     test-icmp) cmd_test_icmp ;;
     test-ordering) cmd_test_ordering ;;
     test-all) cmd_test_all ;;

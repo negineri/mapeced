@@ -266,7 +266,7 @@ MAP-E では IPv6 カプセル化により MTU が減少する。
 | IPv6 ヘッダーオーバーヘッド    | 40 bytes   |
 | 推奨 MTU（WAN が 1500 の場合） | 1460 bytes |
 
-mapeced は nftables で TCP MSS をトンネルの経路 MTU に合わせてクランプする。
+TCP MSS のクランプは静的設定で済むため mapeced では行わず、利用者の nftables で設定する（[contrib/nftables-example.conf](../contrib/nftables-example.conf)）。
 
 ---
 

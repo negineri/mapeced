@@ -1,210 +1,292 @@
+use std::collections::BTreeMap;
+
 use tracing::{error, info, warn};
 
 use crate::config::Config;
 use crate::error::MapEError;
 use crate::map::rule::MapeParams;
 use crate::netlink::{addr, tunnel};
-use crate::nftables::manager as nftables;
+use crate::nftables::manager::{self as nftables, TunnelNftRule};
 
-use super::state::{AppliedState, DaemonState};
+use super::state::{AppliedTunnel, DaemonState};
 
-/// 初回適用: トンネル作成（DOWN） → アドレス付与 → nftables + tc 適用 → トンネル UP
+/// 1 トンネル分の目標構成（`reconcile` への入力）
+#[derive(Clone, Debug, PartialEq)]
+pub struct DesiredTunnel {
+    pub tunnel_interface: String,
+    pub tunnel_mtu: Option<u32>,
+    pub params: MapeParams,
+}
+
+/// 複数トンネルの目標構成 `desired` と現在状態 `state.applied` を突き合わせて差分適用する。
 ///
-/// 経路管理（デフォルトルート等）は `systemd-networkd` の責務であり、トンネルを最後に UP にすることで、
-/// `systemd-networkd` がルートを張った瞬間から SNAT・tc が確実に有効になっている状態を保証する。
-/// 途中で失敗した場合は作成済みリソースをロールバックし、`state.applied` を `None` のまま保つ。
-pub async fn apply(
+/// 手順:
+/// 1. 目標から消えたトンネル、または `recreate_all` が必要なトンネルを撤去する（tc・アドレス・リンク削除）
+/// 2. 新規・再作成トンネルを **DOWN 状態**で作成し、アドレス付与と `tc` 適用を行う
+/// 3. 既存トンネルのうち `br_changed` / `ports_changed` のみを in-place 更新する
+/// 4. 変更があった場合、適用中の全トンネル一覧から `table ip mapeced` を 1 回だけ原子置換する
+/// 5. 最後に新規・再作成トンネルを **UP** にする（`systemd-networkd` がルートを張った瞬間から
+///    SNAT・`tc` が有効であることを保証するため）
+pub async fn reconcile(
     state: &mut DaemonState,
-    new_params: MapeParams,
-    config: &Config,
+    desired: Vec<DesiredTunnel>,
     rtnetlink: &rtnetlink::Handle,
 ) -> Result<(), MapEError> {
-    // トンネル作成（DOWN 状態。既存があれば削除して再作成）
+    let desired_map: BTreeMap<String, DesiredTunnel> = desired
+        .into_iter()
+        .map(|d| (d.tunnel_interface.clone(), d))
+        .collect();
+
+    let mut nft_dirty = false;
+    let mut newly_created: Vec<(String, u32)> = Vec::new();
+    let mut first_err: Option<MapEError> = None;
+
+    // 1. 目標から消えたトンネル、および recreate_all が必要なトンネルを先に撤去
+    let to_remove: Vec<String> = state
+        .applied
+        .iter()
+        .filter_map(|(iface, applied)| match desired_map.get(iface) {
+            None => Some(iface.clone()),
+            Some(d) if params_diff(&applied.params, &d.params).recreate_all => Some(iface.clone()),
+            Some(_) => None,
+        })
+        .collect();
+
+    for iface in to_remove {
+        if let Some(applied) = state.applied.remove(&iface) {
+            if let Err(e) = teardown_single_tunnel(
+                state.wan_ifindex,
+                &iface,
+                applied.tunnel_ifindex,
+                &applied.params,
+                rtnetlink,
+            )
+            .await
+            {
+                error!("failed to tear down tunnel '{iface}': {e}");
+                if first_err.is_none() {
+                    first_err = Some(e);
+                }
+            }
+            nft_dirty = true;
+        }
+    }
+
+    // 2 & 3. 各目標トンネルを新規作成（DOWN）または in-place 更新
+    for (iface, d) in &desired_map {
+        if let Some(applied) = state.applied.get_mut(iface) {
+            let diff = params_diff(&applied.params, &d.params);
+            if diff.is_empty() {
+                continue;
+            }
+            let tunnel_ifindex = applied.tunnel_ifindex;
+            let old_params = applied.params.clone();
+
+            if diff.br_changed {
+                if let Err(e) = tunnel::update_tunnel_remote(
+                    rtnetlink,
+                    tunnel_ifindex,
+                    d.params.ce_ipv6_addr,
+                    d.params.br_ipv6_addr,
+                    state.wan_ifindex,
+                )
+                .await
+                {
+                    error!("failed to update BR address for '{iface}': {e}");
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                    continue;
+                }
+                applied.params.br_ipv6_addr = d.params.br_ipv6_addr;
+                info!("tunnel '{iface}': BR address updated");
+            }
+
+            if diff.ports_changed {
+                if let Err(e) = nftables::apply_tc(&d.params, iface).await {
+                    let _ = nftables::apply_tc(&old_params, iface).await;
+                    error!("failed to update tc for '{iface}': {e}");
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                    continue;
+                }
+                applied.params.psid_offset = d.params.psid_offset;
+                applied.params.psid_len = d.params.psid_len;
+                applied.params.psid = d.params.psid;
+                applied.params.port_start = d.params.port_start;
+                applied.params.port_end = d.params.port_end;
+                nft_dirty = true;
+                info!("tunnel '{iface}': port configuration updated");
+            }
+        } else {
+            // 新規または再作成: DOWN で作成 → アドレス付与 → tc 適用
+            match create_tunnel_down_and_configure(state.wan_ifindex, d, rtnetlink).await {
+                Ok(tunnel_ifindex) => {
+                    state.applied.insert(
+                        iface.clone(),
+                        AppliedTunnel {
+                            params: d.params.clone(),
+                            tunnel_ifindex,
+                        },
+                    );
+                    newly_created.push((iface.clone(), tunnel_ifindex));
+                    nft_dirty = true;
+                }
+                Err(e) => {
+                    error!("failed to configure tunnel '{iface}': {e}");
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. 変更があった場合（または前回の nftables 適用が失敗していた場合）、
+    //    適用中の全トンネル分の nftables ルールを 1 回だけ原子置換
+    if nft_dirty || state.nft_out_of_sync {
+        let nft_rules: Vec<TunnelNftRule<'_>> = state
+            .applied
+            .iter()
+            .map(|(iface, applied)| TunnelNftRule {
+                tunnel_iface: iface.as_str(),
+                params: &applied.params,
+            })
+            .collect();
+
+        if let Err(e) = nftables::apply_ruleset_multi(&nft_rules).await {
+            // in-place 更新・撤去済みトンネルの分は `state.applied` が先行しているため、
+            // 次回の reconcile で差分がなくても nftables を再適用させる
+            state.nft_out_of_sync = true;
+            warn!("nftables apply failed ({e}), rolling back newly created tunnels");
+            for (iface, tunnel_ifindex) in newly_created {
+                if let Some(applied) = state.applied.remove(&iface) {
+                    let _ = teardown_single_tunnel(
+                        state.wan_ifindex,
+                        &iface,
+                        tunnel_ifindex,
+                        &applied.params,
+                        rtnetlink,
+                    )
+                    .await;
+                }
+            }
+            return Err(e);
+        }
+        state.nft_out_of_sync = false;
+    }
+
+    // 5. nftables 適用後に新規・再作成トンネルを UP にする
+    for (iface, tunnel_ifindex) in newly_created {
+        if let Err(e) = tunnel::set_tunnel_up(rtnetlink, tunnel_ifindex).await {
+            warn!("failed to bring tunnel '{iface}' UP ({e}), rolling back");
+            if let Some(applied) = state.applied.remove(&iface) {
+                let _ = teardown_single_tunnel(
+                    state.wan_ifindex,
+                    &iface,
+                    tunnel_ifindex,
+                    &applied.params,
+                    rtnetlink,
+                )
+                .await;
+                // nftables からも該当トンネルを除去する
+                let remaining: Vec<TunnelNftRule<'_>> = state
+                    .applied
+                    .iter()
+                    .map(|(name, a)| TunnelNftRule {
+                        tunnel_iface: name.as_str(),
+                        params: &a.params,
+                    })
+                    .collect();
+                if let Err(nft_err) = nftables::apply_ruleset_multi(&remaining).await {
+                    error!("failed to remove nftables rules for '{iface}': {nft_err}");
+                    state.nft_out_of_sync = true;
+                }
+            }
+            if first_err.is_none() {
+                first_err = Some(e);
+            }
+        } else {
+            info!("tunnel '{iface}': configuration applied");
+        }
+    }
+
+    match first_err {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
+}
+
+/// 単一トンネルを DOWN 状態で作成し、アドレスと `tc` を適用する（失敗時はロールバック）。
+async fn create_tunnel_down_and_configure(
+    wan_ifindex: u32,
+    desired: &DesiredTunnel,
+    rtnetlink: &rtnetlink::Handle,
+) -> Result<u32, MapEError> {
+    let iface = &desired.tunnel_interface;
+    let params = &desired.params;
+
     let tunnel_ifindex = tunnel::ensure_tunnel(
         rtnetlink,
-        &config.tunnel_interface,
-        new_params.ce_ipv6_addr,
-        new_params.br_ipv6_addr,
-        state.wan_ifindex,
-        config.tunnel_mtu,
+        iface,
+        params.ce_ipv6_addr,
+        params.br_ipv6_addr,
+        wan_ifindex,
+        desired.tunnel_mtu,
     )
     .await?;
 
-    let result = apply_after_tunnel(
-        state.wan_ifindex,
-        tunnel_ifindex,
-        &new_params,
-        config,
-        rtnetlink,
-    )
+    let res = async {
+        addr::add_ipv6_addr(rtnetlink, wan_ifindex, params.ce_ipv6_addr).await?;
+        if let Some(ipv4_addr) = params.ipv4_addr {
+            addr::add_ipv4_addr(rtnetlink, tunnel_ifindex, ipv4_addr).await?;
+        }
+        nftables::apply_tc(params, iface).await?;
+        Ok(())
+    }
     .await;
 
-    if let Err(err) = result {
-        warn!("apply failed partway ({err}), rolling back created resources");
-        let _ = teardown_resources(
-            state.wan_ifindex,
-            tunnel_ifindex,
-            &new_params,
-            config,
-            rtnetlink,
-        )
-        .await;
-        return Err(err);
+    if let Err(e) = res {
+        let _ = teardown_single_tunnel(wan_ifindex, iface, tunnel_ifindex, params, rtnetlink).await;
+        return Err(e);
     }
 
-    state.applied = Some(AppliedState {
-        params: new_params,
-        tunnel_ifindex,
-    });
-    info!("MAP-E configuration applied");
-    Ok(())
+    Ok(tunnel_ifindex)
 }
 
-/// トンネル作成後のアドレス・nftables・tc の適用およびトンネル UP
-async fn apply_after_tunnel(
+/// 単一トンネルのリソース（tc・アドレス・リンク）を削除する（nftables テーブル全体は触らない）。
+async fn teardown_single_tunnel(
     wan_ifindex: u32,
+    tunnel_iface: &str,
     tunnel_ifindex: u32,
     params: &MapeParams,
-    config: &Config,
-    rtnetlink: &rtnetlink::Handle,
-) -> Result<(), MapEError> {
-    // CE IPv6 を WAN、CE IPv4 をトンネルに付与
-    addr::add_ipv6_addr(rtnetlink, wan_ifindex, params.ce_ipv6_addr).await?;
-    addr::add_ipv4_addr(rtnetlink, tunnel_ifindex, params.ipv4_addr).await?;
-
-    // nftables + tc を適用してからトンネルを UP にする
-    nftables::apply_ruleset(params, &config.tunnel_interface).await?;
-    nftables::apply_tc(params, &config.tunnel_interface).await?;
-
-    tunnel::set_tunnel_up(rtnetlink, tunnel_ifindex).await?;
-
-    Ok(())
-}
-
-/// 差分更新: 変化した項目を漏れなく更新する
-///
-/// 未適用（`state.applied` が `None`）の場合は [`apply`] と同じ動作になる。
-pub async fn update(
-    state: &mut DaemonState,
-    new_params: MapeParams,
-    config: &Config,
-    rtnetlink: &rtnetlink::Handle,
-) -> Result<(), MapEError> {
-    let Some(applied) = state.applied.as_ref() else {
-        return apply(state, new_params, config, rtnetlink).await;
-    };
-
-    let diff = params_diff(&applied.params, &new_params);
-    if diff.is_empty() {
-        info!("MAP-E params unchanged, skipping update");
-        return Ok(());
-    }
-
-    if diff.recreate_all {
-        // CE IPv6 または IPv4 が変化した場合は全撤去して再適用する
-        cleanup(state, config, rtnetlink).await?;
-        apply(state, new_params, config, rtnetlink).await?;
-        info!("MAP-E configuration updated (tunnel recreated)");
-        return Ok(());
-    }
-
-    let tunnel_ifindex = applied.tunnel_ifindex;
-    let old_params = applied.params.clone();
-
-    if diff.br_changed {
-        tunnel::update_tunnel_remote(
-            rtnetlink,
-            tunnel_ifindex,
-            new_params.ce_ipv6_addr,
-            new_params.br_ipv6_addr,
-            state.wan_ifindex,
-        )
-        .await?;
-        if let Some(a) = state.applied.as_mut() {
-            a.params.br_ipv6_addr = new_params.br_ipv6_addr;
-        }
-        info!("MAP-E BR address updated");
-    }
-
-    if diff.ports_changed {
-        nftables::apply_ruleset(&new_params, &config.tunnel_interface).await?;
-        if let Err(err) = nftables::apply_tc(&new_params, &config.tunnel_interface).await {
-            // tc 適用に失敗した場合は旧 nftables / tc を復元する
-            let _ = nftables::apply_ruleset(&old_params, &config.tunnel_interface).await;
-            let _ = nftables::apply_tc(&old_params, &config.tunnel_interface).await;
-            return Err(err);
-        }
-        if let Some(a) = state.applied.as_mut() {
-            a.params.psid_offset = new_params.psid_offset;
-            a.params.psid_len = new_params.psid_len;
-            a.params.psid = new_params.psid;
-            a.params.port_start = new_params.port_start;
-            a.params.port_end = new_params.port_end;
-        }
-        info!("MAP-E port configuration (nftables/tc) updated");
-    }
-
-    Ok(())
-}
-
-/// クリーンアップ: tc → nftables → アドレス → トンネル の順に全リソースの削除を試みる。
-///
-/// トンネル削除（`RTM_DELLINK`）により、カーネルが該当インターフェースのルートを全経路表から自動削除する。
-/// 途中のステップが失敗しても中断せず残りのリソース削除を継続し、最後に最初のエラーを返す。
-pub async fn cleanup(
-    state: &mut DaemonState,
-    config: &Config,
-    rtnetlink: &rtnetlink::Handle,
-) -> Result<(), MapEError> {
-    let Some(applied) = state.applied.take() else {
-        return Ok(());
-    };
-
-    let result = teardown_resources(
-        state.wan_ifindex,
-        applied.tunnel_ifindex,
-        &applied.params,
-        config,
-        rtnetlink,
-    )
-    .await;
-
-    info!("MAP-E configuration cleaned up");
-    result
-}
-
-/// 適用済みリソースを逆順に全削除する（途中失敗しても中断せず最後まで試行する）
-async fn teardown_resources(
-    wan_ifindex: u32,
-    tunnel_ifindex: u32,
-    params: &MapeParams,
-    config: &Config,
     rtnetlink: &rtnetlink::Handle,
 ) -> Result<(), MapEError> {
     let mut first_err: Option<MapEError> = None;
     let mut record = |step: &str, res: Result<(), MapEError>| {
         if let Err(e) = res {
-            error!("cleanup step '{step}' failed: {e}");
+            error!("cleanup step '{step}' for '{tunnel_iface}' failed: {e}");
             if first_err.is_none() {
                 first_err = Some(e);
             }
         }
     };
 
-    nftables::cleanup_tc(&config.tunnel_interface).await;
-    record("nftables::delete_table", nftables::delete_table().await);
-
-    record(
-        "addr::del_ipv4_addr",
-        addr::del_ipv4_addr(rtnetlink, tunnel_ifindex, params.ipv4_addr).await,
-    );
+    nftables::cleanup_tc(tunnel_iface).await;
+    if let Some(ipv4_addr) = params.ipv4_addr {
+        record(
+            "addr::del_ipv4_addr",
+            addr::del_ipv4_addr(rtnetlink, tunnel_ifindex, ipv4_addr).await,
+        );
+    }
     record(
         "addr::del_ipv6_addr",
         addr::del_ipv6_addr(rtnetlink, wan_ifindex, params.ce_ipv6_addr).await,
     );
     record(
         "tunnel::delete_tunnel",
-        tunnel::delete_tunnel(rtnetlink, &config.tunnel_interface).await,
+        tunnel::delete_tunnel(rtnetlink, tunnel_iface).await,
     );
 
     match first_err {
@@ -213,7 +295,54 @@ async fn teardown_resources(
     }
 }
 
-/// 起動時クリーンアップ: 既存の MAP-E 由来設定を削除する
+/// 全適用済みトンネルと nftables テーブルを削除する。
+///
+/// 途中のステップが失敗しても中断せず残りのリソース削除を継続し、最後に最初のエラーを返す。
+pub async fn cleanup(
+    state: &mut DaemonState,
+    rtnetlink: &rtnetlink::Handle,
+) -> Result<(), MapEError> {
+    if state.applied.is_empty() && !state.nft_out_of_sync {
+        return Ok(());
+    }
+
+    let applied = std::mem::take(&mut state.applied);
+    let mut first_err: Option<MapEError> = None;
+
+    for (iface, t) in &applied {
+        if let Err(e) = teardown_single_tunnel(
+            state.wan_ifindex,
+            iface,
+            t.tunnel_ifindex,
+            &t.params,
+            rtnetlink,
+        )
+        .await
+            && first_err.is_none()
+        {
+            first_err = Some(e);
+        }
+    }
+
+    match nftables::delete_table().await {
+        Ok(()) => state.nft_out_of_sync = false,
+        Err(e) => {
+            error!("cleanup step 'nftables::delete_table' failed: {e}");
+            state.nft_out_of_sync = true;
+            if first_err.is_none() {
+                first_err = Some(e);
+            }
+        }
+    }
+
+    info!("all tunnel configurations cleaned up");
+    match first_err {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
+}
+
+/// 起動時クリーンアップ: 既存の MAP-E 由来設定（nft テーブルおよび設定上の全トンネル）を削除する。
 ///
 /// デーモン再起動時に前回の残存設定を除去して冪等性を確保する。
 /// nft テーブルの不在や tc・トンネル削除の失敗はエラーとしない。
@@ -223,10 +352,11 @@ pub async fn startup_cleanup(
 ) -> Result<(), MapEError> {
     nftables::delete_table().await?;
 
-    // 既存トンネルがあれば tc + トンネル削除
-    if crate::netlink::ifindex(&config.tunnel_interface).is_ok() {
-        nftables::cleanup_tc(&config.tunnel_interface).await;
-        let _ = tunnel::delete_tunnel(rtnetlink, &config.tunnel_interface).await;
+    for iface in config.all_tunnel_interfaces() {
+        if crate::netlink::ifindex(iface).is_ok() {
+            nftables::cleanup_tc(iface).await;
+            let _ = tunnel::delete_tunnel(rtnetlink, iface).await;
+        }
     }
 
     Ok(())
@@ -282,7 +412,7 @@ mod tests {
 
     fn make_params(ce_ipv6: Ipv6Addr, br_ipv6: Ipv6Addr) -> MapeParams {
         MapeParams {
-            ipv4_addr: Ipv4Addr::new(192, 0, 2, 1),
+            ipv4_addr: Some(Ipv4Addr::new(192, 0, 2, 1)),
             ce_ipv6_addr: ce_ipv6,
             br_ipv6_addr: br_ipv6,
             psid_offset: 4,
@@ -342,7 +472,7 @@ mod tests {
         let br = "2001:db8::2".parse::<Ipv6Addr>().unwrap();
         let old = make_params(ce, br);
         let mut new = make_params(ce, br);
-        new.ipv4_addr = Ipv4Addr::new(192, 0, 2, 2);
+        new.ipv4_addr = Some(Ipv4Addr::new(192, 0, 2, 2));
         assert_eq!(
             params_diff(&old, &new),
             ParamsDiff {
@@ -371,8 +501,6 @@ mod tests {
 
     #[test]
     fn test_params_diff_port_params_changed_with_same_ce_ipv6() {
-        // CE IPv6 の IID に psid_offset は含まれないため、psid_offset 変化時は
-        // ce_ipv6_addr が同じでも ports_changed が立つこと
         let ce = "2001:db8::1".parse::<Ipv6Addr>().unwrap();
         let br = "2001:db8::2".parse::<Ipv6Addr>().unwrap();
         let old = make_params(ce, br);

@@ -25,7 +25,7 @@ fn main() {
         .unwrap_or_else(|| "ip6tnl0".to_string());
 
     let params = MapeParams {
-        ipv4_addr: Ipv4Addr::new(192, 0, 2, 1),
+        ipv4_addr: Some(Ipv4Addr::new(192, 0, 2, 1)),
         ce_ipv6_addr: Ipv6Addr::UNSPECIFIED,
         br_ipv6_addr: Ipv6Addr::UNSPECIFIED,
         psid_offset: psid_offset as u8,

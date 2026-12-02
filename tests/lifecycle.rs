@@ -6,10 +6,11 @@
 
 mod common;
 
+use std::collections::BTreeMap;
 use std::net::{Ipv4Addr, Ipv6Addr};
 
-use mapeced::config::{Config, PrefixSource};
-use mapeced::daemon::lifecycle::{apply, cleanup, startup_cleanup, update};
+use mapeced::config::{Config, FixedIpConfig, MapeConfig, PrefixSource};
+use mapeced::daemon::lifecycle::{DesiredTunnel, cleanup, reconcile, startup_cleanup};
 use mapeced::daemon::state::DaemonState;
 use mapeced::map::rule::{MapRule, MapeParams, PortParams};
 use mapeced::map::static_rules::CeCalcMethod;
@@ -21,29 +22,47 @@ use common::{
 // ── テスト定数 ────────────────────────────────────────────────────────────────
 
 const TNL_NAME: &str = "mapeced-lc";
+const FIXIP_NAME: &str = "mapeced-fx";
 const WAN_NAME: &str = "lo";
 const LO_IFINDEX: u32 = 1;
 
 // ── ヘルパー ──────────────────────────────────────────────────────────────────
 
-/// テスト用 Config を作成する。
 fn test_config() -> Config {
     Config {
         upstream_interface: WAN_NAME.to_string(),
-        tunnel_interface: TNL_NAME.to_string(),
-        tunnel_mtu: None,
-        map_rules_cache_file: None,
-        static_rule: false,
-        ce_calc: CeCalcMethod::Rfc7597,
-        p_exclude_max: 1023,
         prefix_source: PrefixSource::Auto,
         prefix_filter: None,
-        fixed_ip: None,
+        mape: Some(MapeConfig {
+            tunnel_interface: TNL_NAME.to_string(),
+            tunnel_mtu: None,
+            map_rules_cache_file: None,
+            static_rule: false,
+            ce_calc: CeCalcMethod::Rfc7597,
+            p_exclude_max: 1023,
+        }),
+        fixed_ip: vec![],
     }
 }
 
-/// RFC 7597 形式の MapeParams を生成する（PSID=5, FMR なし）。
-fn rfc_params() -> mapeced::map::rule::MapeParams {
+fn empty_state() -> DaemonState {
+    DaemonState {
+        applied: BTreeMap::new(),
+        pending_map_rules: vec![],
+        wan_ifindex: LO_IFINDEX,
+        nft_out_of_sync: false,
+    }
+}
+
+fn desired(iface: &str, params: MapeParams) -> DesiredTunnel {
+    DesiredTunnel {
+        tunnel_interface: iface.to_string(),
+        tunnel_mtu: None,
+        params,
+    }
+}
+
+fn rfc_params() -> MapeParams {
     MapRule {
         ipv4_prefix: Ipv4Addr::new(106, 72, 0, 0),
         prefix4_len: 15,
@@ -62,8 +81,7 @@ fn rfc_params() -> mapeced::map::rule::MapeParams {
     .expect("rfc_params: try_compute failed")
 }
 
-/// v6plus 形式の MapeParams を生成する（PSID=5, FMR なし）。
-fn v6plus_params() -> mapeced::map::rule::MapeParams {
+fn v6plus_params() -> MapeParams {
     MapRule {
         ipv4_prefix: Ipv4Addr::new(106, 72, 0, 0),
         prefix4_len: 15,
@@ -82,225 +100,134 @@ fn v6plus_params() -> mapeced::map::rule::MapeParams {
     .expect("v6plus_params: try_compute failed")
 }
 
-/// FMR あり の MapeParams を生成する（PSID=5, is_fmr=true）。
-fn fmr_params() -> mapeced::map::rule::MapeParams {
-    MapRule {
-        ipv4_prefix: Ipv4Addr::new(106, 72, 0, 0),
-        prefix4_len: 15,
-        ipv6_prefix: "2404:9200:225::".parse::<Ipv6Addr>().unwrap(),
-        prefix6_len: 48,
-        ea_len: 16,
-        port_params: PortParams {
-            psid_offset: 4,
-            psid_len: 8,
-            psid: Some(5),
-        },
-        br_addr: "2404:9200:225:100::64".parse::<Ipv6Addr>().unwrap(),
-        is_fmr: true,
-    }
-    .try_compute("2404:9200:225:100::".parse().unwrap(), 64, 1023, false)
-    .expect("fmr_params: try_compute failed")
+fn fixed_ip_params() -> MapeParams {
+    MapeParams::fixed_ip(
+        "2404:9200:225:100::".parse().unwrap(),
+        56,
+        Some(Ipv4Addr::new(203, 0, 113, 10)),
+        "2404:9200:225:100::65".parse().unwrap(),
+        0x0012_3456_789a_bc00,
+    )
+    .expect("fixed_ip params")
 }
 
-// ── 検証ヘルパー ──────────────────────────────────────────────────────────────
-
-/// apply() / update() 後のシステム全体の整合性を検証する。
-async fn assert_fully_applied(
+async fn assert_tunnel_applied(
     handle: &rtnetlink::Handle,
-    params: &mapeced::map::rule::MapeParams,
+    iface: &str,
+    params: &MapeParams,
     tunnel_ifindex: u32,
 ) {
-    // トンネルインターフェースが存在し、UP になっている
-    assert!(
-        link_exists(handle, TNL_NAME).await,
-        "tunnel interface should exist"
-    );
-    assert!(
-        link_is_up(handle, TNL_NAME).await,
-        "tunnel interface should be UP after apply"
-    );
-    // CE IPv6 が WAN (lo) に付与されている
+    assert!(link_exists(handle, iface).await, "{iface} should exist");
+    assert!(link_is_up(handle, iface).await, "{iface} should be UP");
     assert!(
         ipv6_addr_exists(handle, LO_IFINDEX, params.ce_ipv6_addr).await,
-        "CE IPv6 should be on WAN interface"
+        "CE IPv6 for {iface} should be on WAN"
     );
-    // CE IPv4 がトンネルに付与されている
-    assert!(
-        ipv4_addr_exists(handle, tunnel_ifindex, params.ipv4_addr).await,
-        "CE IPv4 should be on tunnel interface"
-    );
-    // 経路管理は systemd-networkd の責務のため、mapeced はデフォルトルートを追加しない
+    if let Some(ipv4_addr) = params.ipv4_addr {
+        assert!(
+            ipv4_addr_exists(handle, tunnel_ifindex, ipv4_addr).await,
+            "CE IPv4 for {iface} should be on tunnel"
+        );
+    }
     assert!(
         !default_route_exists(handle, tunnel_ifindex).await,
-        "mapeced must not add default route (delegated to systemd-networkd)"
+        "mapeced must not add default route for {iface}"
     );
 }
 
-/// cleanup() 後のシステム全体の整合性を検証する。
-async fn assert_fully_cleaned(handle: &rtnetlink::Handle, params: &mapeced::map::rule::MapeParams) {
+async fn assert_tunnel_cleaned(handle: &rtnetlink::Handle, iface: &str, params: &MapeParams) {
     assert!(
-        !link_exists(handle, TNL_NAME).await,
-        "tunnel interface should not exist after cleanup"
+        !link_exists(handle, iface).await,
+        "{iface} should be removed"
     );
     assert!(
         !ipv6_addr_exists(handle, LO_IFINDEX, params.ce_ipv6_addr).await,
-        "CE IPv6 should be removed after cleanup"
+        "CE IPv6 for {iface} should be removed"
     );
 }
 
 // ── テストケース ────────────────────────────────────────────────────────────
 
-/// lc_01: apply() — RFC 7597 形式の初回適用でシステム全体が設定される。
 #[tokio::test(flavor = "current_thread")]
-async fn lc_01_apply_rfc7597() {
+async fn lc_01_reconcile_rfc7597() {
     require_cap_net_admin!();
     let _ns = TestNetns::new().expect("TestNetns::new failed");
     let (handle, conn) = _ns.rtnetlink_handle().expect("rtnetlink_handle failed");
     tokio::spawn(conn);
 
-    let config = test_config();
     let params = rfc_params();
+    let mut state = empty_state();
 
-    let mut state = DaemonState {
-        applied: None,
-        pending_map_rules: vec![],
-        wan_ifindex: LO_IFINDEX,
-    };
-
-    apply(&mut state, params.clone(), &config, &handle)
+    reconcile(&mut state, vec![desired(TNL_NAME, params.clone())], &handle)
         .await
-        .expect("apply failed");
+        .expect("reconcile failed");
 
-    let tunnel_ifindex = state
-        .applied
-        .as_ref()
-        .expect("applied state should be set")
-        .tunnel_ifindex;
-    assert_fully_applied(&handle, &params, tunnel_ifindex).await;
+    let idx = state.applied[TNL_NAME].tunnel_ifindex;
+    assert_tunnel_applied(&handle, TNL_NAME, &params, idx).await;
 }
 
-/// lc_02: apply() — v6plus CE 計算で CE IPv6 が正しく設定される。
 #[tokio::test(flavor = "current_thread")]
-async fn lc_02_apply_v6plus_ce_addr() {
+async fn lc_02_reconcile_v6plus_ce_addr() {
     require_cap_net_admin!();
     let _ns = TestNetns::new().expect("TestNetns::new failed");
     let (handle, conn) = _ns.rtnetlink_handle().expect("rtnetlink_handle failed");
     tokio::spawn(conn);
 
-    let config = test_config();
     let params = v6plus_params();
-    let expected_ce_ipv6 = params.ce_ipv6_addr;
+    let mut state = empty_state();
 
-    let mut state = DaemonState {
-        applied: None,
-        pending_map_rules: vec![],
-        wan_ifindex: LO_IFINDEX,
-    };
-
-    apply(&mut state, params.clone(), &config, &handle)
+    reconcile(&mut state, vec![desired(TNL_NAME, params.clone())], &handle)
         .await
-        .expect("apply (v6plus) failed");
+        .expect("reconcile failed");
 
-    assert!(
-        ipv6_addr_exists(&handle, LO_IFINDEX, expected_ce_ipv6).await,
-        "v6plus CE IPv6 should be on WAN interface"
-    );
-    // RFC モードとは異なる CE IPv6 アドレスが設定されていることを確認
-    let rfc_ce = rfc_params().ce_ipv6_addr;
-    assert_ne!(
-        expected_ce_ipv6, rfc_ce,
-        "v6plus and RFC CE IPv6 should differ"
-    );
+    assert!(ipv6_addr_exists(&handle, LO_IFINDEX, params.ce_ipv6_addr).await);
+    assert_ne!(params.ce_ipv6_addr, rfc_params().ce_ipv6_addr);
 }
 
-/// lc_03: apply() — FMR あり の場合に FMR ルートが追加される。
 #[tokio::test(flavor = "current_thread")]
-async fn lc_03_apply_with_fmr() {
+async fn lc_03_reconcile_br_change_in_place() {
     require_cap_net_admin!();
     let _ns = TestNetns::new().expect("TestNetns::new failed");
     let (handle, conn) = _ns.rtnetlink_handle().expect("rtnetlink_handle failed");
     tokio::spawn(conn);
 
-    let config = test_config();
-    let params = fmr_params();
-
-    let mut state = DaemonState {
-        applied: None,
-        pending_map_rules: vec![],
-        wan_ifindex: LO_IFINDEX,
-    };
-
-    apply(&mut state, params.clone(), &config, &handle)
-        .await
-        .expect("apply with FMR failed");
-
-    let tnl_idx = state
-        .applied
-        .as_ref()
-        .expect("applied state should be set")
-        .tunnel_ifindex;
-    assert_fully_applied(&handle, &params, tnl_idx).await;
-}
-
-/// lc_04: update() — BR アドレス変更でトンネルのリモートエンドポイントが更新される。
-#[tokio::test(flavor = "current_thread")]
-async fn lc_04_update_br_change() {
-    require_cap_net_admin!();
-    let _ns = TestNetns::new().expect("TestNetns::new failed");
-    let (handle, conn) = _ns.rtnetlink_handle().expect("rtnetlink_handle failed");
-    tokio::spawn(conn);
-
-    let config = test_config();
     let params1 = rfc_params();
+    let mut state = empty_state();
 
-    let mut state = DaemonState {
-        applied: None,
-        pending_map_rules: vec![],
-        wan_ifindex: LO_IFINDEX,
-    };
+    reconcile(
+        &mut state,
+        vec![desired(TNL_NAME, params1.clone())],
+        &handle,
+    )
+    .await
+    .expect("apply failed");
+    let idx_before = state.applied[TNL_NAME].tunnel_ifindex;
 
-    apply(&mut state, params1.clone(), &config, &handle)
-        .await
-        .expect("apply failed");
-
-    // BR アドレスのみ変更した新パラメータ
     let mut params2 = params1;
     params2.br_ipv6_addr = "2404:9200:225:100::65".parse().unwrap();
-
-    update(&mut state, params2, &config, &handle)
+    reconcile(&mut state, vec![desired(TNL_NAME, params2)], &handle)
         .await
-        .expect("update (BR change) failed");
+        .expect("update BR failed");
 
-    // トンネルが依然として存在する（BrChanged: update_tunnel_remote を使用）
-    assert!(
-        link_exists(&handle, TNL_NAME).await,
-        "tunnel should still exist after BR update"
-    );
+    assert_eq!(state.applied[TNL_NAME].tunnel_ifindex, idx_before);
+    assert!(link_exists(&handle, TNL_NAME).await);
 }
 
-/// lc_05: update() — IA_PD プレフィックス変更（CE IPv6 変化）で全設定が再設定される。
 #[tokio::test(flavor = "current_thread")]
-async fn lc_05_update_ce_ipv6_change() {
+async fn lc_04_reconcile_ce_ipv6_change_recreates() {
     require_cap_net_admin!();
     let _ns = TestNetns::new().expect("TestNetns::new failed");
     let (handle, conn) = _ns.rtnetlink_handle().expect("rtnetlink_handle failed");
     tokio::spawn(conn);
 
-    let config = test_config();
-    let params1 = rfc_params(); // PSID=5
+    let params1 = rfc_params();
     let old_ce_ipv6 = params1.ce_ipv6_addr;
+    let mut state = empty_state();
 
-    let mut state = DaemonState {
-        applied: None,
-        pending_map_rules: vec![],
-        wan_ifindex: LO_IFINDEX,
-    };
-
-    apply(&mut state, params1, &config, &handle)
+    reconcile(&mut state, vec![desired(TNL_NAME, params1)], &handle)
         .await
         .expect("apply failed");
 
-    // CE IPv6 が変わるパラメータ（PSID=10 → CE IPv6 変化）
     let params2 = MapRule {
         ipv4_prefix: Ipv4Addr::new(106, 72, 0, 0),
         prefix4_len: 15,
@@ -316,39 +243,44 @@ async fn lc_05_update_ce_ipv6_change() {
         is_fmr: false,
     }
     .try_compute("2404:9200:225:100::".parse().unwrap(), 64, 1023, false)
-    .expect("params2: try_compute failed");
+    .expect("params2 failed");
 
-    let new_ce_ipv6 = params2.ce_ipv6_addr;
-    assert_ne!(
-        old_ce_ipv6, new_ce_ipv6,
-        "CE IPv6 should differ between params"
-    );
+    reconcile(
+        &mut state,
+        vec![desired(TNL_NAME, params2.clone())],
+        &handle,
+    )
+    .await
+    .expect("update CE IPv6 failed");
 
-    update(&mut state, params2.clone(), &config, &handle)
-        .await
-        .expect("update (CE IPv6 change) failed");
-
-    let new_tnl_idx = state
-        .applied
-        .as_ref()
-        .expect("applied state should be set")
-        .tunnel_ifindex;
-    // 新しい CE IPv6 が WAN に付与されている
-    assert!(
-        ipv6_addr_exists(&handle, LO_IFINDEX, new_ce_ipv6).await,
-        "new CE IPv6 should be on WAN after update"
-    );
-    // 古い CE IPv6 が削除されている
-    assert!(
-        !ipv6_addr_exists(&handle, LO_IFINDEX, old_ce_ipv6).await,
-        "old CE IPv6 should be removed after update"
-    );
-    assert_fully_applied(&handle, &params2, new_tnl_idx).await;
+    assert!(!ipv6_addr_exists(&handle, LO_IFINDEX, old_ce_ipv6).await);
+    let new_idx = state.applied[TNL_NAME].tunnel_ifindex;
+    assert_tunnel_applied(&handle, TNL_NAME, &params2, new_idx).await;
 }
 
-/// lc_08: update() — パラメータ変化なし → Netlink/nft 呼び出しがスキップされる。
 #[tokio::test(flavor = "current_thread")]
-async fn lc_08_update_no_change_is_noop() {
+async fn lc_05_reconcile_no_change_is_noop() {
+    require_cap_net_admin!();
+    let _ns = TestNetns::new().expect("TestNetns::new failed");
+    let (handle, conn) = _ns.rtnetlink_handle().expect("rtnetlink_handle failed");
+    tokio::spawn(conn);
+
+    let params = rfc_params();
+    let mut state = empty_state();
+
+    reconcile(&mut state, vec![desired(TNL_NAME, params.clone())], &handle)
+        .await
+        .expect("apply failed");
+    let idx_before = state.applied[TNL_NAME].tunnel_ifindex;
+
+    reconcile(&mut state, vec![desired(TNL_NAME, params)], &handle)
+        .await
+        .expect("noop update failed");
+    assert_eq!(state.applied[TNL_NAME].tunnel_ifindex, idx_before);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn lc_06_cleanup_and_startup_cleanup() {
     require_cap_net_admin!();
     let _ns = TestNetns::new().expect("TestNetns::new failed");
     let (handle, conn) = _ns.rtnetlink_handle().expect("rtnetlink_handle failed");
@@ -356,233 +288,125 @@ async fn lc_08_update_no_change_is_noop() {
 
     let config = test_config();
     let params = rfc_params();
+    let mut state = empty_state();
 
-    let mut state = DaemonState {
-        applied: None,
-        pending_map_rules: vec![],
-        wan_ifindex: LO_IFINDEX,
-    };
-
-    apply(&mut state, params.clone(), &config, &handle)
-        .await
-        .expect("apply failed");
-
-    let tnl_idx_before = state.applied.as_ref().map(|a| a.tunnel_ifindex);
-
-    // 同じパラメータで update → NoChange
-    update(&mut state, params.clone(), &config, &handle)
-        .await
-        .expect("update (no change) failed");
-
-    // トンネル ifindex が変わっていない（再作成されていない）
-    assert_eq!(
-        state.applied.as_ref().map(|a| a.tunnel_ifindex),
-        tnl_idx_before,
-        "tunnel_ifindex should not change for NoChange update"
-    );
-    assert!(
-        link_exists(&handle, TNL_NAME).await,
-        "tunnel should still exist"
-    );
-}
-
-/// lc_09: cleanup() — apply 後にクリーンアップでトンネル・アドレス・ルートが全て削除される。
-#[tokio::test(flavor = "current_thread")]
-async fn lc_09_cleanup_after_apply() {
-    require_cap_net_admin!();
-    let _ns = TestNetns::new().expect("TestNetns::new failed");
-    let (handle, conn) = _ns.rtnetlink_handle().expect("rtnetlink_handle failed");
-    tokio::spawn(conn);
-
-    let config = test_config();
-    let params = rfc_params();
-
-    let mut state = DaemonState {
-        applied: None,
-        pending_map_rules: vec![],
-        wan_ifindex: LO_IFINDEX,
-    };
-
-    apply(&mut state, params.clone(), &config, &handle)
-        .await
-        .expect("apply failed");
-
-    cleanup(&mut state, &config, &handle)
-        .await
-        .expect("cleanup failed");
-
-    assert_fully_cleaned(&handle, &params).await;
-}
-
-/// lc_10: cleanup() — 未適用状態でのクリーンアップはエラーにならない（冪等）。
-#[tokio::test(flavor = "current_thread")]
-async fn lc_10_cleanup_without_apply_is_ok() {
-    require_cap_net_admin!();
-    let _ns = TestNetns::new().expect("TestNetns::new failed");
-    let (handle, conn) = _ns.rtnetlink_handle().expect("rtnetlink_handle failed");
-    tokio::spawn(conn);
-
-    let config = test_config();
-
-    let mut state = DaemonState {
-        applied: None,
-        pending_map_rules: vec![],
-        wan_ifindex: LO_IFINDEX,
-    };
-
-    // params = None のまま cleanup → エラーにならず即 Ok
-    cleanup(&mut state, &config, &handle)
+    // 未適用時の cleanup は冪等
+    cleanup(&mut state, &handle)
         .await
         .expect("cleanup without apply should succeed");
-}
 
-/// lc_11: apply() → cleanup() → apply() — 2 回目の apply が正常に動作する。
-#[tokio::test(flavor = "current_thread")]
-async fn lc_11_apply_cleanup_apply() {
-    require_cap_net_admin!();
-    let _ns = TestNetns::new().expect("TestNetns::new failed");
-    let (handle, conn) = _ns.rtnetlink_handle().expect("rtnetlink_handle failed");
-    tokio::spawn(conn);
-
-    let config = test_config();
-    let params = rfc_params();
-
-    let mut state = DaemonState {
-        applied: None,
-        pending_map_rules: vec![],
-        wan_ifindex: LO_IFINDEX,
-    };
-
-    // 1st apply
-    apply(&mut state, params.clone(), &config, &handle)
+    // apply → cleanup → apply → startup_cleanup
+    reconcile(&mut state, vec![desired(TNL_NAME, params.clone())], &handle)
         .await
-        .expect("first apply failed");
+        .expect("1st apply failed");
+    cleanup(&mut state, &handle).await.expect("cleanup failed");
+    assert_tunnel_cleaned(&handle, TNL_NAME, &params).await;
 
-    // cleanup
-    cleanup(&mut state, &config, &handle)
+    reconcile(&mut state, vec![desired(TNL_NAME, params.clone())], &handle)
         .await
-        .expect("cleanup failed");
-
-    assert_fully_cleaned(&handle, &params).await;
-
-    // 2nd apply
-    apply(&mut state, params.clone(), &config, &handle)
-        .await
-        .expect("second apply failed");
-
-    let tnl_idx = state
-        .applied
-        .as_ref()
-        .expect("applied state after 2nd apply")
-        .tunnel_ifindex;
-    assert_fully_applied(&handle, &params, tnl_idx).await;
-}
-
-/// lc_12: startup_cleanup() — apply() で設定を残した後に startup_cleanup() を呼ぶと残存設定が除去される。
-#[tokio::test(flavor = "current_thread")]
-async fn lc_12_startup_cleanup_removes_stale_config() {
-    require_cap_net_admin!();
-    let _ns = TestNetns::new().expect("TestNetns::new failed");
-    let (handle, conn) = _ns.rtnetlink_handle().expect("rtnetlink_handle failed");
-    tokio::spawn(conn);
-
-    let config = test_config();
-    let params = rfc_params();
-
-    let mut state = DaemonState {
-        applied: None,
-        pending_map_rules: vec![],
-        wan_ifindex: LO_IFINDEX,
-    };
-
-    // apply() で設定を作る（"前回起動時の残存設定" に見立てる）
-    apply(&mut state, params.clone(), &config, &handle)
-        .await
-        .expect("apply failed");
-    assert!(
-        link_exists(&handle, TNL_NAME).await,
-        "tunnel should exist after apply"
-    );
-
-    // startup_cleanup() → 残存設定を除去
+        .expect("2nd apply failed");
     startup_cleanup(&config, &handle)
         .await
         .expect("startup_cleanup failed");
+    assert!(!link_exists(&handle, TNL_NAME).await);
 
-    // トンネルインターフェースが削除されている
-    assert!(
-        !link_exists(&handle, TNL_NAME).await,
-        "tunnel should be removed by startup_cleanup"
-    );
-
-    // nft テーブルが削除されている
     let nft_result = std::process::Command::new("nft")
         .args(["list", "table", "ip", "mapeced"])
         .output()
         .expect("nft command failed");
-    assert!(
-        !nft_result.status.success(),
-        "nft table should be removed by startup_cleanup"
-    );
+    assert!(!nft_result.status.success());
 }
 
-/// lc_13: apply() / cleanup() — 固定 IP モードで設定・削除される。
-/// tc は設定されず、nftables の SNAT はポート範囲なしになる。
 #[tokio::test(flavor = "current_thread")]
-async fn lc_13_apply_cleanup_fixed_ip() {
+async fn lc_07_multi_tunnel_mape_and_fixed_ip() {
     require_cap_net_admin!();
     let _ns = TestNetns::new().expect("TestNetns::new failed");
     let (handle, conn) = _ns.rtnetlink_handle().expect("rtnetlink_handle failed");
     tokio::spawn(conn);
 
-    let config = test_config();
-    let params = MapeParams::fixed_ip(
-        "2404:9200:225:100::".parse().unwrap(),
-        56,
-        Ipv4Addr::new(203, 0, 113, 10),
-        "2404:9200:225:100::65".parse().unwrap(),
-        0x0012_3456_789a_bc00,
+    let mape = rfc_params();
+    let fixed = fixed_ip_params();
+    let mut state = empty_state();
+
+    // 1. まず fixed_ip のみ先行適用（DHCPv6 で MAP ルール未着のシナリオ）
+    reconcile(
+        &mut state,
+        vec![desired(FIXIP_NAME, fixed.clone())],
+        &handle,
     )
-    .expect("fixed_ip params");
+    .await
+    .expect("fixed_ip apply failed");
+    let fixip_idx = state.applied[FIXIP_NAME].tunnel_ifindex;
+    assert_tunnel_applied(&handle, FIXIP_NAME, &fixed, fixip_idx).await;
 
-    let mut state = DaemonState {
-        applied: None,
-        pending_map_rules: vec![],
-        wan_ifindex: LO_IFINDEX,
-    };
+    // 2. MAP-E ルール到着後に mape + fixed_ip の 2 本を同時に維持
+    reconcile(
+        &mut state,
+        vec![
+            desired(TNL_NAME, mape.clone()),
+            desired(FIXIP_NAME, fixed.clone()),
+        ],
+        &handle,
+    )
+    .await
+    .expect("dual reconcile failed");
 
-    apply(&mut state, params.clone(), &config, &handle)
-        .await
-        .expect("apply failed");
+    // fixip0 は再作成されていないこと
+    assert_eq!(state.applied[FIXIP_NAME].tunnel_ifindex, fixip_idx);
+    let mape_idx = state.applied[TNL_NAME].tunnel_ifindex;
+    assert_tunnel_applied(&handle, TNL_NAME, &mape, mape_idx).await;
+    assert_tunnel_applied(&handle, FIXIP_NAME, &fixed, fixip_idx).await;
 
-    let tunnel_ifindex = state
-        .applied
-        .as_ref()
-        .expect("applied state should be set")
-        .tunnel_ifindex;
-    assert_fully_applied(&handle, &params, tunnel_ifindex).await;
-
+    // nftables: ポート制限ありの mape のみが table ip mapeced に含まれ、fixip は含まれない
     let ruleset = std::process::Command::new("nft")
         .args(["list", "table", "ip", "mapeced"])
         .output()
         .expect("nft list failed");
     let ruleset = String::from_utf8_lossy(&ruleset.stdout);
-    assert!(
-        ruleset.contains("snat to 203.0.113.10\n"),
-        "SNAT should have no port range:\n{ruleset}"
-    );
+    assert!(ruleset.contains(&format!("oifname \"{TNL_NAME}\"")));
+    assert!(!ruleset.contains(&format!("oifname \"{FIXIP_NAME}\"")));
+    assert!(!ruleset.contains("mapeced-clamp"));
 
-    let tc_out = std::process::Command::new("tc")
+    // tc: mape には clsact あり、fixip には clsact なし
+    let tc_mape = std::process::Command::new("tc")
         .args(["qdisc", "show", "dev", TNL_NAME])
         .output()
-        .expect("tc failed");
-    assert!(
-        !String::from_utf8_lossy(&tc_out.stdout).contains("clsact"),
-        "tc clsact should not be configured in fixed IP mode"
-    );
+        .expect("tc mape failed");
+    assert!(String::from_utf8_lossy(&tc_mape.stdout).contains("clsact"));
 
-    cleanup(&mut state, &config, &handle)
+    let tc_fixip = std::process::Command::new("tc")
+        .args(["qdisc", "show", "dev", FIXIP_NAME])
+        .output()
+        .expect("tc fixip failed");
+    assert!(!String::from_utf8_lossy(&tc_fixip.stdout).contains("clsact"));
+
+    // 3. startup_cleanup で両トンネルを消去できること
+    let multi_cfg = Config {
+        upstream_interface: WAN_NAME.to_string(),
+        prefix_source: PrefixSource::Auto,
+        prefix_filter: None,
+        mape: Some(MapeConfig {
+            tunnel_interface: TNL_NAME.to_string(),
+            tunnel_mtu: None,
+            map_rules_cache_file: None,
+            static_rule: false,
+            ce_calc: CeCalcMethod::Rfc7597,
+            p_exclude_max: 1023,
+        }),
+        fixed_ip: vec![FixedIpConfig {
+            tunnel_interface: FIXIP_NAME.to_string(),
+            tunnel_mtu: None,
+            ipv4_addr: fixed.ipv4_addr,
+            br_addr: fixed.br_ipv6_addr,
+            interface_id: "::12:3456:789a:bc00".parse().unwrap(),
+        }],
+    };
+    cleanup(&mut state, &handle).await.expect("cleanup failed");
+    assert_tunnel_cleaned(&handle, TNL_NAME, &mape).await;
+    assert_tunnel_cleaned(&handle, FIXIP_NAME, &fixed).await;
+
+    // 念のため startup_cleanup も成功すること
+    startup_cleanup(&multi_cfg, &handle)
         .await
-        .expect("cleanup failed");
-    assert_fully_cleaned(&handle, &params).await;
+        .expect("startup_cleanup failed");
 }
