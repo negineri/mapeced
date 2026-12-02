@@ -9,7 +9,7 @@ use tracing::{debug, warn};
 use crate::error::MapEError;
 use crate::map::rule::MapRule;
 
-use super::parser::parse_mape_option;
+use super::parser::{parse_aftr_name_option, parse_mape_option};
 
 const DHCPV6_CLIENT_PORT: u16 = 546;
 const DHCPV6_SERVER_PORT: u16 = 547;
@@ -217,6 +217,23 @@ fn recv_error_backoff(consecutive_errors: u32) -> Duration {
 
 /// Capture DHCPv6 packets on the given interface and send parsed MAP rules via `tx`.
 pub async fn run_capture(ifname: &str, tx: mpsc::Sender<Vec<MapRule>>) -> Result<(), MapEError> {
+    run_capture_loop(ifname, tx, parse_mape_option).await
+}
+
+/// Capture DHCPv6 packets on the given interface and send parsed AFTR FQDN
+/// (`OPTION_AFTR_NAME`, RFC 6334) via `tx`.
+pub async fn run_aftr_capture(ifname: &str, tx: mpsc::Sender<String>) -> Result<(), MapEError> {
+    run_capture_loop(ifname, tx, parse_aftr_name_option).await
+}
+
+async fn run_capture_loop<T, F>(
+    ifname: &str,
+    tx: mpsc::Sender<T>,
+    parse: F,
+) -> Result<(), MapEError>
+where
+    F: Fn(&[u8]) -> Result<Option<T>, MapEError>,
+{
     let ifindex = crate::netlink::ifindex(ifname)?;
 
     let owned_fd = create_packet_socket(ifindex)?;
@@ -253,9 +270,9 @@ pub async fn run_capture(ifname: &str, tx: mpsc::Sender<Vec<MapRule>>) -> Result
                 consecutive_errors = 0;
                 debug!("received {} bytes on DHCPv6 socket", n);
                 if let Some(dhcpv6_payload) = extract_dhcpv6_payload(&buf[..n]) {
-                    match parse_mape_option(dhcpv6_payload) {
-                        Ok(Some(rules)) => {
-                            if tx.send(rules).await.is_err() {
+                    match parse(dhcpv6_payload) {
+                        Ok(Some(value)) => {
+                            if tx.send(value).await.is_err() {
                                 // Receiver dropped, exit gracefully
                                 break;
                             }

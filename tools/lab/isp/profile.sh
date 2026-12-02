@@ -1,14 +1,14 @@
 #!/bin/bash
 # 疑似 ISP のプロファイルを適用する
 #
-#   profile.sh <v6plus|ocn|ra|ra-multi>
+#   profile.sh <v6plus|ocn|ra|ra-multi|dslite>
 #
 # entrypoint.sh が起動時に、lab.sh mode が CE のモード切り替え時に呼ぶ。
 # 前のプロファイルの BR・経路・検査ルールを消してから作り直し、radvd と Kea の設定を差し替える。
 # 値はすべて lab.env（コンテナの環境変数）から取る。
 set -euo pipefail
 
-profile=${1:?profile required (v6plus | ocn | ra | ra-multi)}
+profile=${1:?profile required (v6plus | ocn | ra | ra-multi | dslite)}
 
 log() { echo "[isp] $*"; }
 
@@ -69,16 +69,17 @@ EOF
 
 teardown() {
     local t a p
-    for t in br-mape br-fixed br-ocn; do
+    for t in br-mape br-fixed br-ocn br-dslite; do
         ip link del "$t" 2>/dev/null || true
     done
-    for a in "$BR_MAPE" "$BR_FIXED" "$BR_OCN"; do
+    for a in "$BR_MAPE" "$BR_FIXED" "$BR_OCN" "$DSLITE_AFTR_IPV6"; do
         ip -6 addr del "${a}/128" dev lo 2>/dev/null || true
     done
     for p in \
         "${PD_PREFIX}/${PD_LEN}" \
         "${OCN_PD_PREFIX}/${OCN_PD_LEN}" \
-        "${RA_PREFIX}/${RA_LEN}"; do
+        "${RA_PREFIX}/${RA_LEN}" \
+        "${DSLITE_WAN_PREFIX}/${DSLITE_WAN_LEN}"; do
         ip -6 route del "$p" dev wan0 2>/dev/null || true
     done
     nft delete table inet br 2>/dev/null || true
@@ -146,8 +147,31 @@ $(ra_prefix_block "$RA_ULA_PREFIX" 64)"
         KEA_SUBNET6=""
         desc="RA multi (${RA_NGN_PREFIX}/64 + ${RA_PREFIX}/${RA_LEN} + ULA)"
         ;;
+    dslite)
+        # DS-Lite 疑似 AFTR: DHCPv6 IA_NA で固定 WAN IPv6 と OPTION_AFTR_NAME（RFC 6334）を配布
+        # （実 ISP と同様、OPTION_AFTR_NAME はクライアントが ORO で要求した場合のみ返す）
+        add_pd_route "$DSLITE_WAN_PREFIX" "$DSLITE_WAN_LEN"
+        add_br br-dslite "$DSLITE_AFTR_IPV6" "$DSLITE_CE_IPV6" "$DSLITE_B4_IPV4"
+        envsubst < /etc/lab/br-dslite.nft.in | nft -f -
+        RADVD_MANAGED=on
+        RADVD_OTHER=on
+        RADVD_PREFIXES=""
+        KEA_SUBNET6="
+      {
+        \"id\": 1,
+        \"subnet\": \"${DSLITE_WAN_PREFIX}/${DSLITE_WAN_LEN}\",
+        \"interface\": \"wan0\",
+        \"pools\": [
+          { \"pool\": \"${DSLITE_CE_IPV6}-${DSLITE_CE_IPV6}\" }
+        ],
+        \"option-data\": [
+          { \"name\": \"aftr-name\", \"data\": \"${DSLITE_AFTR_FQDN}\" }
+        ]
+      }"
+        desc="DS-Lite (WAN ${DSLITE_CE_IPV6}, AFTR ${DSLITE_AFTR_FQDN} -> ${DSLITE_AFTR_IPV6})"
+        ;;
     *)
-        echo "unknown profile: $profile (v6plus | ocn | ra | ra-multi)" >&2
+        echo "unknown profile: $profile (v6plus | ocn | ra | ra-multi | dslite)" >&2
         exit 1
         ;;
 esac

@@ -33,6 +33,7 @@ fn main() {
         psid: psid as u16,
         port_start: (1u16 << 15) + (a_min as u16) * 16,
         port_end: (1u16 << 15) + (a_min as u16) * 16 + 240 - 1,
+        manage_wan_ipv6: true,
     };
 
     let ruleset = generate_ruleset(&params, &iface);

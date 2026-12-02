@@ -1,0 +1,8 @@
+# lab-mode: dslite
+# 値は lab.env の DSLITE_* と一致させる
+upstream_interface = "eth0"
+
+[dslite]
+tunnel_interface = "mape0"
+tunnel_mtu       = 1460
+aftr             = "aftr.lab.example"

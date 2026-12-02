@@ -140,6 +140,7 @@ impl MapRule {
             psid,
             port_start,
             port_end,
+            manage_wan_ipv6: true,
         })
     }
 }
@@ -176,6 +177,9 @@ pub struct MapeParams {
     pub port_start: u16,
     /// nftables SNAT 用連続レンジ終了（ポート集合 C の末尾）
     pub port_end: u16,
+    /// `true`: mapeced が `ce_ipv6_addr/128` を WAN インターフェースへ付与・削除する（MAP-E / 固定 IP）。
+    /// `false`: WAN 既存の IPv6 アドレスをそのままトンネル `local` に使い、付与・削除しない（DS-Lite）。
+    pub manage_wan_ipv6: bool,
 }
 
 impl MapeParams {
@@ -204,10 +208,36 @@ impl MapeParams {
             psid: 0,
             port_start: 0,
             port_end: u16::MAX,
+            manage_wan_ipv6: true,
         })
     }
 
-    /// ポート制限がない（固定 IP）パラメータかどうか
+    /// DS-Lite（RFC 6333）用のパラメータを構成する。
+    ///
+    /// トンネルの `local` には WAN 側の既存 IPv6 アドレス（`wan_ipv6_addr`）、
+    /// `remote` には解決済み AFTR の IPv6 アドレス（`aftr_ipv6_addr`）を使用する。
+    /// トンネルには B4 アドレス（既定 `192.0.0.2`）を付与し、NAPT は AFTR 側で行うため
+    /// ポート制限および `tc` 変換は行わない。また `manage_wan_ipv6 = false` とし、
+    /// WAN 側の IPv6 アドレスの付与・削除は行わない。
+    pub fn dslite(
+        wan_ipv6_addr: Ipv6Addr,
+        aftr_ipv6_addr: Ipv6Addr,
+        b4_ipv4_addr: Ipv4Addr,
+    ) -> Self {
+        MapeParams {
+            ipv4_addr: Some(b4_ipv4_addr),
+            ce_ipv6_addr: wan_ipv6_addr,
+            br_ipv6_addr: aftr_ipv6_addr,
+            psid_offset: 0,
+            psid_len: 0,
+            psid: 0,
+            port_start: 0,
+            port_end: u16::MAX,
+            manage_wan_ipv6: false,
+        }
+    }
+
+    /// ポート制限がない（固定 IP・DS-Lite）パラメータかどうか
     pub fn is_unrestricted(&self) -> bool {
         self.psid_len == 0
     }
@@ -241,6 +271,23 @@ mod tests {
         );
         assert_eq!(p.psid_offset, 0);
         assert!(p.is_unrestricted());
+        assert!(p.manage_wan_ipv6);
+        assert_eq!((p.port_start, p.port_end), (0, u16::MAX));
+    }
+
+    #[test]
+    fn test_dslite_params() {
+        let wan: Ipv6Addr = "2404:8e00:1234:5600::100".parse().unwrap();
+        let aftr: Ipv6Addr = "2404:8e00::feed:100".parse().unwrap();
+        let b4 = Ipv4Addr::new(192, 0, 0, 2);
+        let p = MapeParams::dslite(wan, aftr, b4);
+
+        assert_eq!(p.ce_ipv6_addr, wan);
+        assert_eq!(p.br_ipv6_addr, aftr);
+        assert_eq!(p.ipv4_addr, Some(b4));
+        assert_eq!(p.psid_offset, 0);
+        assert!(p.is_unrestricted());
+        assert!(!p.manage_wan_ipv6);
         assert_eq!((p.port_start, p.port_end), (0, u16::MAX));
 
         // アンナンバード（/29〜/26 向け）

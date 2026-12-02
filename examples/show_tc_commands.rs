@@ -33,6 +33,7 @@ fn main() {
         psid: psid as u16,
         port_start: (1u16 << 15) + (a_min as u16) * 16,
         port_end: 0xffff,
+        manage_wan_ipv6: true,
     };
 
     let cmds = generate_tc_commands(&params, &iface);

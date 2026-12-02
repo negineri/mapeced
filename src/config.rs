@@ -13,6 +13,22 @@ fn default_p_exclude_max() -> u16 {
     1023
 }
 
+/// RFC 6333 Section 5.7 で規定された B4 のデフォルト IPv4 アドレス（192.0.0.2）
+pub const DEFAULT_B4_IPV4_ADDR: Ipv4Addr = Ipv4Addr::new(192, 0, 0, 2);
+
+fn default_b4_ipv4_addr() -> Ipv4Addr {
+    DEFAULT_B4_IPV4_ADDR
+}
+
+/// AFTR FQDN のデフォルト再解決間隔（秒）
+pub const DEFAULT_AFTR_RESOLVE_INTERVAL_SECS: u64 = 300;
+const MIN_AFTR_RESOLVE_INTERVAL_SECS: u64 = 10;
+const MAX_AFTR_RESOLVE_INTERVAL_SECS: u64 = 86_400;
+
+fn default_aftr_resolve_interval_secs() -> u64 {
+    DEFAULT_AFTR_RESOLVE_INTERVAL_SECS
+}
+
 /// WAN インターフェースから IPv6 プレフィックスを取得する方式。
 #[derive(Debug, Default, Deserialize, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -226,6 +242,169 @@ impl FixedIpConfig {
     }
 }
 
+/// DS-Lite の AFTR（Address Family Transition Router）指定。
+///
+/// IPv6 アドレスの直接指定、または AAAA レコードで名前解決する FQDN のいずれかを保持する。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AftrEndpoint {
+    /// IPv6 アドレスを直接指定
+    Ipv6(Ipv6Addr),
+    /// FQDN を指定（末尾ドット除去・小文字正規化済み）
+    Fqdn(String),
+}
+
+impl AftrEndpoint {
+    fn validate(&self) -> Result<(), MapEError> {
+        match self {
+            Self::Ipv6(addr) => validate_aftr_ipv6(*addr, "dslite.aftr"),
+            Self::Fqdn(fqdn) => validate_fqdn(fqdn, "dslite.aftr"),
+        }
+    }
+}
+
+impl fmt::Display for AftrEndpoint {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Ipv6(addr) => write!(f, "{addr}"),
+            Self::Fqdn(fqdn) => f.write_str(fqdn),
+        }
+    }
+}
+
+impl FromStr for AftrEndpoint {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let trimmed = s.trim();
+        if trimmed.is_empty() {
+            return Err("dslite.aftr must not be empty".to_string());
+        }
+        if let Ok(v6) = trimmed.parse::<Ipv6Addr>() {
+            return Ok(Self::Ipv6(v6));
+        }
+        if trimmed.parse::<Ipv4Addr>().is_ok() {
+            return Err(format!(
+                "dslite.aftr must be an IPv6 address or FQDN, got IPv4 address '{trimmed}'"
+            ));
+        }
+        let normalized = trimmed
+            .strip_suffix('.')
+            .unwrap_or(trimmed)
+            .to_ascii_lowercase();
+        Ok(Self::Fqdn(normalized))
+    }
+}
+
+impl<'de> Deserialize<'de> for AftrEndpoint {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        raw.parse().map_err(serde::de::Error::custom)
+    }
+}
+
+/// AFTR として利用可能な IPv6 アドレスか検証する。
+pub fn is_valid_aftr_ipv6(addr: Ipv6Addr) -> bool {
+    !(addr.is_unspecified()
+        || addr.is_loopback()
+        || addr.is_multicast()
+        || addr.is_unicast_link_local()
+        || addr.to_ipv4_mapped().is_some())
+}
+
+fn validate_aftr_ipv6(addr: Ipv6Addr, field: &str) -> Result<(), MapEError> {
+    if !is_valid_aftr_ipv6(addr) {
+        return Err(MapEError::InvalidConfig(format!(
+            "{field} must be a valid routable unicast IPv6 address, got {addr}"
+        )));
+    }
+    Ok(())
+}
+
+/// DNS FQDN の構文を検証する（RFC 1035 / RFC 1123 準拠）。
+pub fn validate_fqdn(fqdn: &str, field: &str) -> Result<(), MapEError> {
+    if fqdn.is_empty() || fqdn.len() > 253 {
+        return Err(MapEError::InvalidConfig(format!(
+            "{field} must be between 1 and 253 characters, got '{fqdn}'"
+        )));
+    }
+    if fqdn.parse::<Ipv4Addr>().is_ok() {
+        return Err(MapEError::InvalidConfig(format!(
+            "{field} must be an IPv6 address or FQDN, got IPv4 address '{fqdn}'"
+        )));
+    }
+    for label in fqdn.split('.') {
+        if label.is_empty() || label.len() > 63 {
+            return Err(MapEError::InvalidConfig(format!(
+                "{field} has invalid DNS label length in '{fqdn}'"
+            )));
+        }
+        if label.starts_with('-') || label.ends_with('-') {
+            return Err(MapEError::InvalidConfig(format!(
+                "{field} has label starting or ending with '-' in '{fqdn}'"
+            )));
+        }
+        if !label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+            return Err(MapEError::InvalidConfig(format!(
+                "{field} contains invalid DNS characters in '{fqdn}'"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// DS-Lite（RFC 6333 / RFC 6334）のトンネル設定（`[dslite]` セクション）。
+#[derive(Debug, Deserialize, Clone, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct DsLiteConfig {
+    /// DS-Lite トンネルインターフェース名（例: `"dslite0"`）
+    pub tunnel_interface: String,
+    /// トンネル MTU（バイト、1280〜65535）
+    #[serde(default)]
+    pub tunnel_mtu: Option<u32>,
+    /// AFTR の FQDN または IPv6 アドレス。
+    /// 省略した場合は DHCPv6 の `OPTION_AFTR_NAME`（RFC 6334）から取得する。
+    #[serde(default)]
+    pub aftr: Option<AftrEndpoint>,
+    /// B4 トンネルインターフェースに付与する IPv4 アドレス（デフォルト: `192.0.0.2`、RFC 6333）。
+    #[serde(default = "default_b4_ipv4_addr")]
+    pub b4_ipv4_addr: Ipv4Addr,
+    /// AFTR FQDN を定期再解決する間隔（秒、デフォルト: 300、範囲: 10〜86400）。
+    #[serde(default = "default_aftr_resolve_interval_secs")]
+    pub aftr_resolve_interval_secs: u64,
+}
+
+impl DsLiteConfig {
+    fn validate(&self) -> Result<(), MapEError> {
+        validate_interface_name(&self.tunnel_interface, "dslite.tunnel_interface")?;
+        validate_tunnel_mtu(self.tunnel_mtu, "dslite.tunnel_mtu")?;
+        if let Some(ref aftr) = self.aftr {
+            aftr.validate()?;
+        }
+        if self.b4_ipv4_addr.is_unspecified()
+            || self.b4_ipv4_addr.is_multicast()
+            || self.b4_ipv4_addr.is_broadcast()
+            || self.b4_ipv4_addr.is_loopback()
+        {
+            return Err(MapEError::InvalidConfig(format!(
+                "dslite.b4_ipv4_addr must be a valid unicast address, got {}",
+                self.b4_ipv4_addr
+            )));
+        }
+        if !(MIN_AFTR_RESOLVE_INTERVAL_SECS..=MAX_AFTR_RESOLVE_INTERVAL_SECS)
+            .contains(&self.aftr_resolve_interval_secs)
+        {
+            return Err(MapEError::InvalidConfig(format!(
+                "dslite.aftr_resolve_interval_secs must be between {MIN_AFTR_RESOLVE_INTERVAL_SECS} and {MAX_AFTR_RESOLVE_INTERVAL_SECS}, got {}",
+                self.aftr_resolve_interval_secs
+            )));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
@@ -235,15 +414,18 @@ pub struct Config {
     #[serde(default)]
     pub prefix_source: PrefixSource,
     /// 監視対象プレフィックスの絞り込み CIDR（例: `"240b:250::/31"`）。
-    /// 複数のグローバルプレフィックスが広告される環境（特に固定 IP モード）で使用する。
+    /// 複数のグローバルプレフィックスが広告される環境（特に固定 IP・DS-Lite モード）で使用する。
     #[serde(default)]
     pub prefix_filter: Option<Ipv6PrefixFilter>,
     /// MAP-E トンネルの設定（任意）
     #[serde(default)]
     pub mape: Option<MapeConfig>,
-    /// 固定 IP トンネルの設定（0 本以上。`[mape]` と併用可能）
+    /// 固定 IP トンネルの設定（0 本以上。`[mape]`・`[dslite]` と併用可能）
     #[serde(default)]
     pub fixed_ip: Vec<FixedIpConfig>,
+    /// DS-Lite トンネルの設定（任意。`[mape]`・`[[fixed_ip]]` と併用可能）
+    #[serde(default)]
+    pub dslite: Option<DsLiteConfig>,
 }
 
 fn validate_interface_name(name: &str, field: &str) -> Result<(), MapEError> {
@@ -300,6 +482,9 @@ impl Config {
         for fixed in &self.fixed_ip {
             names.push(fixed.tunnel_interface.as_str());
         }
+        if let Some(ref dslite) = self.dslite {
+            names.push(dslite.tunnel_interface.as_str());
+        }
         names
     }
 
@@ -310,9 +495,10 @@ impl Config {
             filter.validate()?;
         }
 
-        if self.mape.is_none() && self.fixed_ip.is_empty() {
+        if self.mape.is_none() && self.fixed_ip.is_empty() && self.dslite.is_none() {
             return Err(MapEError::InvalidConfig(
-                "at least one tunnel ([mape] or [[fixed_ip]]) must be configured".to_string(),
+                "at least one tunnel ([mape], [[fixed_ip]], or [dslite]) must be configured"
+                    .to_string(),
             ));
         }
 
@@ -351,6 +537,16 @@ impl Config {
             {
                 return Err(MapEError::InvalidConfig(format!(
                     "duplicate ipv4_addr '{ipv4_addr}' across [[fixed_ip]] entries"
+                )));
+            }
+        }
+
+        if let Some(ref dslite) = self.dslite {
+            dslite.validate()?;
+            if !seen_ifaces.insert(dslite.tunnel_interface.as_str()) {
+                return Err(MapEError::InvalidConfig(format!(
+                    "duplicate interface name '{}' in dslite (upstream_interface and all tunnel_interface must be unique)",
+                    dslite.tunnel_interface
                 )));
             }
         }
@@ -721,5 +917,87 @@ mod tests {
     fn test_load_config_not_found() {
         let result = load_config(Path::new("/nonexistent/path/config.toml"));
         assert!(matches!(result, Err(MapEError::ConfigNotFound { .. })));
+    }
+
+    #[test]
+    fn test_dslite_configs_and_validation() {
+        let cfg = parse(
+            r#"
+            upstream_interface = "eth0"
+
+            [dslite]
+            tunnel_interface = "dslite0"
+            aftr = "GW.Transix.JP."
+            "#,
+        )
+        .unwrap();
+        let ds = cfg.dslite.unwrap();
+        assert_eq!(ds.tunnel_interface, "dslite0");
+        assert_eq!(
+            ds.aftr,
+            Some(AftrEndpoint::Fqdn("gw.transix.jp".to_string()))
+        );
+        assert_eq!(ds.b4_ipv4_addr, DEFAULT_B4_IPV4_ADDR);
+        assert_eq!(
+            ds.aftr_resolve_interval_secs,
+            DEFAULT_AFTR_RESOLVE_INTERVAL_SECS
+        );
+
+        // DHCPv6 OPTION_AFTR_NAME（aftr 省略）+ IPv6 直接指定
+        let dhcp_cfg = parse(
+            r#"
+            upstream_interface = "eth0"
+            [dslite]
+            tunnel_interface = "dslite0"
+            "#,
+        )
+        .unwrap();
+        assert_eq!(dhcp_cfg.dslite.unwrap().aftr, None);
+
+        // 不正な AFTR・B4・間隔は拒否
+        for bad in [
+            "",
+            "192.0.2.1",
+            "::",
+            "::1",
+            "fe80::1",
+            "ff02::1",
+            "-bad.jp",
+            "a..b",
+        ] {
+            assert!(matches!(
+                parse(&format!(
+                    r#"
+                    upstream_interface = "eth0"
+                    [dslite]
+                    tunnel_interface = "dslite0"
+                    aftr = "{bad}"
+                    "#
+                )),
+                Err(MapEError::InvalidConfig(_))
+            ));
+        }
+        assert!(matches!(
+            parse(
+                r#"
+                upstream_interface = "eth0"
+                [dslite]
+                tunnel_interface = "dslite0"
+                b4_ipv4_addr = "127.0.0.1"
+                "#
+            ),
+            Err(MapEError::InvalidConfig(_))
+        ));
+        assert!(matches!(
+            parse(
+                r#"
+                upstream_interface = "eth0"
+                [dslite]
+                tunnel_interface = "dslite0"
+                aftr_resolve_interval_secs = 5
+                "#
+            ),
+            Err(MapEError::InvalidConfig(_))
+        ));
     }
 }

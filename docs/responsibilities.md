@@ -31,6 +31,7 @@ MAP Rule の取得元は設定によって次のいずれかになる。
 - **DHCPv6**（既定）: WAN インターフェースを流れる DHCPv6 の Advertise / Reply を AF_PACKET ソケットで受信し、`OPTION_S46_CONT_MAPE`（RFC 7598）を解析する。systemd-networkd は MAP-E オプションを処理しないため、mapeced が独自に受信する。DHCPv6 のメッセージは送信しない。`map_rules_cache_file` を指定すると受信したルールを保存し、再起動直後はそこから復元する
 - **静的ルール**（`static_rule = true`）: v6プラスなど DHCPv6 で配布しない ISP 向けに、埋め込みのルール（`assets/static_rules.json`）を使う
 - **固定 IP サービス**（`[fixed_ip]`）: MAP Rule を使わず、設定の固定 IPv4 アドレス・BR・インターフェース ID を使う
+- **DS-Lite**（`[dslite]`）: MAP Rule を使わず、設定または DHCPv6 `OPTION_AFTR_NAME`（RFC 6334）で取得した AFTR FQDN（または IPv6 アドレス）を名前解決し、WAN 側の既存 IPv6 アドレスと B4 アドレス（既定 `192.0.0.2`）でトンネルを張る
 
 **入力**: DHCPv6 Advertise / Reply パケット、または設定
 **出力**: MAP Rule (BMR/FMR)、Port Parameters (PSID offset, PSID length)
@@ -82,7 +83,7 @@ nftables は SNAT に非連続なポートレンジを指定できないため�
 nftables では SNAT と tc で使うパケットマークの付与のみを行う（TCP MSS クランプは静的設定で済むため利用者の `nftables` の責務）。
 詳細は [mape-port-allocation.md](mape-port-allocation.md) を参照すること。
 
-固定 IP サービスなどポート制限がないトンネルでは、SNAT（`masquerade` / `snat`）も利用者の `nftables` で静的に記述できるため、`mapeced` は `table ip mapeced` にも `tc` にもルールを生成しない（ポート制限付き MAP-E トンネルが 1 本もない場合、`table ip mapeced` 自体を作成しない）。
+固定 IP サービスや DS-Lite などポート制限がないトンネルでは、必要な SNAT（固定 IP の `masquerade` / `snat`。DS-Lite は AFTR が NAPT を行うため B4 での NAT は不要）も利用者の `nftables` で静的に記述できるため、`mapeced` は `table ip mapeced` にも `tc` にもルールを生成しない（ポート制限付き MAP-E トンネルが 1 本もない場合、`table ip mapeced` 自体を作成しない）。また DS-Lite では WAN インターフェースへの IPv6 `/128` 付与・削除も行わず、systemd-networkd が管理する WAN 側 IPv6 アドレスの変化を `DescribeLink` で監視する。
 
 **入力**: PSID offset、PSID length、PSID、`p_exclude_max`、トンネルインターフェース名、CE IPv4 アドレス
 **出力**: nftables ルールセット（`table ip mapeced`）と tc フィルタ（トンネルインターフェースの clsact qdisc）
@@ -150,7 +151,7 @@ Linux ネットワークスタック ◄─────────────�
 | DHCPv4 / DHCPv6 サーバー                   | systemd-networkd の責務                                            |
 | DNS / mDNS                                 | systemd-resolved の責務                                            |
 | WAN 側リンクの物理管理                     | systemd-networkd の責務                                            |
-| ファイアウォール・TCP MSS クランプ・通常 NAT（固定 IP / DS-Lite） | 利用者の `nftables`（`/etc/nftables.conf`）で静的に記述可能（[nftables-example.conf](../contrib/nftables-example.conf)） |
+| ファイアウォール・TCP MSS クランプ・通常 NAT（固定 IP） | 利用者の `nftables`（`/etc/nftables.conf`）で静的に記述可能（[nftables-example.conf](../contrib/nftables-example.conf)） |
 | IPv6 RA 送出・RA リレー・NDP Proxy（LAN）  | systemd-networkd / odhcpd / radvd + ndppd 等外部コンポーネントの責務 |
 
 ---
@@ -160,3 +161,5 @@ Linux ネットワークスタック ◄─────────────�
 - [RFC 7597](https://www.rfc-editor.org/rfc/rfc7597) — MAP-E アーキテクチャ
 - [RFC 7598](https://www.rfc-editor.org/rfc/rfc7598) — DHCPv6 Options for MAP-E
 - [RFC 7599](https://www.rfc-editor.org/rfc/rfc7599) — MAP-E のアドレスマッピングルール
+- [RFC 6333](https://www.rfc-editor.org/rfc/rfc6333) — Dual-Stack Lite (DS-Lite)
+- [RFC 6334](https://www.rfc-editor.org/rfc/rfc6334) — DHCPv6 Option for Dual-Stack Lite (`OPTION_AFTR_NAME`)
