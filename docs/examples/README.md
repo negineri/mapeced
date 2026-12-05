@@ -2,7 +2,7 @@
 
 WAN / LAN の 2 NIC を持つ Debian 13（trixie）マシンをホームゲートウェイ（HGW / ルーター）として構成する際の、`systemd-networkd`・`nftables`・`mapeced` の設定例をまとめています。
 
-すべての設定ファイル実体は [`configs/`](configs/) 配下に配置されており、疑似 ISP 環境（[`tools/lab`](../../tools/lab/README.md) の `./lab.sh test-examples`）で実際に Debian 13 コンテナ上での読み込み・構文検査・LAN 側からの E2E 通信（IPv4、および DHCPv6-PD のあるシナリオでは IPv6 の転送）と、ISP から通知された DNS サーバーによる LAN 側の名前解決（HGW の `systemd-resolved` 経由。IPv4 は DHCPv4 で配布するアドレス、IPv6 は RA の RDNSS で広告するリンクローカルアドレス宛て）を自動検証しています。
+すべての設定ファイル実体は [`configs/`](configs/) 配下に配置されており、疑似 ISP 環境（[`tools/lab`](../../tools/lab/README.md) の `./lab.sh test-examples`）で実際に Debian 13 コンテナ上での読み込み・構文検査・LAN 側からの E2E 通信（IPv4、および LAN に IPv6 を配るシナリオでは IPv6 の転送。DHCPv6-PD の委任プレフィックス、または `v6plus-mape-ra64` では WAN と共有する RA の `/64`）と、ISP から通知された DNS サーバーによる LAN 側の名前解決（HGW の `systemd-resolved` 経由。IPv4 は DHCPv4 で配布するアドレス、IPv6 は RA の RDNSS で広告するリンクローカルアドレス宛て）を自動検証しています。
 
 ## 前提環境
 

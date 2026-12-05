@@ -56,7 +56,7 @@ lan_lla() {
 
 write_configs() {
     prefix=$1 lla=$2
-    cat >"$RADVD_CONF.tmp" <<EOF
+    cat >"$RADVD_CONF.tmp" <<EOF || return 1
 # lan-ipv6-relay が生成（直接編集しない）: WAN（$WAN）の $prefix を LAN（$LAN）へ広告する
 interface $LAN {
     AdvSendAdvert on;
@@ -69,7 +69,7 @@ interface $LAN {
     };
 };
 EOF
-    cat >"$NDPPD_CONF.tmp" <<EOF
+    cat >"$NDPPD_CONF.tmp" <<EOF || return 1
 # lan-ipv6-relay が生成（直接編集しない）: WAN（$WAN）で LAN（$LAN）の $prefix 宛ての近隣要請に代理応答する
 proxy $WAN {
     router no
@@ -78,10 +78,11 @@ proxy $WAN {
     }
 }
 EOF
-    mv "$RADVD_CONF.tmp" "$RADVD_CONF"
-    mv "$NDPPD_CONF.tmp" "$NDPPD_CONF"
+    mv "$RADVD_CONF.tmp" "$RADVD_CONF" && mv "$NDPPD_CONF.tmp" "$NDPPD_CONF"
 }
 
+# 1 回分の同期。失敗しても 0 を返し、$STATE を更新しないことで次のイベントで再試行する
+# （ip monitor のパイプライン右辺が set -e で終了すると、監視が止まったままサービスが active に留まるため）
 sync_once() {
     prefix=$(wan_prefix || true)
     lla=$(lan_lla || true)
@@ -90,8 +91,11 @@ sync_once() {
         want="$prefix $lla"
         # LAN 向け経路（LAN の再作成や systemd-networkd による削除の後も張り直す）
         if [ -z "$(ip -6 route show "$prefix" dev "$LAN" 2>/dev/null)" ]; then
-            ip -6 route replace "$prefix" dev "$LAN" metric 256
-            log "route $prefix dev $LAN"
+            if ip -6 route replace "$prefix" dev "$LAN" metric 256; then
+                log "route $prefix dev $LAN"
+            else
+                log "failed to add route $prefix dev $LAN; retrying on the next event"
+            fi
         fi
     fi
 
@@ -110,9 +114,15 @@ sync_once() {
         return 0
     fi
 
-    write_configs "$prefix" "$lla"
-    systemctl restart radvd ndppd
-    echo "$want" >"$STATE"
+    if ! write_configs "$prefix" "$lla"; then
+        log "failed to write $RADVD_CONF / $NDPPD_CONF; retrying on the next event"
+        return 0
+    fi
+    if ! systemctl restart radvd ndppd; then
+        log "failed to restart radvd / ndppd; retrying on the next event"
+        return 0
+    fi
+    echo "$want" >"$STATE" || log "failed to write $STATE"
     log "sharing $prefix from $WAN with $LAN (RDNSS $lla)"
 }
 

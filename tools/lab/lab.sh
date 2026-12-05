@@ -770,7 +770,7 @@ cmd_test_examples() {
     local scenario
     trap 'examples_reset_ce; set_mode v6plus >/dev/null 2>&1 || true' EXIT
 
-    # 1. 全 4 シナリオの nftables.conf 構文検証
+    # 1. 全シナリオの nftables.conf 構文検証
     for scenario in v6plus-mape v6plus-mape-ra64 v6plus-fixed-ip multi-tunnel-vlan dslite; do
         ce nft -c -f "/etc/mapeced-examples/${scenario}/nftables.conf" \
             || fail "[examples] nft syntax check failed for ${scenario}/nftables.conf"
