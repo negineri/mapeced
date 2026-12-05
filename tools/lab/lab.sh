@@ -11,7 +11,9 @@
 #   ./lab.sh test-dslite     DS-Lite（静的 AFTR FQDN・DHCPv6 OPTION_AFTR_NAME）を検査する
 #   ./lab.sh test-examples   docs/examples/configs/ の Debian 13 HGW 設定例（LAN/VLAN 転送・DNS 含む）を検査する
 #   ./lab.sh test-icmp       ICMP Time Exceeded の埋め込みポートが変換されることを検査する
-#   ./lab.sh test-all        すべてのモードを検査する
+#   ./lab.sh test-group <basic|fixed|ocn|ra|dual|dslite|examples>
+#                            テストグループを 1 つ実行する（up 直後の状態から単独で実行できる）
+#   ./lab.sh test-all        すべてのテストグループを順番に実行する
 #   ./lab.sh logs [svc]      ログを表示する（ce は mapeced の journal）
 #   ./lab.sh shell <svc>     コンテナに入る
 #   ./lab.sh down            停止して削除する
@@ -856,21 +858,43 @@ cmd_test_examples() {
     log "[examples] ALL DEBIAN 13 HGW EXAMPLES PASS"
 }
 
+# テストグループ。各グループは `./lab.sh up` 直後の状態から単独で実行でき、
+# 必要なモード切り替えを自分で行う（CI では matrix でグループごとに環境を立てて並列実行する）
+TEST_GROUPS="basic fixed ocn ra dual dslite examples"
+
+cmd_test_group() {
+    local group=$1
+    case "$group" in
+        basic)
+            cmd_test_ordering
+            set_mode v6plus
+            cmd_test
+            cmd_test_icmp
+            ;;
+        fixed)
+            set_mode fixed
+            cmd_test
+            cmd_test_dhcp
+            ;;
+        ocn)
+            set_mode ocn
+            cmd_test
+            cmd_test_icmp
+            ;;
+        ra) cmd_test_ra ;;
+        dual) cmd_test_dual ;;
+        dslite) cmd_test_dslite ;;
+        examples) cmd_test_examples ;;
+        *) fail "unknown test group: $group ($TEST_GROUPS)" ;;
+    esac
+    log "GROUP ${group} PASS"
+}
+
 cmd_test_all() {
-    cmd_test_ordering
-    set_mode v6plus
-    cmd_test
-    cmd_test_icmp
-    set_mode fixed
-    cmd_test
-    cmd_test_dhcp
-    set_mode ocn
-    cmd_test
-    cmd_test_icmp
-    cmd_test_ra
-    cmd_test_dual
-    cmd_test_dslite
-    cmd_test_examples
+    local group
+    for group in $TEST_GROUPS; do
+        cmd_test_group "$group"
+    done
     set_mode v6plus
     log "ALL PASS"
 }
@@ -896,8 +920,9 @@ case "${1:-}" in
     test-examples) cmd_test_examples ;;
     test-icmp) cmd_test_icmp ;;
     test-ordering) cmd_test_ordering ;;
+    test-group) cmd_test_group "${2:?group required ($TEST_GROUPS)}" ;;
     test-all) cmd_test_all ;;
     logs) cmd_logs "${2:-}" ;;
     shell) "${COMPOSE[@]}" exec "${2:?service required}" bash ;;
-    *) sed -n '2,17p' "$0"; exit 1 ;;
+    *) sed -n '2,19p' "$0"; exit 1 ;;
 esac
