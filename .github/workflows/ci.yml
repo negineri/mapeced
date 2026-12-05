@@ -77,9 +77,15 @@ jobs:
         run: sudo chown -R "$(id -u):$(id -g)" target
 
   # 疑似 ISP 環境（tools/lab）での E2E テスト
-  lab:
+  # テストグループごとに環境を立てて並列実行する（グループは tools/lab/lab.sh の TEST_GROUPS と揃える）
+  lab-group:
+    name: lab (${{ matrix.group }})
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        group: [basic, fixed, ocn, ra, dual, dslite, examples]
     env:
       MAPECED_BIN: ${{ github.workspace }}/target/debug/mapeced
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
@@ -95,9 +101,9 @@ jobs:
       - name: Start the pseudo ISP
         working-directory: tools/lab
         run: ./lab.sh up
-      - name: Test all modes
+      - name: Test group ${{ matrix.group }}
         working-directory: tools/lab
-        run: ./lab.sh test-all
+        run: ./lab.sh test-group "${{ matrix.group }}"
       - name: Show logs
         if: failure()
         working-directory: tools/lab
@@ -109,3 +115,16 @@ jobs:
         if: always()
         working-directory: tools/lab
         run: ./lab.sh down
+
+  # matrix の lab ジョブの結果を集約する（ruleset の必須チェック「lab」はこのジョブ）
+  lab:
+    if: always()
+    needs: lab-group
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check lab results
+        env:
+          RESULT: ${{ needs.lab-group.result }}
+        run: |
+          echo "lab-group: ${RESULT}"
+          [ "${RESULT}" = success ]
