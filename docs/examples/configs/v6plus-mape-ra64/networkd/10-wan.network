@@ -1,0 +1,28 @@
+# WAN（ONU 直結・RA の /64 のみ。フレッツ 光ネクストのひかり電話なし等、DHCPv6-PD が無い回線）
+#
+# - Name=eth0 は WAN 側 NIC 名。環境に合わせて enp1s0 等へ読み替える。
+# - RA の /64 で SLAAC アドレスを作り、デフォルト経路を受け取る。mapeced はこの /64 から CE アドレスを計算する。
+# - UseOnLinkPrefix=no: WAN の /64 を eth0 のオンリンク経路にしない。同じ /64 を LAN 側（lan0）へ向けて
+#   LAN 端末と共有するため（経路・RA・NDP プロキシは lan-ipv6-relay が設定する）。
+# - DHCP=ipv6: RA の O フラグに従い、DNS サーバー等を DHCPv6（Information-Request）で受け取る。
+#   ISP から通知された DNS サーバー（DHCPv6 / RA の RDNSS）は systemd-resolved に渡される（UseDNS= の既定値）。
+# - SendHostname=no・RapidCommit=no・DUIDType=link-layer は NGN の DHCPv6 サーバー向けの一般的な設定。
+
+[Match]
+Name=eth0
+
+[Network]
+DHCP=ipv6
+IPv6AcceptRA=yes
+LinkLocalAddressing=ipv6
+
+[IPv6AcceptRA]
+UseOnLinkPrefix=no
+
+[DHCPv6]
+SendHostname=no
+RapidCommit=no
+DUIDType=link-layer
+
+[Link]
+RequiredForOnline=no

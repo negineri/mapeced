@@ -1,0 +1,23 @@
+# /etc/systemd/system/lan-ipv6-relay.service
+#
+# WAN の RA /64 を LAN と共有する補助スクリプト（/usr/local/sbin/lan-ipv6-relay）を常駐させる。
+#
+# - WAN= / LAN= は WAN 側・LAN 側の NIC 名。環境に合わせて読み替える。
+# - radvd / ndppd はこのスクリプトが設定を生成してから起動するため、単独では有効化しない
+#   （apt でのインストール後に systemctl disable radvd ndppd しておく）。
+# - 停止時は radvd / ndppd を止め、LAN 向け経路を削除する。
+
+[Unit]
+Description=Share the WAN RA /64 with the LAN (route, radvd, ndppd)
+After=systemd-networkd.service
+Wants=systemd-networkd.service
+
+[Service]
+Environment=WAN=eth0 LAN=lan0
+ExecStart=/usr/local/sbin/lan-ipv6-relay run
+ExecStopPost=/usr/local/sbin/lan-ipv6-relay stop
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

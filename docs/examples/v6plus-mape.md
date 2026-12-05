@@ -268,8 +268,8 @@ p_exclude_max    = 4095
 # LAN 向け DNS: LAN 端末からの問い合わせを systemd-resolved が受け、
 # WAN（eth0）の DHCPv6 / RA で ISP から通知された DNS サーバーへ転送する。
 #
-# - 192.168.1.1: DHCPv4 で LAN 端末へ通知している HGW のLAN 側 IPv4 アドレス。
-# - ::（IPv6 の全アドレス）: RA の RDNSS で通知している HGW のLAN 側リンクローカルアドレス（DNS=_link_local）宛ての
+# - 192.168.1.1: DHCPv4 で LAN 端末へ通知している HGW の LAN 側 IPv4 アドレス。
+# - ::（IPv6 の全アドレス）: RA の RDNSS で通知している HGW の LAN 側リンクローカルアドレス（DNS=_link_local）宛ての
 #   問い合わせを受けるため。IPv6 アドレスを固定で書く必要がない。WAN・トンネル側の 53 番は nftables の input で破棄される。
 
 [Resolve]

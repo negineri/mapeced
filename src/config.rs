@@ -1006,6 +1006,7 @@ mod tests {
         let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
         for scenario in [
             "v6plus-mape",
+            "v6plus-mape-ra64",
             "v6plus-fixed-ip",
             "multi-tunnel-vlan",
             "dslite",

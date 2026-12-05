@@ -1,0 +1,151 @@
+#!/bin/sh
+# /usr/local/sbin/lan-ipv6-relay
+#
+# WAN が RA の /64 しか受け取れない回線（DHCPv6-PD なし）で、WAN の /64 を LAN と共有する補助スクリプト。
+# systemd-networkd には RA の中継や範囲指定の NDP プロキシの機能が無いため、次の 3 つを WAN の /64 に追従して設定する。
+#
+# - LAN 向け経路: WAN の /64 を LAN（$LAN）へ向ける（WAN 側は 10-wan.network の UseOnLinkPrefix=no でオンリンクにしない）。
+# - radvd（$RADVD_CONF を生成）: LAN へ WAN の /64 を RA で広告し、RDNSS に HGW 自身の LAN 側リンクローカルアドレスを載せる
+#   （systemd-resolved が DNSStubListenerExtra=:: で受け、ISP から通知された DNS サーバーへ転送する）。
+# - ndppd（$NDPPD_CONF を生成）: ISP のルーターから LAN 端末のアドレスへの近隣要請（NS）に、WAN（$WAN）で代理応答する。
+#
+# WAN の /64 は、WAN のグローバルアドレス（ULA・tentative・deprecated を除く /64）から求める。
+# ip monitor でアドレス・経路の変化を監視し、/64 や LAN 側リンクローカルアドレスが変わったら設定を作り直して
+# radvd / ndppd を再起動する（radvd は DeprecatePrefix で古い /64 を LAN 端末に非推奨として通知してから止まる）。
+# $RADVD_CONF / $NDPPD_CONF はこのスクリプトが上書きするため、直接編集しない。
+#
+# 使い方: lan-ipv6-relay        監視を開始する（lan-ipv6-relay.service から起動）
+#         lan-ipv6-relay stop   radvd / ndppd を止め、LAN 向け経路を削除する
+set -eu
+
+WAN=${WAN:-eth0}
+LAN=${LAN:-lan0}
+RADVD_CONF=${RADVD_CONF:-/etc/radvd.conf}
+NDPPD_CONF=${NDPPD_CONF:-/etc/ndppd.conf}
+STATE=${STATE:-/run/lan-ipv6-relay.state}
+
+log() { echo "lan-ipv6-relay: $*" >&2; }
+
+# WAN のグローバル /64 アドレス（ULA を除く）から "<上位 64 bit>::/64" を出力する
+wan_prefix() {
+    ip -6 -o addr show dev "$WAN" scope global -tentative -deprecated 2>/dev/null \
+        | awk '{ for (i = 1; i <= NF; i++) if ($i == "inet6") print $(i + 1) }' \
+        | awk -F/ '$2 == 64 && tolower($1) !~ /^f[cd]/ { print tolower($1); exit }' \
+        | awk '{
+            a = $0
+            if (index(a, "::")) {
+                split(a, h, "::")
+                nl = (h[1] == "") ? 0 : split(h[1], l, ":")
+                nr = (h[2] == "") ? 0 : split(h[2], r, ":")
+                for (i = 1; i <= nl; i++) g[i] = l[i]
+                for (i = nl + 1; i <= 8 - nr; i++) g[i] = "0"
+                for (i = 1; i <= nr; i++) g[8 - nr + i] = r[i]
+            } else {
+                split(a, g, ":")
+            }
+            for (i = 1; i <= 4; i++) { sub(/^0+/, "", g[i]); if (g[i] == "") g[i] = "0" }
+            printf "%s:%s:%s:%s::/64\n", g[1], g[2], g[3], g[4]
+        }'
+}
+
+# LAN 側のリンクローカルアドレス（RDNSS に載せる）
+lan_lla() {
+    ip -6 -o addr show dev "$LAN" scope link -tentative 2>/dev/null \
+        | awk '{ for (i = 1; i <= NF; i++) if ($i == "inet6") { sub("/.*", "", $(i + 1)); print $(i + 1); exit } }'
+}
+
+write_configs() {
+    prefix=$1 lla=$2
+    cat >"$RADVD_CONF.tmp" <<EOF || return 1
+# lan-ipv6-relay が生成（直接編集しない）: WAN（$WAN）の $prefix を LAN（$LAN）へ広告する
+interface $LAN {
+    AdvSendAdvert on;
+    prefix $prefix {
+        AdvOnLink on;
+        AdvAutonomous on;
+        DeprecatePrefix on;
+    };
+    RDNSS $lla {
+    };
+};
+EOF
+    cat >"$NDPPD_CONF.tmp" <<EOF || return 1
+# lan-ipv6-relay が生成（直接編集しない）: WAN（$WAN）で LAN（$LAN）の $prefix 宛ての近隣要請に代理応答する
+proxy $WAN {
+    router no
+    rule $prefix {
+        iface $LAN
+    }
+}
+EOF
+    mv "$RADVD_CONF.tmp" "$RADVD_CONF" && mv "$NDPPD_CONF.tmp" "$NDPPD_CONF"
+}
+
+# 1 回分の同期。失敗しても 0 を返し、$STATE を更新しないことで次のイベントで再試行する
+# （ip monitor のパイプライン右辺が set -e で終了すると、監視が止まったままサービスが active に留まるため）
+sync_once() {
+    prefix=$(wan_prefix || true)
+    lla=$(lan_lla || true)
+    want=""
+    if [ -n "$prefix" ] && [ -n "$lla" ]; then
+        want="$prefix $lla"
+        # LAN 向け経路（LAN の再作成や systemd-networkd による削除の後も張り直す）
+        if [ -z "$(ip -6 route show "$prefix" dev "$LAN" 2>/dev/null)" ]; then
+            if ip -6 route replace "$prefix" dev "$LAN" metric 256; then
+                log "route $prefix dev $LAN"
+            else
+                log "failed to add route $prefix dev $LAN; retrying on the next event"
+            fi
+        fi
+    fi
+
+    have=$(cat "$STATE" 2>/dev/null || true)
+    [ "$want" = "$have" ] && return 0
+
+    old_prefix=${have%% *}
+    if [ -n "$old_prefix" ] && [ "$old_prefix" != "$prefix" ]; then
+        ip -6 route del "$old_prefix" dev "$LAN" 2>/dev/null || true
+    fi
+
+    if [ -z "$want" ]; then
+        log "WAN /64 on $WAN or link-local address on $LAN is not available; stopping radvd / ndppd"
+        systemctl stop radvd ndppd || true
+        rm -f "$STATE"
+        return 0
+    fi
+
+    if ! write_configs "$prefix" "$lla"; then
+        log "failed to write $RADVD_CONF / $NDPPD_CONF; retrying on the next event"
+        return 0
+    fi
+    if ! systemctl restart radvd ndppd; then
+        log "failed to restart radvd / ndppd; retrying on the next event"
+        return 0
+    fi
+    echo "$want" >"$STATE" || log "failed to write $STATE"
+    log "sharing $prefix from $WAN with $LAN (RDNSS $lla)"
+}
+
+stop_all() {
+    have=$(cat "$STATE" 2>/dev/null || true)
+    systemctl stop radvd ndppd || true
+    if [ -n "$have" ]; then
+        ip -6 route del "${have%% *}" dev "$LAN" 2>/dev/null || true
+    fi
+    rm -f "$STATE"
+}
+
+case "${1:-run}" in
+    run)
+        sync_once
+        # アドレス・経路の変化のたびに確認する（変化が無ければ何もしない）
+        ip -6 monitor address route | while read -r _; do
+            sync_once
+        done
+        ;;
+    stop) stop_all ;;
+    *)
+        echo "usage: $0 [run|stop]" >&2
+        exit 2
+        ;;
+esac
