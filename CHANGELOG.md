@@ -7,6 +7,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0](https://github.com/negineri/mapeced/compare/v0.3.0...v0.4.0) - 2026-12-05
+
+### Added
+
+- *(examples)* add v6plus MAP-E example for WAN with RA /64 only
+- *(dslite)* add DS-Lite support (RFC 6333 / RFC 6334)
+- *(fixed_ip)* allow omitting ipv4_addr for /29-/26 unnumbered routed subnets
+- [**breaking**] support multiple tunnels ([mape] + [[fixed_ip]]) (Closes #33)
+
+### Fixed
+
+- *(dslite)* avoid reusing mapeced-managed CE addresses and request OPTION_AFTR_NAME
+- *(daemon)* re-sync nftables after failed apply and fix MSS clamp example
+
+### Other
+
+- *(deps)* update rust crate serde to v1.0.229 ([#59](https://github.com/negineri/mapeced/pull/59))
+- *(deps)* update rust crate futures to v0.3.34 ([#58](https://github.com/negineri/mapeced/pull/58))
+- *(deps)* update rust crate clap to v4.6.10 ([#57](https://github.com/negineri/mapeced/pull/57))
+- *(deps)* update rust crate anyhow to v1.0.105 ([#56](https://github.com/negineri/mapeced/pull/56))
+- *(deps)* yank された pin-project-lite 0.2.17 を 0.2.19 に更新
+- add Debian 13 2-NIC HGW configuration examples and lab verification
+- document DS-Lite support and configuration
+- *(nftables)* delegate MSS clamping and unrestricted SNAT to user nftables
+
 ## [0.3.0](https://github.com/negineri/mapeced/compare/v0.2.0...v0.3.0) - 2026-12-01
 
 ### Added
