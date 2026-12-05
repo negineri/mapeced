@@ -54,13 +54,30 @@ cd tools/lab
 | `./lab.sh test-dual` | MAP-E（`mape0`）と固定 IP（`fixip0`）の複数トンネル同時併用を検査する |
 | `./lab.sh test-dslite` | DS-Lite（静的 AFTR FQDN・DHCPv6 `OPTION_AFTR_NAME`・停止時の WAN IPv6 保持）を検査する |
 | `./lab.sh test-icmp` | ICMP Time Exceeded の埋め込みポートが変換されることを検査する（下記） |
-| `./lab.sh test-all` | すべてのモードを検査する（v6plus・ocn・ra は ICMP を含む） |
+| `./lab.sh test-group <basic\|fixed\|ocn\|ra\|dual\|dslite>` | テストグループを 1 つ実行する（下記）。各グループは `./lab.sh up` 直後の状態から単独で実行できる |
+| `./lab.sh test-all` | すべてのテストグループを順番に実行する（v6plus・ocn・ra は ICMP を含む） |
 | `./lab.sh logs [ce\|isp\|inet]` | ログを表示する（ce は mapeced と networkd の journal） |
 | `./lab.sh shell <ce\|isp\|inet>` | コンテナに入る |
 | `./lab.sh down` | 停止して削除する |
 
 別の場所のバイナリを使う場合は `MAPECED_BIN=/path/to/mapeced ./lab.sh up`。
 mapeced を作り直したときは、`./lab.sh mode v6plus`（または `fixed`）で再起動すれば新しいバイナリで動く。
+
+### テストグループ
+
+`./lab.sh test-all` は次のグループを順番に実行する。各グループは必要なモード切り替えを自分で行うため、`./lab.sh up` 直後の状態から `./lab.sh test-group <name>` で単独に実行できる。
+CI の `lab` ジョブは、グループごとに別の runner で環境を立てて並列に実行する（`.github/workflows/ci.yml` の matrix）。
+
+| グループ | 内容 |
+| --- | --- |
+| `basic` | 経路設定順序（`test-ordering`）、v6plus モードの `test` と `test-icmp` |
+| `fixed` | fixed モードの `test`、dhcp モードの `test-dhcp` |
+| `ocn` | ocn モードの `test` と `test-icmp` |
+| `ra` | `test-ra` |
+| `dual` | `test-dual` |
+| `dslite` | `test-dslite` |
+
+グループを追加・変更したときは、`lab.sh` の `TEST_GROUPS` と `ci.yml` の matrix を揃える。
 
 ## 検査内容
 
