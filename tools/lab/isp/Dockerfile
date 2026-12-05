@@ -2,7 +2,7 @@ FROM debian:trixie
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
-        radvd kea-dhcp6-server iproute2 nftables gettext-base \
+        radvd kea-dhcp6-server dnsmasq-base iproute2 nftables gettext-base \
         tcpdump iputils-ping procps \
     && rm -rf /var/lib/apt/lists/*
 

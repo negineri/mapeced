@@ -1,0 +1,24 @@
+# MAP-E トンネル（経路表 100）
+#
+# - Name=mape0 は mapeced.toml の [mape] tunnel_interface と一致させる。
+# - トンネルの作成・アドレス付与・UP は mapeced が行う。networkd は経路だけを管理する。
+#   - ActivationPolicy=manual: networkd がリンクを UP/DOWN しない（mapeced が nftables・tc の準備後に UP する）。
+#   - KeepConfiguration=yes: mapeced が付与したアドレスを networkd が削除しない。
+#   - LinkLocalAddressing=no: トンネルに IPv6 リンクローカルアドレスを付けない。
+# - [Route] Destination=0.0.0.0/0 で IPv4 デフォルト経路をこのトンネルへ向ける（Table=100。21-vlan10.network のポリシールールで VLAN 10 発の通信だけが使う）。
+#   HGW 自身の IPv4 通信も mape0 から出したい場合は、Table= を指定しない [Route] をもう 1 つ追加して main にもデフォルト経路を入れる。
+
+[Match]
+Name=mape0
+
+[Network]
+KeepConfiguration=yes
+LinkLocalAddressing=no
+
+[Route]
+Destination=0.0.0.0/0
+Table=100
+
+[Link]
+ActivationPolicy=manual
+RequiredForOnline=no

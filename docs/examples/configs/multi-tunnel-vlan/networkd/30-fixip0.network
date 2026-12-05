@@ -1,0 +1,23 @@
+# 固定 IP トンネル（経路表 101）
+#
+# - Name=fixip0 は mapeced.toml の [[fixed_ip]] tunnel_interface と一致させる。
+# - トンネルの作成・アドレス付与・UP は mapeced が行う。networkd は経路だけを管理する。
+#   - ActivationPolicy=manual: networkd がリンクを UP/DOWN しない（mapeced が nftables・tc の準備後に UP する）。
+#   - KeepConfiguration=yes: mapeced が付与したアドレスを networkd が削除しない。
+#   - LinkLocalAddressing=no: トンネルに IPv6 リンクローカルアドレスを付けない。
+# - [Route] Destination=0.0.0.0/0 で IPv4 デフォルト経路をこのトンネルへ向ける（Table=101。22-vlan20.network のポリシールールで VLAN 20 発の通信だけが使う）。
+
+[Match]
+Name=fixip0
+
+[Network]
+KeepConfiguration=yes
+LinkLocalAddressing=no
+
+[Route]
+Destination=0.0.0.0/0
+Table=101
+
+[Link]
+ActivationPolicy=manual
+RequiredForOnline=no

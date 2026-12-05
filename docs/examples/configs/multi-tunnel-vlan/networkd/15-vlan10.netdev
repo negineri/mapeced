@@ -1,0 +1,8 @@
+# LAN VLAN 10（MAP-E 出口向けサブネット）。20-lan.network の VLAN= で lan0 に収容する
+
+[NetDev]
+Name=vlan10
+Kind=vlan
+
+[VLAN]
+Id=10

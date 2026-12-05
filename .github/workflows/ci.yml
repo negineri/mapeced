@@ -85,7 +85,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        group: [basic, fixed, ocn, ra, dual, dslite]
+        group: [basic, fixed, ocn, ra, dual, dslite, examples]
     env:
       MAPECED_BIN: ${{ github.workspace }}/target/debug/mapeced
       CARGO_PROFILE_DEV_DEBUG: line-tables-only

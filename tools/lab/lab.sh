@@ -9,8 +9,9 @@
 #   ./lab.sh test-ra         RA のみ（DHCPv6-PD なし）環境での MAP-E / 固定 IP / LAN /64 経路共存を検査する
 #   ./lab.sh test-dual       MAP-E（mape0）+ 固定 IP（fixip0）の複数トンネル同時併用を検査する
 #   ./lab.sh test-dslite     DS-Lite（静的 AFTR FQDN・DHCPv6 OPTION_AFTR_NAME）を検査する
+#   ./lab.sh test-examples   docs/examples/configs/ の Debian 13 HGW 設定例（LAN/VLAN 転送・DNS 含む）を検査する
 #   ./lab.sh test-icmp       ICMP Time Exceeded の埋め込みポートが変換されることを検査する
-#   ./lab.sh test-group <basic|fixed|ocn|ra|dual|dslite>
+#   ./lab.sh test-group <basic|fixed|ocn|ra|dual|dslite|examples>
 #                            テストグループを 1 つ実行する（up 直後の状態から単独で実行できる）
 #   ./lab.sh test-all        すべてのテストグループを順番に実行する
 #   ./lab.sh logs [svc]      ログを表示する（ce は mapeced の journal）
@@ -564,9 +565,302 @@ cmd_test_dslite() {
     log "[dslite] ALL DS-LITE CHECKS PASS"
 }
 
+# docs/examples/configs/ の設定例検証用ヘルパー
+examples_reset_ce() {
+    ce systemctl stop mapeced >/dev/null 2>&1 || true
+    ce systemctl stop systemd-resolved >/dev/null 2>&1 || true
+    ce rm -rf /run/systemd/resolved.conf.d /etc/netns/lanclient /run/systemd/networkd.conf.d
+    # networkd は設定を外しても sysctl を戻さないため、設定例の forwarding.conf が転送を有効にすることを検査できるよう戻す
+    ce sysctl -qw net.ipv4.conf.all.forwarding=0 net.ipv4.conf.default.forwarding=0 \
+        net.ipv6.conf.all.forwarding=0 net.ipv6.conf.default.forwarding=0 >/dev/null 2>&1 || true
+    ce nft delete table inet hgw >/dev/null 2>&1 || true
+    ce nft delete table ip hgw_nat >/dev/null 2>&1 || true
+    ce ip netns del lanclient >/dev/null 2>&1 || true
+    ce ip link del vlan10 >/dev/null 2>&1 || true
+    ce ip link del vlan20 >/dev/null 2>&1 || true
+    ce ip link del lan0 >/dev/null 2>&1 || true
+    ce rm -f \
+        /run/systemd/network/15-*.netdev \
+        /run/systemd/network/20-*.network \
+        /run/systemd/network/21-*.network \
+        /run/systemd/network/22-*.network \
+        /run/systemd/network/25-example-*.network
+    ce networkctl reload >/dev/null 2>&1 || true
+}
+
+# /etc/mapeced-examples/<scenario>/networkd/ の設定を /run/systemd/network/ に配置する
+# （30-*.network は /etc/systemd/network/30-*.network より先にマッチするよう 25-example-* として配置）
+#
+# 10-wan.network は配置せず、疑似 ISP に合わせた lab 側の WAN 設定（ce/10-wan.network と mode ごとの drop-in）を使う。
+# そのため設定例の 10-wan.network（特に dslite の UseAddress=yes・RequestOptions=64）は test-examples では適用されない。
+# 同等の WAN 設定は test-dslite（dslite-dhcp モード）で検証している。
+install_example_networkd() {
+    local scenario=$1
+    ce sh -c "
+        set -e
+        dir=/etc/mapeced-examples/${scenario}/networkd
+        for f in \"\$dir\"/15-*.netdev \"\$dir\"/20-*.network \"\$dir\"/21-*.network \"\$dir\"/22-*.network; do
+            [ -f \"\$f\" ] || continue
+            cp \"\$f\" /run/systemd/network/
+        done
+        for f in \"\$dir\"/30-*.network; do
+            [ -f \"\$f\" ] || continue
+            cp \"\$f\" \"/run/systemd/network/25-example-\$(basename \"\$f\")\"
+        done
+        mkdir -p /run/systemd/networkd.conf.d
+        cp /etc/mapeced-examples/${scenario}/networkd.conf.d/forwarding.conf /run/systemd/networkd.conf.d/
+    "
+    # networkd.conf.d（IPv4 / IPv6 転送の全体設定）は reload では反映されないため再起動する
+    ce systemctl restart systemd-networkd
+    [ "$(ce sysctl -n net.ipv6.conf.all.forwarding)" = 1 ] && [ "$(ce sysctl -n net.ipv4.conf.all.forwarding)" = 1 ] \
+        || fail "[examples:${scenario}] networkd.conf.d/forwarding.conf did not enable IPv4 / IPv6 forwarding"
+    log "[examples:${scenario}] IPv4 / IPv6 forwarding enabled by networkd.conf.d/forwarding.conf: ok"
+}
+
+# ce 内に LAN 側 veth（lan0 <-> lanclient:eth0）を作成する
+setup_example_lan() {
+    ce ip netns add lanclient
+    ce ip link add lan0 type veth peer name eth0 netns lanclient
+    ce ip netns exec lanclient ip link set lo up
+    ce ip netns exec lanclient ip link set eth0 up
+    ce ip link set lan0 up
+    ce networkctl reconfigure lan0
+}
+
+# /etc/mapeced-examples/<scenario>/resolved/lan.conf を配置して systemd-resolved を起動する
+install_example_resolved() {
+    local scenario=$1
+    ce mkdir -p /run/systemd/resolved.conf.d
+    ce cp "/etc/mapeced-examples/${scenario}/resolved/lan.conf" /run/systemd/resolved.conf.d/lan.conf
+    ce systemctl restart systemd-resolved
+}
+
+# systemd-resolved の待ち受け状況とログを表示する（DNS 検査失敗時の診断用）
+dump_resolved_state() {
+    echo "---- ce: DNS listeners (ss -lnup / -lntp sport 53) ----" >&2
+    ce ss -lnup 'sport = :53' >&2 || true
+    ce ss -lntp 'sport = :53' >&2 || true
+    echo "---- ce: journalctl -u systemd-resolved ----" >&2
+    ce journalctl -u systemd-resolved --no-pager -n 50 >&2 || true
+}
+
+dns_fail() {
+    dump_resolved_state
+    fail "$@"
+}
+
+# lanclient の /etc/resolv.conf（ip netns exec で重ねる）を指定の DNS サーバーにして名前解決・HTTP を検査する
+lanclient_lookup() {
+    local label=$1 desc=$2 nameserver=$3 got out
+    ce sh -c "mkdir -p /etc/netns/lanclient && echo 'nameserver ${nameserver}' > /etc/netns/lanclient/resolv.conf"
+    for _ in $(seq 30); do
+        got=$(ce ip netns exec lanclient getent ahostsv4 "$LAB_DNS_NAME" 2>/dev/null | awk 'NR == 1 { print $1 }') || true
+        [ -n "$got" ] && break
+        sleep 1
+    done
+    [ "$got" = "$CORE_INET" ] \
+        || dns_fail "[examples:${label}] ${LAB_DNS_NAME} resolved to '${got}' via ${desc} ${nameserver}, expected ${CORE_INET}"
+    out=$(ce ip netns exec lanclient curl -4 -sS -m 5 "http://${LAB_DNS_NAME}/") \
+        || dns_fail "[examples:${label}] HTTP to ${LAB_DNS_NAME} from lanclient (${desc})"
+    log "[examples:${label}] ${desc} DNS ${nameserver} -> ISP DNS (${LAB_DNS_NAME} = ${got}, HTTP seen from ${out}): ok"
+}
+
+# ISP から通知された DNS サーバーが LAN 側で使われることを検査する
+#   1. CE の systemd-resolved が WAN（eth0）の DHCPv6 / RA から ISP の DNS サーバーを取得している
+#   2. IPv4: HGW の LAN 側 IPv4 アドレス（DHCPServer の DNS=）経由で、ISP の DNS でのみ解決できる名前を解決できる
+#   3. IPv6: HGW が LAN へ送る RA の RDNSS が HGW 自身の LAN 側リンクローカルアドレス（DNS=_link_local）であり、
+#      そのアドレス宛ての問い合わせ（systemd-resolved の DNSStubListenerExtra=::）で同じ名前を解決できる
+verify_lanclient_dns() {
+    local label=$1 gw=$2 hgw_if=$3 client_if=$4 lla rdnss
+    wait_for "[examples:${label}] ISP DNS ${LAB_DNS_IPV6} on ce eth0 (systemd-resolved)" 60 \
+        sh -c "${COMPOSE[*]} exec -T ce resolvectl dns eth0 | grep -qF '${LAB_DNS_IPV6}'"
+    log "[examples:${label}] resolved learned ISP DNS ${LAB_DNS_IPV6} on eth0: ok"
+
+    lanclient_lookup "$label" "IPv4" "$gw"
+
+    lla=$(ce ip -6 addr show dev "$hgw_if" scope link | awk '/inet6/ { sub("/.*", "", $2); print $2; exit }')
+    [ -n "$lla" ] || dns_fail "[examples:${label}] no link-local address on ce ${hgw_if}"
+    rdnss=""
+    for _ in $(seq 30); do
+        rdnss=$(ce ip netns exec lanclient rdisc6 -1 -w 3000 "$client_if" 2>/dev/null \
+            | awk 'tolower($0) ~ /recursive dns server/ { print $NF; exit }') || true
+        [ -n "$rdnss" ] && break
+        sleep 1
+    done
+    [ "$rdnss" = "$lla" ] \
+        || dns_fail "[examples:${label}] RA RDNSS on lanclient ${client_if} is '${rdnss}', expected HGW ${hgw_if} link-local ${lla}"
+    log "[examples:${label}] RA RDNSS advertises HGW link-local ${lla}: ok"
+
+    lanclient_lookup "$label" "IPv6 RDNSS" "${rdnss}%${client_if}"
+}
+
+# lanclient から ISP 側の IPv6 アドレス（ISP の DNS サーバー）への通信が HGW で転送されることを検査する
+#   lanclient は HGW の RA（委任プレフィックスから配分した /64）で SLAAC アドレスを得る。
+#   実 ISP と同様に、疑似 ISP 側の委任プレフィックスの経路を CE のリンクローカルアドレス宛てにする
+verify_lanclient_ipv6() {
+    local label=$1 client_if=$2 ce_lla src
+    ce_lla=$(ce ip -6 addr show dev eth0 scope link | awk '/inet6/ { sub("/.*", "", $2); print $2; exit }')
+    [ -n "$ce_lla" ] || fail "[examples:${label}] no link-local address on ce eth0"
+    isp ip -6 route replace "${PD_PREFIX}/${PD_LEN}" via "$ce_lla" dev wan0
+    wait_for "[examples:${label}] SLAAC address on lanclient ${client_if}" 30 \
+        sh -c "${COMPOSE[*]} exec -T ce ip netns exec lanclient ip -6 addr show dev '${client_if}' scope global -tentative | grep -q inet6"
+    src=$(ce ip netns exec lanclient ip -6 addr show dev "$client_if" scope global | awk '/inet6/ { sub("/.*", "", $2); print $2; exit }')
+    wait_for "[examples:${label}] IPv6 ping from lanclient ${src} to ${LAB_DNS_IPV6}" 30 \
+        sh -c "${COMPOSE[*]} exec -T ce ip netns exec lanclient ping -6 -c 1 -W 2 '${LAB_DNS_IPV6}'"
+    log "[examples:${label}] IPv6 forwarding lanclient ${src} -> ${LAB_DNS_IPV6}: ok"
+}
+
+# lanclient からの HTTP 疎通と送信元 IP（および MAP-E の場合は PSID ポート）を検査する
+verify_lanclient_http() {
+    local label=$1 expect_v4=$2 psid=${3:-} psid_offset=${4:-0} psid_len=${5:-0} port_min=${6:-0}
+    local i out addr port m
+    for i in 1 2 3; do
+        out=$(ce ip netns exec lanclient curl -4 -sS -m 5 "http://${CORE_INET}/") \
+            || fail "[examples:${label}] HTTP from lanclient to ${CORE_INET}"
+        addr=${out%:*}
+        port=${out##*:}
+        [ "$addr" = "$expect_v4" ] \
+            || fail "[examples:${label}] source address ${addr}, expected ${expect_v4}"
+        if [ -n "$psid" ]; then
+            m=$((16 - psid_offset - psid_len))
+            if ((port < port_min || ((port >> m) & ((1 << psid_len) - 1)) != psid)); then
+                fail "[examples:${label}] source port ${port} is outside PSID ${psid}"
+            fi
+        fi
+        log "[examples:${label}] LAN HTTP #$i seen from ${out}: ok"
+    done
+}
+
+# docs/examples/configs/ の Debian 13 HGW 設定例（systemd-networkd + nftables + mapeced）の検証
+cmd_test_examples() {
+    local scenario
+    trap 'examples_reset_ce; set_mode v6plus >/dev/null 2>&1 || true' EXIT
+
+    # 1. 全 4 シナリオの nftables.conf 構文検証
+    for scenario in v6plus-mape v6plus-fixed-ip multi-tunnel-vlan dslite; do
+        ce nft -c -f "/etc/mapeced-examples/${scenario}/nftables.conf" \
+            || fail "[examples] nft syntax check failed for ${scenario}/nftables.conf"
+        log "[examples] nft -c -f ${scenario}/nftables.conf: ok"
+    done
+
+    # 2. v6plus-mape（単一 MAP-E トンネル + LAN 転送）
+    log "[examples:v6plus-mape] testing Debian 13 HGW example"
+    examples_reset_ce
+    switch_isp_profile v6plus
+    install_example_networkd v6plus-mape
+    setup_example_lan
+    wait_for "lan0 IPv4 192.168.1.1/24" 30 \
+        sh -c "${COMPOSE[*]} exec -T ce ip -4 addr show dev lan0 | grep -q ' 192.168.1.1/24'"
+    ce nft -f /etc/mapeced-examples/v6plus-mape/nftables.conf
+    install_example_resolved v6plus-mape
+    ce cp /etc/mapeced-examples/v6plus-mape/mapeced.toml /etc/mapeced/config.toml
+    ce systemctl start mapeced
+    wait_for "mapeced apply (v6plus-mape)" 60 since_start 'configuration applied'
+    wait_for "default route via mape0" 30 \
+        sh -c "${COMPOSE[*]} exec -T ce ip -4 route show default dev mape0 | grep -q ."
+    ce ip netns exec lanclient ip addr replace 192.168.1.10/24 dev eth0
+    ce ip netns exec lanclient ip route replace default via 192.168.1.1 dev eth0
+    verify_lanclient_http "v6plus-mape" "$EXPECTED_MAPE_IPV4" \
+        "$EXPECTED_PSID" "$V6PLUS_PSID_OFFSET" "$V6PLUS_PSID_LEN" "$V6PLUS_PORT_MIN"
+    verify_lanclient_dns "v6plus-mape" 192.168.1.1 lan0 eth0
+    verify_lanclient_ipv6 "v6plus-mape" eth0
+
+    # 3. v6plus-fixed-ip（固定 IP IP1 /32 + nftables masquerade + LAN 転送）
+    log "[examples:v6plus-fixed-ip] testing Debian 13 HGW example"
+    examples_reset_ce
+    switch_isp_profile v6plus
+    install_example_networkd v6plus-fixed-ip
+    setup_example_lan
+    wait_for "lan0 IPv4 192.168.1.1/24" 30 \
+        sh -c "${COMPOSE[*]} exec -T ce ip -4 addr show dev lan0 | grep -q ' 192.168.1.1/24'"
+    ce nft -f /etc/mapeced-examples/v6plus-fixed-ip/nftables.conf
+    install_example_resolved v6plus-fixed-ip
+    ce cp /etc/mapeced-examples/v6plus-fixed-ip/mapeced.toml /etc/mapeced/config.toml
+    ce systemctl start mapeced
+    wait_for "mapeced apply (v6plus-fixed-ip)" 60 since_start 'configuration applied'
+    wait_for "default route via fixip0" 30 \
+        sh -c "${COMPOSE[*]} exec -T ce ip -4 route show default dev fixip0 | grep -q ."
+    ce ip netns exec lanclient ip addr replace 192.168.1.10/24 dev eth0
+    ce ip netns exec lanclient ip route replace default via 192.168.1.1 dev eth0
+    verify_lanclient_http "v6plus-fixed-ip" "$FIXED_IPV4"
+    verify_lanclient_dns "v6plus-fixed-ip" 192.168.1.1 lan0 eth0
+    verify_lanclient_ipv6 "v6plus-fixed-ip" eth0
+
+    # 4. multi-tunnel-vlan（MAP-E mape0 + 固定 IP fixip0、LAN VLAN 10 / 20 振り分け）
+    log "[examples:multi-tunnel-vlan] testing Debian 13 HGW multi-tunnel + VLAN 10/20 example"
+    examples_reset_ce
+    switch_isp_profile v6plus
+    install_example_networkd multi-tunnel-vlan
+    setup_example_lan
+    wait_for "vlan10 IPv4 192.168.10.1/24" 30 \
+        sh -c "${COMPOSE[*]} exec -T ce ip -4 addr show dev vlan10 | grep -q ' 192.168.10.1/24'"
+    wait_for "vlan20 IPv4 192.168.20.1/24" 30 \
+        sh -c "${COMPOSE[*]} exec -T ce ip -4 addr show dev vlan20 | grep -q ' 192.168.20.1/24'"
+    ce nft -f /etc/mapeced-examples/multi-tunnel-vlan/nftables.conf
+    install_example_resolved multi-tunnel-vlan
+    ce cp /etc/mapeced-examples/multi-tunnel-vlan/mapeced.toml /etc/mapeced/config.toml
+    ce systemctl start mapeced
+    wait_for "mapeced apply (multi-tunnel-vlan)" 60 since_start 'configuration applied'
+    wait_for "table 100 default route via mape0" 30 \
+        sh -c "${COMPOSE[*]} exec -T ce ip -4 route show table 100 default dev mape0 | grep -q ."
+    wait_for "table 101 default route via fixip0" 30 \
+        sh -c "${COMPOSE[*]} exec -T ce ip -4 route show table 101 default dev fixip0 | grep -q ."
+    wait_for "policy rule for VLAN 10 (table 100)" 30 \
+        sh -c "${COMPOSE[*]} exec -T ce ip -4 rule show | grep -q 'from 192.168.10.0/24 lookup 100'"
+    wait_for "policy rule for VLAN 20 (table 101)" 30 \
+        sh -c "${COMPOSE[*]} exec -T ce ip -4 rule show | grep -q 'from 192.168.20.0/24 lookup 101'"
+    log "[examples:multi-tunnel-vlan] vlan10/vlan20 + table 100/101 + policy rules: ok"
+
+    ce ip netns exec lanclient ip link add link eth0 name eth0.10 type vlan id 10
+    ce ip netns exec lanclient ip link add link eth0 name eth0.20 type vlan id 20
+    ce ip netns exec lanclient ip link set eth0.10 up
+    ce ip netns exec lanclient ip link set eth0.20 up
+    ce ip netns exec lanclient ip addr replace 192.168.10.10/24 dev eth0.10
+    ce ip netns exec lanclient ip addr replace 192.168.20.10/24 dev eth0.20
+
+    # VLAN 10 → mape0（MAP-E、PSID ポート制限あり）
+    ce ip netns exec lanclient ip route replace default via 192.168.10.1 dev eth0.10
+    verify_lanclient_http "multi-tunnel-vlan/vlan10" "$EXPECTED_MAPE_IPV4" \
+        "$EXPECTED_PSID" "$V6PLUS_PSID_OFFSET" "$V6PLUS_PSID_LEN" "$V6PLUS_PORT_MIN"
+    verify_lanclient_dns "multi-tunnel-vlan/vlan10" 192.168.10.1 vlan10 eth0.10
+    verify_lanclient_ipv6 "multi-tunnel-vlan/vlan10" eth0.10
+
+    # VLAN 20 → fixip0（固定 IP）
+    ce ip netns exec lanclient ip route replace default via 192.168.20.1 dev eth0.20
+    verify_lanclient_http "multi-tunnel-vlan/vlan20" "$FIXED_IPV4"
+    verify_lanclient_dns "multi-tunnel-vlan/vlan20" 192.168.20.1 vlan20 eth0.20
+    verify_lanclient_ipv6 "multi-tunnel-vlan/vlan20" eth0.20
+
+    # 5. dslite（DS-Lite dslite0 + B4 NAT なし LAN 転送、AFTR 側で CGNAT）
+    log "[examples:dslite] testing Debian 13 HGW DS-Lite example"
+    examples_reset_ce
+    switch_isp_profile dslite
+    install_example_networkd dslite
+    setup_example_lan
+    wait_for "lan0 IPv4 192.168.1.1/24" 30 \
+        sh -c "${COMPOSE[*]} exec -T ce ip -4 addr show dev lan0 | grep -q ' 192.168.1.1/24'"
+    ce nft -f /etc/mapeced-examples/dslite/nftables.conf
+    install_example_resolved dslite
+    ce cp /etc/mapeced-examples/dslite/mapeced.toml /etc/mapeced/config.toml
+    ce systemctl start mapeced
+    wait_for "mapeced apply (dslite)" 60 since_start 'configuration applied'
+    wait_for "default route via dslite0" 30 \
+        sh -c "${COMPOSE[*]} exec -T ce ip -4 route show default dev dslite0 | grep -q ."
+    ce ip netns exec lanclient ip addr replace 192.168.1.10/24 dev eth0
+    ce ip netns exec lanclient ip route replace default via 192.168.1.1 dev eth0
+    verify_lanclient_http "dslite" "$DSLITE_AFTR_PUBLIC_IPV4"
+    verify_lanclient_dns "dslite" 192.168.1.1 lan0 eth0
+    # 疑似 AFTR（dslite プロファイル）は委任プレフィックスを配らず LAN に IPv6 が無いため、IPv6 転送は検査しない
+
+    examples_reset_ce
+    trap - EXIT
+    set_mode v6plus
+    log "[examples] ALL DEBIAN 13 HGW EXAMPLES PASS"
+}
+
 # テストグループ。各グループは `./lab.sh up` 直後の状態から単独で実行でき、
 # 必要なモード切り替えを自分で行う（CI では matrix でグループごとに環境を立てて並列実行する）
-TEST_GROUPS="basic fixed ocn ra dual dslite"
+TEST_GROUPS="basic fixed ocn ra dual dslite examples"
 
 cmd_test_group() {
     local group=$1
@@ -590,6 +884,7 @@ cmd_test_group() {
         ra) cmd_test_ra ;;
         dual) cmd_test_dual ;;
         dslite) cmd_test_dslite ;;
+        examples) cmd_test_examples ;;
         *) fail "unknown test group: $group ($TEST_GROUPS)" ;;
     esac
     log "GROUP ${group} PASS"
@@ -622,11 +917,12 @@ case "${1:-}" in
     test-ra) cmd_test_ra ;;
     test-dual) cmd_test_dual ;;
     test-dslite) cmd_test_dslite ;;
+    test-examples) cmd_test_examples ;;
     test-icmp) cmd_test_icmp ;;
     test-ordering) cmd_test_ordering ;;
     test-group) cmd_test_group "${2:?group required ($TEST_GROUPS)}" ;;
     test-all) cmd_test_all ;;
     logs) cmd_logs "${2:-}" ;;
     shell) "${COMPOSE[@]}" exec "${2:?service required}" bash ;;
-    *) sed -n '2,18p' "$0"; exit 1 ;;
+    *) sed -n '2,19p' "$0"; exit 1 ;;
 esac

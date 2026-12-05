@@ -152,6 +152,9 @@ $(ra_prefix_block "$RA_ULA_PREFIX" 64)"
         # （実 ISP と同様、OPTION_AFTR_NAME はクライアントが ORO で要求した場合のみ返す）
         add_pd_route "$DSLITE_WAN_PREFIX" "$DSLITE_WAN_LEN"
         add_br br-dslite "$DSLITE_AFTR_IPV6" "$DSLITE_CE_IPV6" "$DSLITE_B4_IPV4"
+        # RFC 6333: B4 は LAN 側 NAT を行わずプライベート IPv4 をそのまま AFTR へ転送するため、
+        # 疑似 AFTR 側でも LAN サブネット宛ての戻り経路を br-dslite へ向ける
+        ip -4 route replace 192.168.0.0/16 dev br-dslite
         envsubst < /etc/lab/br-dslite.nft.in | nft -f -
         RADVD_MANAGED=on
         RADVD_OTHER=on

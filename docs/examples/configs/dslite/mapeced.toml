@@ -1,0 +1,14 @@
+# mapeced 設定: DS-Lite（transix / クロスパス / v6 コネクト等）
+#
+# - upstream_interface: WAN 側 NIC 名。環境に合わせて読み替える。
+# - aftr: AFTR の FQDN。transix は "gw.transix.jp"、クロスパスは "dgw.xpass.jp"、v6 コネクトは "dslite.v6connect.net"。
+#   省略すると DHCPv6 の OPTION_AFTR_NAME（RFC 6334）から取得する（10-wan.network の RequestOptions=64 が必要）。
+# - トンネルの送信元には WAN の既存グローバル IPv6 アドレスを使い、トンネルに B4 アドレス 192.0.0.2 を付与する。
+# - tunnel_mtu = 1460: WAN MTU 1500 から IPv6 ヘッダー 40 バイトを引いた値。
+
+upstream_interface = "eth0"
+
+[dslite]
+tunnel_interface = "dslite0"
+tunnel_mtu       = 1460
+aftr = "gw.transix.jp"

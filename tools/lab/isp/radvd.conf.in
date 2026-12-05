@@ -6,4 +6,6 @@ interface wan0 {
     MaxRtrAdvInterval 10;
     AdvDefaultLifetime 1800;
 ${RADVD_PREFIXES}
+    RDNSS ${LAB_DNS_IPV6} {
+    };
 };

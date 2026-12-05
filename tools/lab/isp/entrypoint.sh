@@ -33,6 +33,14 @@ ip addr add "${CORE_ISP}/24" dev core0
 
 mkdir -p /run/kea /var/lib/kea /var/run/radvd
 
+# ISP の DNS サーバー（全プロファイル共通。DHCPv6 dns-servers / RA RDNSS で通知する）
+ip -6 addr add "${LAB_DNS_IPV6}/128" dev lo
+log "starting dnsmasq (ISP DNS ${LAB_DNS_IPV6})"
+dnsmasq --keep-in-foreground --no-resolv --no-hosts --no-poll --user=root \
+    --bind-interfaces --listen-address="${LAB_DNS_IPV6}" \
+    --host-record="${LAB_DNS_NAME},${CORE_INET}" \
+    --log-queries --log-facility=- &
+
 log "starting radvd and kea-dhcp6"
 radvd -n -C /run/radvd.conf -m stderr &
 echo $! > /run/radvd.pid

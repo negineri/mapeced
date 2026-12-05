@@ -1,0 +1,31 @@
+# WAN（DS-Lite 向け: SLAAC または DHCPv6 IA_NA で WAN グローバル IPv6 を取得）
+#
+# - Name=eth0 は WAN 側 NIC 名。環境に合わせて enp1s0 等へ読み替える。
+# - mapeced は WAN に付いたグローバル IPv6 アドレスを DS-Lite トンネルの送信元に使うため、
+#   DHCPv6 のアドレス（IA_NA、UseAddress=yes）も受け取る。委任プレフィックスがあれば LAN 側へ配分する。
+# - RequestOptions=64: DHCPv6 で OPTION_AFTR_NAME（RFC 6334）を要求する。サーバーは要求されたときだけ返すため、
+#   mapeced.toml の aftr を省略して DHCPv6 から AFTR を取得する場合に必要。
+# - WithoutRA=solicit で、RA の M/O フラグを待たずに DHCPv6 を開始する。
+# - KeepConfiguration=dhcp-on-stop で、networkd の停止・再起動時も DHCPv6 のアドレス・プレフィックスを手放さない。
+# - ISP から DHCPv6 / RA で通知された DNS サーバーは systemd-resolved に渡される（UseDNS= の既定値）。
+
+[Match]
+Name=eth0
+
+[Network]
+DHCP=ipv6
+IPv6AcceptRA=yes
+LinkLocalAddressing=ipv6
+KeepConfiguration=dhcp-on-stop
+
+[DHCPv6]
+WithoutRA=solicit
+UseAddress=yes
+UseDelegatedPrefix=yes
+RequestOptions=64
+SendHostname=no
+RapidCommit=no
+DUIDType=link-layer
+
+[Link]
+RequiredForOnline=no

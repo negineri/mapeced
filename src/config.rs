@@ -1000,4 +1000,23 @@ mod tests {
             Err(MapEError::InvalidConfig(_))
         ));
     }
+
+    #[test]
+    fn test_docs_example_configs_are_valid() {
+        let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        for scenario in [
+            "v6plus-mape",
+            "v6plus-fixed-ip",
+            "multi-tunnel-vlan",
+            "dslite",
+        ] {
+            let path = manifest_dir
+                .join("docs/examples/configs")
+                .join(scenario)
+                .join("mapeced.toml");
+            load_config(&path).unwrap_or_else(|e| {
+                panic!("example config {} failed validation: {e}", path.display())
+            });
+        }
+    }
 }

@@ -1,0 +1,31 @@
+# LAN（IPv4 DHCP サーバー + IPv6 RA / DHCPv6-PD 配分）
+#
+# - Name=lan0 は LAN 側 NIC 名。環境に合わせて enp2s0 等へ読み替える。
+# - IPv4: HGW のアドレス 192.168.1.1/24 をゲートウェイとし、DHCPv4 で .100〜.199 を配布する。
+#   DNS には HGW 自身（192.168.1.1、systemd-resolved が resolved/lan.conf で待ち受け）を通知する。
+# - IPv6: WAN（eth0）の委任プレフィックスからサブネット ID 0x1 の /64 を割り当て、RA で広告する。
+#   RA の RDNSS には HGW 自身の LAN 側リンクローカルアドレスを載せる（DNS=_link_local。固定の IPv6 アドレス不要）。
+#   systemd-resolved が DNSStubListenerExtra=:: でこれを受け、ISP から通知された DNS サーバーへ転送する。
+# - パケット転送は networkd.conf.d/forwarding.conf で全体に有効にしている（リンク単位の IPv6Forwarding= だけでは IPv6 は転送されない）。
+
+[Match]
+Name=lan0
+
+[Network]
+Address=192.168.1.1/24
+DHCPServer=yes
+IPv6SendRA=yes
+DHCPPrefixDelegation=yes
+
+[DHCPServer]
+PoolOffset=100
+PoolSize=100
+EmitDNS=yes
+DNS=192.168.1.1
+
+[IPv6SendRA]
+DNS=_link_local
+
+[DHCPPrefixDelegation]
+UplinkInterface=eth0
+SubnetId=0x1

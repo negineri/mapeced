@@ -6,6 +6,7 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends \
         systemd systemd-sysv dbus iproute2 nftables \
         tcpdump curl iputils-ping procps ca-certificates \
+        systemd-resolved netbase ndisc6 \
     && rm -rf /var/lib/apt/lists/*
 
 # systemd-networkd で WAN を管理する。コンテナに不要なユニットは止める
@@ -16,6 +17,7 @@ RUN systemctl enable systemd-networkd.service \
         systemd-firstboot.service systemd-udevd.service \
         systemd-udevd-control.socket systemd-udevd-kernel.socket \
         systemd-timesyncd.service systemd-modules-load.service \
+    && systemctl disable systemd-resolved.service \
     && mkdir -p /etc/mapeced
 
 # systemd-networkd は /sys が書き込み可能だと udev の初期化完了を待つ（udev_available()）。

@@ -232,7 +232,7 @@ interface_id     = "::12:3456:789a:bc00"
 tunnel_mtu       = 1460
 ```
 
-設定ファイルの全フィールドは [docs/config-format.md](docs/config-format.md) を参照してください。
+設定ファイルの全フィールドは [docs/config-format.md](docs/config-format.md)、Debian 13（2 NIC HGW）向けの `systemd-networkd`・`nftables`・`mapeced` 一式の設定例集は [docs/examples/README.md](docs/examples/README.md) を参照してください。
 
 ## テスト
 
