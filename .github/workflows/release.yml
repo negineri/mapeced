@@ -32,7 +32,7 @@ jobs:
 
   # タグと Cargo.toml のバージョン整合・main ブランチ所属チェック + musl での非特権テスト
   validate:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -73,7 +73,7 @@ jobs:
   # 静的 musl バイナリ・.deb・.tar.gz をクリーン環境からビルド（x86_64 / aarch64）
   build:
     needs: validate
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     strategy:
       fail-fast: false
       matrix:
@@ -156,7 +156,7 @@ jobs:
     name: release-lab
     if: github.event_name != 'pull_request'
     needs: build
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 30
     env:
       MAPECED_BIN: ${{ github.workspace }}/staging/usr/sbin/mapeced
@@ -201,7 +201,7 @@ jobs:
   release:
     needs: [ci, build, lab]
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     permissions:
       contents: write
     steps:
