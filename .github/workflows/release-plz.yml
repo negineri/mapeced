@@ -15,7 +15,7 @@ jobs:
   # ※ 待機中ジョブのキャンセルによるリリース取りこぼしを防ぐため concurrency は付けない
   release-plz-release:
     name: release-plz release
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 15
     environment: renovate
     steps:
@@ -52,7 +52,7 @@ jobs:
     concurrency:
       group: release-plz-pr-${{ github.ref }}
       cancel-in-progress: false
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 15
     environment: renovate
     steps:

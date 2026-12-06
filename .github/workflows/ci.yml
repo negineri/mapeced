@@ -20,7 +20,7 @@ env:
 jobs:
   # フォーマット・lint・ドキュメント・依存脆弱性監査
   lint:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -41,7 +41,7 @@ jobs:
 
   # ユニットテストと非特権の統合テスト（特権が必要なテストはスキップされる）
   test:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -52,7 +52,7 @@ jobs:
 
   # CAP_NET_ADMIN が必要な統合テスト（Network Namespace・Netlink・nftables・tc）
   privileged:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -80,7 +80,7 @@ jobs:
   # テストグループごとに環境を立てて並列実行する（グループは tools/lab/lab.sh の TEST_GROUPS と揃える）
   lab-group:
     name: lab (${{ matrix.group }})
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 30
     strategy:
       fail-fast: false
@@ -120,7 +120,7 @@ jobs:
   lab:
     if: always()
     needs: lab-group
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     steps:
       - name: Check lab results
         env:
