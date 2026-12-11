@@ -237,8 +237,10 @@ where
     let ifindex = crate::netlink::ifindex(ifname)?;
 
     let owned_fd = create_packet_socket(ifindex)?;
-    let async_fd = AsyncFd::new(owned_fd)
-        .map_err(|e| MapEError::CaptureError(format!("AsyncFd::new failed: {e}")))?;
+    // SAFETY: `owned_fd` owns a valid non-blocking file descriptor and is not
+    // replaced or closed while owned by `AsyncFd`.
+    let async_fd = unsafe { AsyncFd::register(owned_fd) }
+        .map_err(|e| MapEError::CaptureError(format!("AsyncFd::register failed: {e}")))?;
 
     let mut buf = vec![0u8; 65535];
     let mut consecutive_errors: u32 = 0;
