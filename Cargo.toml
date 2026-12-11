@@ -36,7 +36,7 @@ depends = "nftables (>= 0.9.3), iproute2"
 
 
 [dependencies]
-tokio = { version = "1.50", features = ["full"] }
+tokio = { version = "1.54", features = ["full"] }
 clap = { version = "4.6", features = ["derive"] }
 thiserror = "2"
 serde = { version = "1", features = ["derive"] }
@@ -58,7 +58,7 @@ futures = "0.3"
 [target.'cfg(target_os = "linux")'.dependencies]
 tracing-journald = "0.3"
 nix = { version = "0.32", features = ["socket", "net"] }
-zbus = { version = "5", default-features = false, features = ["tokio"] }
+zbus = { version = "6", default-features = false, features = ["tokio"] }
 netlink-sys = "0.9"
 libc = "0.2"
 rtnetlink = "0.24"
