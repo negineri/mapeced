@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.1](https://github.com/negineri/mapeced/compare/v0.4.0...v0.4.1) - 2026-12-11
+
+### Fixed
+
+- *(deps)* update tokio, zbus, serde, and rustix and migrate to AsyncFd::register ([#72](https://github.com/negineri/mapeced/pull/72))
+- *(deps)* update rust crate toml to v1 ([#68](https://github.com/negineri/mapeced/pull/68))
+- *(deps)* update rust crate nix to 0.32 ([#64](https://github.com/negineri/mapeced/pull/64))
+
 ## [0.4.0](https://github.com/negineri/mapeced/compare/v0.3.0...v0.4.0) - 2026-12-05
 
 ### Added
