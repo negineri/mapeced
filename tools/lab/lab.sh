@@ -667,6 +667,11 @@ lanclient_lookup() {
     out=$(ce ip netns exec lanclient curl -4 -sS -m 5 "http://${LAB_DNS_NAME}/") \
         || dns_fail "[examples:${label}] HTTP to ${LAB_DNS_NAME} from lanclient (${desc})"
     log "[examples:${label}] ${desc} DNS ${nameserver} -> ISP DNS (${LAB_DNS_NAME} = ${got}, HTTP seen from ${out}): ok"
+    # 大きな応答は TCP で聞き直されるため、TCP でも引けること（use-vc で TCP を強制する）
+    got=$(ce ip netns exec lanclient env RES_OPTIONS=use-vc getent ahostsv4 "$LAB_DNS_NAME" 2>/dev/null | awk 'NR == 1 { print $1 }') || true
+    [ "$got" = "$CORE_INET" ] \
+        || dns_fail "[examples:${label}] ${LAB_DNS_NAME} resolved to '${got}' over TCP via ${desc} ${nameserver}, expected ${CORE_INET}"
+    log "[examples:${label}] ${desc} DNS ${nameserver} over TCP: ok"
 }
 
 # ISP から通知された DNS サーバーが LAN 側で使われることを検査する
