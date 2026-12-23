@@ -271,10 +271,28 @@ p_exclude_max    = 4095
 # - 192.168.1.1: DHCPv4 で LAN 端末へ通知している HGW の LAN 側 IPv4 アドレス。
 # - ::（IPv6 の全アドレス）: RA の RDNSS で通知している HGW の LAN 側リンクローカルアドレス（DNS=_link_local）宛ての
 #   問い合わせを受けるため。IPv6 アドレスを固定で書く必要がない。WAN・トンネル側の 53 番は nftables の input で破棄される。
+#   TCP でも受けるには sysctl.d/bindv6only.conf が必要。
 
 [Resolve]
 DNSStubListenerExtra=192.168.1.1
 DNSStubListenerExtra=::
+```
+
+実ファイル: [`configs/v6plus-mape/sysctl.d/bindv6only.conf`](./configs/v6plus-mape/sysctl.d/bindv6only.conf)
+
+`/etc/sysctl.d/bindv6only.conf` に配置します。無いと、IPv6 では UDP の問い合わせにしか応答しません。
+
+```ini
+# /etc/sysctl.d/bindv6only.conf
+#
+# systemd-resolved の DNSStubListenerExtra=::（resolved/lan.conf）を、IPv6 の TCP でも待ち受けられるようにする。
+#
+# - 既定（0）では :: の待ち受けが IPv4 も含むため、127.0.0.53 や LAN 側 IPv4 アドレスの待ち受けと重なり、
+#   TCP の 53 番だけ開けない（journal に「Another process is already listening on TCP socket ::」が出る）。
+# - 全プロセスに効く。:: だけで待ち受けて IPv4 も受けるつもりのソフトウェアには、0.0.0.0 の待ち受けを別に設定する。
+# - 反映には sysctl -p /etc/sysctl.d/bindv6only.conf の後、systemd-resolved の再起動が必要。
+
+net.ipv6.bindv6only = 1
 ```
 
 ## 5. 適用と動作確認
@@ -288,6 +306,7 @@ sudo mkdir -p /etc/mapeced
 sudo cp docs/examples/configs/v6plus-mape/mapeced.toml /etc/mapeced/config.toml
 sudo mkdir -p /etc/systemd/resolved.conf.d
 sudo cp docs/examples/configs/v6plus-mape/resolved/lan.conf /etc/systemd/resolved.conf.d/lan.conf
+sudo cp docs/examples/configs/v6plus-mape/sysctl.d/bindv6only.conf /etc/sysctl.d/bindv6only.conf
 
 sudo systemctl restart systemd-networkd
 sudo nft -c -f /etc/nftables.conf
@@ -295,6 +314,7 @@ sudo nft -c -f /etc/nftables.conf
 sudo systemctl enable nftables
 sudo systemctl reload-or-restart nftables
 sudo systemctl enable --now mapeced
+sudo sysctl -p /etc/sysctl.d/bindv6only.conf
 sudo systemctl restart systemd-resolved
 ```
 

@@ -51,12 +51,16 @@ ISP から通知された DNS サーバー（IPv6）は、次の経路で LAN �
 
 > **補足**: `systemd-networkd` の RA は `DNS=` を指定しないと RDNSS を広告しません（WAN で受け取った ISP の DNS サーバーを LAN へそのまま中継する機能はありません）。そのため `DNS=_link_local` で HGW 自身を広告し、`systemd-resolved` 経由で ISP の DNS サーバーを使います。`DNSStubListenerExtra=::` は WAN・トンネル側でも待ち受けますが、設定例の `nftables` の input チェインがそれらからの 53 番ポートを破棄します。
 
-Debian 13 の既定状態では `systemd-resolved` が入っておらず、LAN 側で DNS を待ち受けるサービスがありません。各シナリオの `resolved/lan.conf` を配置してください（`dnsmasq` や `unbound` など別の DNS サーバーを使う場合は、ISP の DNS サーバーを転送先に設定してください）。
+> **補足**: `systemd-resolved` は `::` を IPv6 専用にせず待ち受けるため、カーネルの既定のままでは `127.0.0.53` などの IPv4 の待ち受けと重なり、TCP の 53 番だけ開けません（大きな応答を TCP で聞き直せなくなります）。`sysctl.d/bindv6only.conf`（`net.ipv6.bindv6only=1`）で IPv6 専用にして避けます。この設定は全プロセスに効くので、`::` だけで待ち受けて IPv4 も受けるつもりのソフトウェアを追加するときは、`0.0.0.0` の待ち受けも設定してください。
+
+Debian 13 の既定状態では `systemd-resolved` が入っておらず、LAN 側で DNS を待ち受けるサービスがありません。各シナリオの `resolved/lan.conf` と `sysctl.d/bindv6only.conf` を配置してください（`dnsmasq` や `unbound` など別の DNS サーバーを使う場合は、ISP の DNS サーバーを転送先に設定してください）。
 
 ```bash
 sudo apt-get install -y systemd-resolved
 sudo mkdir -p /etc/systemd/resolved.conf.d
 sudo cp docs/examples/configs/<シナリオ>/resolved/lan.conf /etc/systemd/resolved.conf.d/lan.conf
+sudo cp docs/examples/configs/<シナリオ>/sysctl.d/bindv6only.conf /etc/sysctl.d/bindv6only.conf
+sudo sysctl -p /etc/sysctl.d/bindv6only.conf
 sudo systemctl restart systemd-resolved
 ```
 
