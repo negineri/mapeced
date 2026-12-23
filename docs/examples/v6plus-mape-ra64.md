@@ -35,6 +35,7 @@ ISP (NGN) ──[eth0: RA /64]── Debian 13 HGW (mape0) ──[lan0: 192.168.
 ## 4. LAN 向け DNS（`systemd-resolved`）
 
 - `/etc/systemd/resolved.conf.d/lan.conf` → [`lan.conf`](configs/v6plus-mape-ra64/resolved/lan.conf)
+- `/etc/sysctl.d/bindv6only.conf` → [`bindv6only.conf`](configs/v6plus-mape-ra64/sysctl.d/bindv6only.conf)（IPv6 の TCP でも DNS を受けるための設定）
 
 ISP から通知された DNS サーバーへ LAN 側の名前解決を転送します（[README](README.md#lan-向け-dns) を参照）。IPv6 の RDNSS は `networkd` ではなく `radvd`（`lan-ipv6-relay` が生成する設定）が広告します。
 

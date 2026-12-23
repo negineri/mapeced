@@ -73,5 +73,6 @@ interface_id     = "::12:3456:789a:bc00"
 ## 4. LAN 向け DNS（`systemd-resolved`）
 
 - `/etc/systemd/resolved.conf.d/lan.conf` → [`lan.conf`](configs/multi-tunnel-vlan/resolved/lan.conf)
+- `/etc/sysctl.d/bindv6only.conf` → [`bindv6only.conf`](configs/multi-tunnel-vlan/sysctl.d/bindv6only.conf)（IPv6 の TCP でも DNS を受けるための設定）
 
 ISP から通知された DNS サーバーへ LAN 側の名前解決を転送します（[README](README.md#lan-向け-dns) を参照）。

@@ -576,7 +576,8 @@ examples_reset_ce() {
     ce rm -rf /run/systemd/resolved.conf.d /etc/netns/lanclient /run/systemd/networkd.conf.d
     # networkd は設定を外しても sysctl を戻さないため、設定例の forwarding.conf が転送を有効にすることを検査できるよう戻す
     ce sysctl -qw net.ipv4.conf.all.forwarding=0 net.ipv4.conf.default.forwarding=0 \
-        net.ipv6.conf.all.forwarding=0 net.ipv6.conf.default.forwarding=0 >/dev/null 2>&1 || true
+        net.ipv6.conf.all.forwarding=0 net.ipv6.conf.default.forwarding=0 \
+        net.ipv6.bindv6only=0 >/dev/null 2>&1 || true
     ce nft delete table inet hgw >/dev/null 2>&1 || true
     ce nft delete table ip hgw_nat >/dev/null 2>&1 || true
     ce ip netns del lanclient >/dev/null 2>&1 || true
@@ -631,11 +632,12 @@ setup_example_lan() {
     ce networkctl reconfigure lan0
 }
 
-# /etc/mapeced-examples/<scenario>/resolved/lan.conf を配置して systemd-resolved を起動する
+# /etc/mapeced-examples/<scenario>/ の resolved/lan.conf と sysctl.d/bindv6only.conf を反映して systemd-resolved を起動する
 install_example_resolved() {
     local scenario=$1
     ce mkdir -p /run/systemd/resolved.conf.d
     ce cp "/etc/mapeced-examples/${scenario}/resolved/lan.conf" /run/systemd/resolved.conf.d/lan.conf
+    ce sysctl -q -p "/etc/mapeced-examples/${scenario}/sysctl.d/bindv6only.conf"
     ce systemctl restart systemd-resolved
 }
 
