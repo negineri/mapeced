@@ -6,7 +6,8 @@ use crate::config::Config;
 use crate::error::MapEError;
 use crate::map::rule::MapeParams;
 use crate::netlink::{addr, tunnel};
-use crate::nftables::manager::{self as nftables, TunnelNftRule};
+use crate::nftables::ruleset::{self, TunnelNftRule};
+use crate::nftables::tc;
 
 use super::state::{AppliedTunnel, DaemonState};
 
@@ -168,9 +169,9 @@ async fn update_tunnel_in_place(
     }
 
     if diff.ports_changed {
-        if let Err(e) = nftables::apply_tc(params, iface).await {
+        if let Err(e) = tc::apply_tc(params, iface).await {
             // tc はポート設定だけに依存するため、更新前の params で元に戻せる
-            let _ = nftables::apply_tc(&applied.params, iface).await;
+            let _ = tc::apply_tc(&applied.params, iface).await;
             error!("failed to update tc for '{iface}': {e}");
             return Err(e);
         }
@@ -195,7 +196,7 @@ async fn sync_nftables(state: &mut DaemonState) -> Result<(), MapEError> {
             params: &applied.params,
         })
         .collect();
-    let result = nftables::apply_ruleset_multi(&rules).await;
+    let result = ruleset::apply_ruleset_multi(&rules).await;
     state.nft_out_of_sync = result.is_err();
     result
 }
@@ -237,7 +238,7 @@ async fn create_tunnel_down_and_configure(
         if let Some(ipv4_addr) = params.ipv4_addr {
             addr::add_ipv4_addr(rtnetlink, tunnel_ifindex, ipv4_addr).await?;
         }
-        nftables::apply_tc(params, iface).await
+        tc::apply_tc(params, iface).await
     }
     .await;
 
@@ -270,7 +271,7 @@ async fn teardown_single_tunnel(
         }
     };
 
-    nftables::cleanup_tc(tunnel_iface).await;
+    tc::cleanup_tc(tunnel_iface).await;
     if let Some(ipv4_addr) = params.ipv4_addr {
         record(
             "addr::del_ipv4_addr",
@@ -310,7 +311,7 @@ pub async fn cleanup(
         }
     }
 
-    let deleted = nftables::delete_table().await;
+    let deleted = ruleset::delete_table().await;
     state.nft_out_of_sync = deleted.is_err();
     if let Err(e) = deleted {
         error!("cleanup step 'nftables::delete_table' failed: {e}");
@@ -329,11 +330,11 @@ pub async fn startup_cleanup(
     config: &Config,
     rtnetlink: &rtnetlink::Handle,
 ) -> Result<(), MapEError> {
-    nftables::delete_table().await?;
+    ruleset::delete_table().await?;
 
     for iface in config.all_tunnel_interfaces() {
         if crate::netlink::ifindex(iface).is_ok() {
-            nftables::cleanup_tc(iface).await;
+            tc::cleanup_tc(iface).await;
             let _ = tunnel::delete_tunnel(rtnetlink, iface).await;
         }
     }

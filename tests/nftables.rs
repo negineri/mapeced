@@ -10,7 +10,7 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 
 use mapeced::map::rule::{MapRule, PortParams};
 use mapeced::netlink::tunnel;
-use mapeced::nftables::manager as nftables;
+use mapeced::nftables::{ruleset, tc};
 
 use common::TestNetns;
 
@@ -94,7 +94,7 @@ async fn nft_01_apply_creates_table_and_chains() {
     tokio::spawn(conn);
 
     let params = nft_params();
-    nftables::apply_ruleset(&params, TNL_NAME)
+    ruleset::apply_ruleset(&params, TNL_NAME)
         .await
         .expect("apply_ruleset failed");
 
@@ -124,7 +124,7 @@ async fn nft_02_apply_contains_port_range() {
     let params = nft_params();
     let port_start = params.port_start;
     let port_end = params.port_end;
-    nftables::apply_ruleset(&params, TNL_NAME)
+    ruleset::apply_ruleset(&params, TNL_NAME)
         .await
         .expect("apply_ruleset failed");
 
@@ -148,7 +148,7 @@ async fn nft_03_delete_table_removes_rules() {
     tokio::spawn(conn);
 
     let params = nft_params();
-    nftables::apply_ruleset(&params, TNL_NAME)
+    ruleset::apply_ruleset(&params, TNL_NAME)
         .await
         .expect("apply_ruleset failed");
 
@@ -158,7 +158,7 @@ async fn nft_03_delete_table_removes_rules() {
         "table should exist before delete"
     );
 
-    nftables::delete_table().await.expect("delete_table failed");
+    ruleset::delete_table().await.expect("delete_table failed");
 
     // テーブルが消えたことを確認
     let result = std::process::Command::new("nft")
@@ -181,10 +181,10 @@ async fn nft_04_apply_is_idempotent() {
 
     let params = nft_params();
 
-    nftables::apply_ruleset(&params, TNL_NAME)
+    ruleset::apply_ruleset(&params, TNL_NAME)
         .await
         .expect("first apply failed");
-    nftables::apply_ruleset(&params, TNL_NAME)
+    ruleset::apply_ruleset(&params, TNL_NAME)
         .await
         .expect("second apply failed (idempotency)");
 
@@ -234,10 +234,10 @@ async fn nft_05_second_apply_replaces_old_rules() {
 
     // パラメータが異なることを前提とする
     assert_ne!(old_port_start, new_port_start, "params should differ");
-    nftables::apply_ruleset(&params1, TNL_NAME)
+    ruleset::apply_ruleset(&params1, TNL_NAME)
         .await
         .expect("first apply failed");
-    nftables::apply_ruleset(&params2, TNL_NAME)
+    ruleset::apply_ruleset(&params2, TNL_NAME)
         .await
         .expect("second apply failed");
 
@@ -271,7 +271,7 @@ async fn tc_01_apply_creates_qdisc() {
         .expect("ensure_tunnel failed");
 
     let params = nft_params();
-    nftables::apply_tc(&params, TNL_NAME)
+    tc::apply_tc(&params, TNL_NAME)
         .await
         .expect("apply_tc failed");
 
@@ -295,7 +295,7 @@ async fn tc_02_apply_creates_filters() {
         .expect("ensure_tunnel failed");
 
     let params = nft_params();
-    nftables::apply_tc(&params, TNL_NAME)
+    tc::apply_tc(&params, TNL_NAME)
         .await
         .expect("apply_tc failed");
 
@@ -319,7 +319,7 @@ async fn tc_03_cleanup_removes_qdisc() {
         .expect("ensure_tunnel failed");
 
     let params = nft_params();
-    nftables::apply_tc(&params, TNL_NAME)
+    tc::apply_tc(&params, TNL_NAME)
         .await
         .expect("apply_tc failed");
     assert!(
@@ -327,7 +327,7 @@ async fn tc_03_cleanup_removes_qdisc() {
         "clsact should exist before cleanup"
     );
 
-    nftables::cleanup_tc(TNL_NAME).await;
+    tc::cleanup_tc(TNL_NAME).await;
 
     assert!(
         !tc_qdisc_show(TNL_NAME).contains("clsact"),
@@ -349,10 +349,10 @@ async fn tc_04_apply_is_idempotent() {
 
     let params = nft_params();
 
-    nftables::apply_tc(&params, TNL_NAME)
+    tc::apply_tc(&params, TNL_NAME)
         .await
         .expect("first apply_tc failed");
-    nftables::apply_tc(&params, TNL_NAME)
+    tc::apply_tc(&params, TNL_NAME)
         .await
         .expect("second apply_tc failed (idempotency)");
 

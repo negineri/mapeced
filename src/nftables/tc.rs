@@ -1,226 +1,12 @@
-use std::fmt;
-use std::process::Stdio;
+//! C 空間 ⇔ S 空間のポート変換を行う tc フィルタの生成・適用・削除。
 
-use tokio::io::AsyncWriteExt;
-use tokio::process::Command;
+use std::fmt;
 
 use crate::error::MapEError;
 use crate::map::rule::MapeParams;
 
-/// mapeced が管理する nftables テーブル名（`ip` ファミリ）
-pub const TABLE_NAME: &str = "mapeced";
-
-/// 外部コマンド実行の失敗
-#[derive(Debug)]
-enum CmdError {
-    /// 起動・入出力に失敗した
-    Io(std::io::Error),
-    /// 非 0 で終了した（stderr を保持）
-    Failed(String),
-}
-
-impl fmt::Display for CmdError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            CmdError::Io(e) => write!(f, "{e}"),
-            CmdError::Failed(stderr) => write!(f, "{}", stderr.trim_end()),
-        }
-    }
-}
-
-/// 外部コマンドを実行する。`stdin` を渡した場合は標準入力に書き込む。
-async fn run_cmd(program: &str, args: &[&str], stdin: Option<&[u8]>) -> Result<(), CmdError> {
-    let mut child = Command::new(program)
-        .args(args)
-        .stdin(if stdin.is_some() {
-            Stdio::piped()
-        } else {
-            Stdio::null()
-        })
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(CmdError::Io)?;
-
-    if let (Some(input), Some(mut pipe)) = (stdin, child.stdin.take()) {
-        pipe.write_all(input).await.map_err(CmdError::Io)?;
-        // drop で EOF を送る
-    }
-
-    let output = child.wait_with_output().await.map_err(CmdError::Io)?;
-    if output.status.success() {
-        Ok(())
-    } else {
-        Err(CmdError::Failed(
-            String::from_utf8_lossy(&output.stderr).into_owned(),
-        ))
-    }
-}
-
-/// `nft delete table` の stderr が「テーブルが存在しない」ことを示すか
-fn is_table_missing(stderr: &str) -> bool {
-    stderr.contains("No such file or directory") || stderr.contains("No such table")
-}
-
-/// `generate_ruleset_multi` / `apply_ruleset_multi` に渡す 1 トンネル分の定義
-pub struct TunnelNftRule<'a> {
-    pub tunnel_iface: &'a str,
-    pub params: &'a MapeParams,
-}
-
-/// 複数トンネル分の nftables ルールセット文字列を生成する（副作用なし・テスト可能）。
-///
-/// 静的設定で済む TCP MSS クランプおよびポート制限のない SNAT（固定 IP / DS-Lite）は
-/// 利用者の `nftables` 設定に委ね、`mapeced` はポート制限付き MAP-E トンネル（`psid_len > 0`）
-/// に必要な動的ルールのみを `table ip mapeced` として生成する。
-///
-/// - `mapeced-mark`: `psid_offset > 0`（tc 使用）のトンネルが 1 つ以上ある場合のみ生成し、
-///   該当トンネルの `oifname` のみに fwmark 下位 8 bit を付与する
-/// - `mapeced-snat`: ポート制限付き MAP-E トンネル（`psid_len > 0`）の `oifname` に対して
-///   動的に算出した `<CE IPv4>:<port_start>-<port_end>` への SNAT を生成する
-///
-/// 対象となるポート制限付きトンネルが無い場合は空文字列を返す（[`apply_ruleset_multi`] はテーブルを削除する）。
-pub fn generate_ruleset_multi(tunnels: &[TunnelNftRule<'_>]) -> String {
-    let table = TABLE_NAME;
-    let mut mark_rules = String::new();
-    let mut snat_rules = String::new();
-
-    let (tcp, udp, icmp) = (
-        mark::EGRESS_TCP,
-        mark::EGRESS_UDP,
-        mark::EGRESS_ICMP_ECHO_REQUEST,
-    );
-
-    for t in tunnels {
-        let iface = t.tunnel_iface;
-        let params = t.params;
-
-        if params.is_unrestricted() {
-            continue;
-        }
-
-        if params.psid_offset > 0 {
-            // IHL == 5（IP オプションなし・20 バイト）かつ非フラグメント（offset == 0）のみマークする。
-            // 2 番目以降のフラグメントや IP オプション付きパケットを tc pedit が offset 20/24 で誤書き換えしないため。
-            mark_rules.push_str(&format!(
-                "\t\toifname \"{iface}\" ip hdrlength 5 ip frag-off & 0x1fff == 0 meta l4proto tcp mark set mark & 0xffffff00 | {tcp:#04x} counter\n\
-                \t\toifname \"{iface}\" ip hdrlength 5 ip frag-off & 0x1fff == 0 meta l4proto udp mark set mark & 0xffffff00 | {udp:#04x} counter\n\
-                \t\toifname \"{iface}\" ip hdrlength 5 ip frag-off & 0x1fff == 0 ip protocol icmp icmp type {{ echo-request }} mark set mark & 0xffffff00 | {icmp:#04x} counter\n"
-            ));
-        }
-
-        if let Some(ipv4_addr) = params.ipv4_addr {
-            snat_rules.push_str(&format!(
-                "\t\toifname \"{iface}\" meta l4proto {{ tcp, udp, icmp }} counter snat to {ipv4_addr}:{}-{}\n",
-                params.port_start, params.port_end
-            ));
-        }
-    }
-
-    if mark_rules.is_empty() && snat_rules.is_empty() {
-        return String::new();
-    }
-
-    let mark_chain = if mark_rules.is_empty() {
-        String::new()
-    } else {
-        format!(
-            "\tchain {table}-mark {{\n\
-            \t\ttype filter hook postrouting priority filter - 5; policy accept;\n\
-            {mark_rules}\
-            \t}}\n"
-        )
-    };
-
-    let snat_chain = if snat_rules.is_empty() {
-        String::new()
-    } else {
-        format!(
-            "\tchain {table}-snat {{\n\
-            \t\ttype nat hook postrouting priority srcnat - 5; policy accept;\n\
-            {snat_rules}\
-            \t}}\n"
-        )
-    };
-
-    format!(
-        "table ip {table}\n\
-        flush table ip {table}\n\
-        table ip {table} {{\n\
-        {mark_chain}\
-        {snat_chain}\
-        }}\n"
-    )
-}
-
-/// 単一トンネル用のルールセット文字列を生成する（[`generate_ruleset_multi`] のラッパー）。
-pub fn generate_ruleset(params: &MapeParams, tunnel_iface: &str) -> String {
-    generate_ruleset_multi(&[TunnelNftRule {
-        tunnel_iface,
-        params,
-    }])
-}
-
-/// 複数トンネル分のルールセットを `nft -f -` で原子的に適用する。
-/// ポート制限付きトンネルが無い場合は `table ip mapeced` を削除する。
-pub async fn apply_ruleset_multi(tunnels: &[TunnelNftRule<'_>]) -> Result<(), MapEError> {
-    let ruleset = generate_ruleset_multi(tunnels);
-    if ruleset.is_empty() {
-        return delete_table().await;
-    }
-    run_cmd("nft", &["-f", "-"], Some(ruleset.as_bytes()))
-        .await
-        .map_err(|e| MapEError::NftError(format!("nft -f failed: {e}")))
-}
-
-/// 単一トンネル用のルールセットを `nft -f -` で原子的に適用する。
-pub async fn apply_ruleset(params: &MapeParams, tunnel_iface: &str) -> Result<(), MapEError> {
-    apply_ruleset_multi(&[TunnelNftRule {
-        tunnel_iface,
-        params,
-    }])
-    .await
-}
-
-/// テーブルを削除する。テーブルが存在しない場合は成功とみなす。
-pub async fn delete_table() -> Result<(), MapEError> {
-    match run_cmd("nft", &["delete", "table", "ip", TABLE_NAME], None).await {
-        Ok(()) => Ok(()),
-        Err(CmdError::Failed(stderr)) if is_table_missing(&stderr) => Ok(()),
-        Err(e) => Err(MapEError::NftError(format!("nft delete table failed: {e}"))),
-    }
-}
-
-/// nftables と tc で共有するパケットマーク（fwmark の下位 8 ビット）
-///
-/// egress は nftables の `mapeced-mark` チェインで、ingress は tc の `skbedit` で付与する。
-/// TCP と UDP は最下位ビットだけが異なるため、[`mark::TCP_UDP_MASK`] で両方にマッチできる。
-pub mod mark {
-    /// egress TCP（C 空間 → S 空間変換対象）
-    pub const EGRESS_TCP: u32 = 0x54;
-    /// egress UDP（C 空間 → S 空間変換対象）
-    pub const EGRESS_UDP: u32 = 0x55;
-    /// egress ICMP echo request
-    pub const EGRESS_ICMP_ECHO_REQUEST: u32 = 0x59;
-    /// ingress TCP（S 空間 → C 空間変換対象）
-    pub const INGRESS_TCP: u32 = 0x64;
-    /// ingress UDP（S 空間 → C 空間変換対象）
-    pub const INGRESS_UDP: u32 = 0x65;
-    /// ingress ICMP echo reply
-    pub const INGRESS_ICMP_ECHO_REPLY: u32 = 0x69;
-    /// ingress ICMP destination unreachable（type 3）
-    pub const INGRESS_ICMP_DEST_UNREACH: u32 = 0x79;
-    /// ingress ICMP time exceeded（type 11）
-    pub const INGRESS_ICMP_TIME_EXCEEDED: u32 = 0x89;
-
-    /// TCP / UDP のマークを 1 つのフィルタでまとめてマッチするマスク
-    pub const TCP_UDP_MASK: u32 = 0xfe;
-    /// 1 種類のマークだけにマッチするマスク
-    pub const EXACT_MASK: u32 = 0xff;
-
-    const _: () = assert!(EGRESS_TCP & TCP_UDP_MASK == EGRESS_UDP & TCP_UDP_MASK);
-    const _: () = assert!(INGRESS_TCP & TCP_UDP_MASK == INGRESS_UDP & TCP_UDP_MASK);
-}
+use super::command::run_cmd;
+use super::mark;
 
 /// tc フィルタの方向
 #[derive(Clone, Copy)]
@@ -642,183 +428,8 @@ mod tests {
     use std::net::{Ipv4Addr, Ipv6Addr};
 
     use super::*;
-    use crate::map::rule::MapeParams;
+    use crate::nftables::test_params::{make_psid_offset_zero_params, make_v6plus_params};
 
-    #[test]
-    fn test_is_table_missing() {
-        assert!(is_table_missing(
-            "Error: Could not process rule: No such file or directory\ndelete table ip mapeced\n"
-        ));
-        // 権限不足など、テーブル不在以外の失敗は無視しない
-        assert!(!is_table_missing(
-            "Error: Could not process rule: Operation not permitted\n"
-        ));
-    }
-
-    fn make_v6plus_params(psid: u16, a_min: u16) -> MapeParams {
-        // v6プラス固定パラメータ: psid_offset=4, psid_len=8, M=4
-        // port_start/port_end は calc_continuous_range に準拠
-        // PORT_START = (1<<15) + (a_min<<4)
-        let port_start = (1u16 << 15) + (a_min << 4);
-        // PORT_END = PORT_START + (16 - a_min) * 16 - 1
-        let num_blocks = 16u32 - a_min as u32;
-        let port_end = (port_start as u32 + num_blocks * 16 - 1) as u16;
-
-        MapeParams {
-            ipv4_addr: Some(Ipv4Addr::new(192, 0, 2, 1)),
-            ce_ipv6_addr: Ipv6Addr::UNSPECIFIED,
-            br_ipv6_addr: Ipv6Addr::UNSPECIFIED,
-            psid_offset: 4,
-            psid_len: 8,
-            psid,
-            port_start,
-            port_end,
-            manage_wan_ipv6: true,
-        }
-    }
-
-    fn make_psid_offset_zero_params() -> MapeParams {
-        MapeParams {
-            ipv4_addr: Some(Ipv4Addr::new(192, 0, 2, 1)),
-            ce_ipv6_addr: Ipv6Addr::UNSPECIFIED,
-            br_ipv6_addr: Ipv6Addr::UNSPECIFIED,
-            psid_offset: 0,
-            psid_len: 8,
-            psid: 5,
-            port_start: 1280,
-            port_end: 1535,
-            manage_wan_ipv6: true,
-        }
-    }
-
-    // ─── nftables テスト ────────────────────────────────────────────────────
-
-    #[test]
-    fn test_generate_ruleset_v6plus() {
-        let params = make_v6plus_params(5, 1);
-        let ruleset = generate_ruleset(&params, "ip6tnl0");
-
-        // 単一トランザクションで原子置換するヘッダーが先頭にあること
-        assert!(
-            ruleset.starts_with("table ip mapeced\nflush table ip mapeced\ntable ip mapeced {\n"),
-            "ruleset = {ruleset}"
-        );
-        // テーブル名・チェーン・フックが含まれること（MSS クランプは利用者 nftables の責務のため含まない）
-        assert!(!ruleset.contains("chain mapeced-clamp"));
-        assert!(ruleset.contains("chain mapeced-mark"));
-        assert!(ruleset.contains("type nat hook postrouting priority srcnat"));
-
-        // mapeced-mark に IHL == 5 および非フラグメント条件が含まれること
-        assert!(
-            ruleset.contains(
-                "oifname \"ip6tnl0\" ip hdrlength 5 ip frag-off & 0x1fff == 0 meta l4proto tcp"
-            ),
-            "ruleset = {ruleset}"
-        );
-        assert!(
-            ruleset.contains(
-                "oifname \"ip6tnl0\" ip hdrlength 5 ip frag-off & 0x1fff == 0 meta l4proto udp"
-            ),
-            "ruleset = {ruleset}"
-        );
-        assert!(
-            ruleset.contains(
-                "oifname \"ip6tnl0\" ip hdrlength 5 ip frag-off & 0x1fff == 0 ip protocol icmp"
-            ),
-            "ruleset = {ruleset}"
-        );
-
-        // SNAT ルール: ce_ipv4 と port_start-port_end
-        // port_start = 32784, port_end = 33023
-        assert!(
-            ruleset.contains("snat to 192.0.2.1:32784-33023"),
-            "ruleset = {ruleset}"
-        );
-
-        // tunnel_iface が正しく埋め込まれること
-        assert!(ruleset.contains("oifname \"ip6tnl0\""));
-    }
-
-    #[test]
-    fn test_generate_ruleset_fixed_ip_generates_empty_ruleset() {
-        // 固定 IP（ポート制限なし）は利用者の nftables（masquerade / snat / MSS クランプ）に委ねるため空
-        for ipv4 in [Some(Ipv4Addr::new(203, 0, 113, 10)), None] {
-            let params = MapeParams::fixed_ip(
-                "2001:db8:1:2300::".parse().unwrap(),
-                56,
-                ipv4,
-                "2001:db8:ffff::65".parse().unwrap(),
-                0x0012_3456_789a_bc00,
-            )
-            .unwrap();
-            assert!(generate_ruleset(&params, "fixip0").is_empty());
-            assert!(generate_tc_commands(&params, "fixip0").is_empty());
-        }
-    }
-
-    #[test]
-    fn test_generate_ruleset_dslite_generates_empty_ruleset() {
-        let params = MapeParams::dslite(
-            "2404:8e00:1234:5600::100".parse().unwrap(),
-            "2404:8e00::feed:100".parse().unwrap(),
-            Ipv4Addr::new(192, 0, 0, 2),
-        );
-        assert!(generate_ruleset(&params, "dslite0").is_empty());
-        assert!(generate_tc_commands(&params, "dslite0").is_empty());
-    }
-
-    #[test]
-    fn test_generate_ruleset_psid_offset_zero_omits_mark_chain() {
-        let params = make_psid_offset_zero_params();
-        let ruleset = generate_ruleset(&params, "ip6tnl1");
-
-        assert!(ruleset.contains("table ip mapeced"));
-        assert!(ruleset.contains("snat to 192.0.2.1:1280-1535"));
-        assert!(ruleset.contains("oifname \"ip6tnl1\""));
-        assert!(
-            !ruleset.contains("mapeced-mark"),
-            "psid_offset == 0 should not generate mapeced-mark chain:\n{ruleset}"
-        );
-    }
-
-    #[test]
-    fn test_generate_ruleset_multi_mape_and_fixed_ip() {
-        let mape = make_v6plus_params(5, 1);
-        let fixed = MapeParams::fixed_ip(
-            "2001:db8:1:2300::".parse().unwrap(),
-            56,
-            Some(Ipv4Addr::new(203, 0, 113, 10)),
-            "2001:db8:ffff::65".parse().unwrap(),
-            0x0012_3456_789a_bc00,
-        )
-        .unwrap();
-
-        let ruleset = generate_ruleset_multi(&[
-            TunnelNftRule {
-                tunnel_iface: "mape0",
-                params: &mape,
-            },
-            TunnelNftRule {
-                tunnel_iface: "fixip0",
-                params: &fixed,
-            },
-        ]);
-
-        // MAP-E（ポート制限あり）の mark と SNAT のみが生成され、固定 IP（fixip0）および MSS clamp は含まれない
-        assert!(!ruleset.contains("chain mapeced-clamp"));
-        assert!(ruleset.contains("chain mapeced-mark"));
-        assert!(ruleset.contains("oifname \"mape0\" ip hdrlength 5"));
-        assert!(ruleset.contains(
-            "oifname \"mape0\" meta l4proto { tcp, udp, icmp } counter snat to 192.0.2.1:32784-33023\n"
-        ));
-        assert!(!ruleset.contains("fixip0"));
-
-        // 空の場合は空文字列
-        assert!(generate_ruleset_multi(&[]).is_empty());
-    }
-
-    // ─── tc テスト ─────────────────────────────────────────────────────
-    //
     // v6プラス固定値: psid_offset=4, psid_len=8, M=4
     //   psid_val  = psid << 4
     //   psid_mask = 0x0ff0
@@ -880,6 +491,33 @@ mod tests {
         let cmds = generate_tc_commands(&params, "ip6tnl0");
         assert!(cmds.is_empty());
         assert!(generate_tc_batch(&params, "ip6tnl0").is_empty());
+    }
+
+    #[test]
+    fn test_generate_tc_commands_unrestricted_returns_empty() {
+        // 固定 IP・DS-Lite（ポート制限なし）ではポート変換が不要
+        let fixed_ip = |ipv4| {
+            MapeParams::fixed_ip(
+                "2001:db8:1:2300::".parse().unwrap(),
+                56,
+                ipv4,
+                "2001:db8:ffff::65".parse().unwrap(),
+                0x0012_3456_789a_bc00,
+            )
+            .unwrap()
+        };
+        let dslite = MapeParams::dslite(
+            "2404:8e00:1234:5600::100".parse().unwrap(),
+            "2404:8e00::feed:100".parse().unwrap(),
+            Ipv4Addr::new(192, 0, 0, 2),
+        );
+        for params in [
+            fixed_ip(Some(Ipv4Addr::new(203, 0, 113, 10))),
+            fixed_ip(None),
+            dslite,
+        ] {
+            assert!(generate_tc_commands(&params, "tnl0").is_empty());
+        }
     }
 
     #[test]
@@ -1321,14 +959,6 @@ mod tests {
             ["filter", "add", "dev", "ip6tnl0", "egress", "pref", "100"]
         );
         assert_eq!(cmds[0].to_string(), "tc qdisc add dev ip6tnl0 clsact");
-    }
-
-    #[test]
-    fn test_generate_ruleset_uses_shared_marks() {
-        let ruleset = generate_ruleset(&make_v6plus_params(5, 1), "ip6tnl0");
-        assert!(ruleset.contains("meta l4proto tcp mark set mark & 0xffffff00 | 0x54 counter"));
-        assert!(ruleset.contains("meta l4proto udp mark set mark & 0xffffff00 | 0x55 counter"));
-        assert!(ruleset.contains("mark set mark & 0xffffff00 | 0x59 counter"));
     }
 
     // ── PSID 埋め込み確認 ────────────────────────────────────────────────────

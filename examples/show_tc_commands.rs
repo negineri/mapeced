@@ -8,7 +8,7 @@
 use std::net::{Ipv4Addr, Ipv6Addr};
 
 use mapeced::map::rule::MapeParams;
-use mapeced::nftables::manager::generate_tc_commands;
+use mapeced::nftables::tc::generate_tc_commands;
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
