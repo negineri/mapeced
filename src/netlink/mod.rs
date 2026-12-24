@@ -15,3 +15,8 @@ pub fn ifindex(name: &str) -> Result<u32, MapEError> {
         reason: e.to_string(),
     })
 }
+
+/// rtnetlink の失敗を [`MapEError::NetlinkError`] に変換する（`map_err` 用）
+pub(crate) fn netlink_error(e: impl std::fmt::Display) -> MapEError {
+    MapEError::NetlinkError(e.to_string())
+}

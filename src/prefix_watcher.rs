@@ -26,8 +26,9 @@ use std::net::Ipv6Addr;
 
 use serde::Deserialize;
 
-use crate::config::{Ipv6PrefixFilter, PrefixSource};
+use crate::config::{Ipv6PrefixFilter, PrefixSource, is_routable_global_prefix};
 use crate::error::MapEError;
+use crate::map::calc::mask_ipv6_prefix;
 
 /// Linux の `AF_INET6`
 const AF_INET6: i32 = 10;
@@ -144,6 +145,13 @@ struct DescribeLink {
     routes: Vec<LinkRoute>,
 }
 
+impl DescribeLink {
+    fn parse(json: &str) -> Result<Self, MapEError> {
+        serde_json::from_str(json)
+            .map_err(|e| MapEError::DbusError(format!("DescribeLink JSON parse failed: {e}")))
+    }
+}
+
 #[derive(Debug, Deserialize)]
 struct Dhcpv6Client {
     #[serde(rename = "Prefixes", default)]
@@ -190,6 +198,35 @@ struct LinkAddress {
     config_state: Option<String>,
 }
 
+impl LinkAddress {
+    fn has_flag(&self, bit: u32, name: &str) -> bool {
+        self.flags.is_some_and(|f| (f & bit) != 0)
+            || self
+                .flags_string
+                .as_deref()
+                .is_some_and(|s| s.split(',').any(|part| part == name))
+    }
+
+    /// グローバルスコープの IPv6 アドレスで、削除中・DAD 失敗・valid lifetime 失効のいずれでもないか
+    fn is_valid_global_ipv6(&self, now_boottime_usec: Option<u64>) -> bool {
+        let valid_lifetime = self.valid_lifetime_usec.or(self.valid_lifetime_usec_compat);
+        self.family == Some(AF_INET6)
+            && !is_removing(self.config_state.as_deref())
+            && self.scope.is_none_or(|s| s == RT_SCOPE_UNIVERSE)
+            && !self.has_flag(IFA_F_DADFAILED, "dadfailed")
+            && !is_expired(valid_lifetime, now_boottime_usec)
+    }
+
+    /// `IFA_F_DEPRECATED` または preferred lifetime 切れか
+    fn is_deprecated(&self, now_boottime_usec: Option<u64>) -> bool {
+        let preferred_lifetime = self
+            .preferred_lifetime_usec
+            .or(self.preferred_lifetime_usec_compat);
+        self.has_flag(IFA_F_DEPRECATED, "deprecated")
+            || is_expired(preferred_lifetime, now_boottime_usec)
+    }
+}
+
 #[derive(Debug, Deserialize)]
 struct LinkRoute {
     #[serde(rename = "Family")]
@@ -210,38 +247,18 @@ struct LinkRoute {
     config_state: Option<String>,
 }
 
-/// ホストビットを 0 に落として正規化した IPv6 プレフィックスを返す。
-pub fn mask_ipv6_prefix(addr: Ipv6Addr, prefix_len: u8) -> Ipv6Addr {
-    if prefix_len == 0 {
-        return Ipv6Addr::UNSPECIFIED;
+impl LinkRoute {
+    /// RA 由来で有効な、ゲートウェイなしの IPv6 ユニキャスト経路（オンリンク経路）か
+    ///
+    /// ゲートウェイが付いている経路（デフォルト経路や RFC 4191 RIO）は含めない。
+    fn is_valid_ra_onlink(&self, now_boottime_usec: Option<u64>) -> bool {
+        self.family == Some(AF_INET6)
+            && self.config_source.as_deref() == Some("NDisc")
+            && !is_removing(self.config_state.as_deref())
+            && !has_gateway(self.gateway.as_deref())
+            && self.route_type.is_none_or(|t| t == RTN_UNICAST)
+            && !is_expired(self.lifetime_usec, now_boottime_usec)
     }
-    if prefix_len >= 128 {
-        return addr;
-    }
-    let mask = !0u128 << (128 - u32::from(prefix_len));
-    Ipv6Addr::from(u128::from_be_bytes(addr.octets()) & mask)
-}
-
-/// グローバルユニキャスト IPv6 プレフィックスとして利用可能か判定する。
-///
-/// リンクローカル（`fe80::/10`）、ULA（`fc00::/7`）、サイトローカル（`fec0::/10`）、
-/// マルチキャスト（`ff00::/8`）、未指定（`::`）、ループバック（`::1`）、
-/// IPv4 射影アドレス（`::ffff:0:0/96`）を除外する。
-fn is_routable_global_prefix(addr: Ipv6Addr) -> bool {
-    if addr.is_unspecified()
-        || addr.is_loopback()
-        || addr.is_multicast()
-        || addr.is_unicast_link_local()
-        || addr.is_unique_local()
-        || addr.to_ipv4_mapped().is_some()
-    {
-        return false;
-    }
-    // 廃止されたサイトローカル（fec0::/10）を除外
-    if (addr.segments()[0] & 0xffc0) == 0xfec0 {
-        return false;
-    }
-    true
 }
 
 /// systemd の `CLOCK_BOOTTIME` タイムスタンプ（μs）が失効・0 かどうかを判定する。
@@ -261,17 +278,80 @@ fn is_removing(config_state: Option<&str>) -> bool {
     config_state.is_some_and(|s| s.split(',').any(|part| part == "removing"))
 }
 
-fn has_flag(flags: Option<u32>, flags_string: Option<&str>, bit: u32, name: &str) -> bool {
-    flags.is_some_and(|f| (f & bit) != 0)
-        || flags_string.is_some_and(|s| s.split(',').any(|part| part == name))
-}
-
 fn has_gateway(gateway: Option<&[u8]>) -> bool {
     gateway.is_some_and(|bytes| bytes.iter().any(|&b| b != 0))
 }
 
 fn parse_ipv6_bytes(bytes: &[u8]) -> Option<Ipv6Addr> {
     <[u8; 16]>::try_from(bytes).ok().map(Ipv6Addr::from)
+}
+
+/// 候補の一覧をログ表示用に `, ` 区切りで連結する。
+pub(crate) fn format_candidates<T: fmt::Display>(candidates: &[T]) -> String {
+    candidates
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// 取得元 1 種類分のプレフィックスを、deprecated かどうかで分けて集める。
+///
+/// 要素は `(プレフィックス長, 正規化済みアドレス)` で、この順にソートされる。
+#[derive(Default)]
+struct PrefixSet {
+    active: BTreeSet<(u8, Ipv6Addr)>,
+    deprecated: BTreeSet<(u8, Ipv6Addr)>,
+}
+
+impl PrefixSet {
+    /// 利用可能なグローバルプレフィックス（長さ 1..=64）であれば正規化して追加する。
+    fn insert(&mut self, addr: &[u8], len: u8, deprecated: bool) {
+        let Some(key) = Self::normalize(addr, len) else {
+            return;
+        };
+        if deprecated {
+            self.deprecated.insert(key);
+        } else {
+            self.active.insert(key);
+        }
+    }
+
+    /// deprecated としてのみ観測されたプレフィックスを除き、非 deprecated として追加する。
+    fn insert_active_unless_deprecated(&mut self, addr: &[u8], len: u8) {
+        if let Some(key) = Self::normalize(addr, len)
+            && !self.deprecated.contains(&key)
+        {
+            self.active.insert(key);
+        }
+    }
+
+    fn normalize(addr: &[u8], len: u8) -> Option<(u8, Ipv6Addr)> {
+        if !(1..=64).contains(&len) {
+            return None;
+        }
+        let masked = mask_ipv6_prefix(parse_ipv6_bytes(addr)?, len);
+        is_routable_global_prefix(masked).then_some((len, masked))
+    }
+
+    /// 非 deprecated、deprecated のみ、の順に候補を並べる。両方にあるものは非 deprecated とみなす。
+    fn into_candidates(self, origin: PrefixOrigin) -> Vec<PrefixCandidate> {
+        let candidate = |&(len, addr): &(u8, Ipv6Addr), deprecated| PrefixCandidate {
+            addr,
+            len,
+            origin,
+            deprecated,
+        };
+        self.active
+            .iter()
+            .map(|key| candidate(key, false))
+            .chain(
+                self.deprecated
+                    .difference(&self.active)
+                    .map(|key| candidate(key, true)),
+            )
+            .collect()
+    }
 }
 
 /// DS-Lite のトンネル `local` として利用する WAN 側グローバル IPv6 アドレス候補
@@ -328,75 +408,29 @@ pub fn parse_describe_link_wan_addrs_at(
     now_boottime_usec: Option<u64>,
     filter: Option<Ipv6PrefixFilter>,
 ) -> Result<Vec<WanIpv6Candidate>, MapEError> {
-    let desc: DescribeLink = serde_json::from_str(json)
-        .map_err(|e| MapEError::DbusError(format!("DescribeLink JSON parse failed: {e}")))?;
+    let desc = DescribeLink::parse(json)?;
 
     let mut candidates: Vec<WanIpv6Candidate> = Vec::new();
 
     for entry in &desc.addresses {
-        if entry.family != Some(AF_INET6) {
-            continue;
-        }
-        if is_removing(entry.config_state.as_deref()) {
-            continue;
-        }
-        if entry.scope.is_some_and(|s| s != RT_SCOPE_UNIVERSE) {
-            continue;
-        }
-        if has_flag(
-            entry.flags,
-            entry.flags_string.as_deref(),
-            IFA_F_DADFAILED,
-            "dadfailed",
-        ) || has_flag(
-            entry.flags,
-            entry.flags_string.as_deref(),
-            IFA_F_TENTATIVE,
-            "tentative",
-        ) {
-            continue;
-        }
-        let valid_lt = entry
-            .valid_lifetime_usec
-            .or(entry.valid_lifetime_usec_compat);
-        if is_expired(valid_lt, now_boottime_usec) {
+        if !entry.is_valid_global_ipv6(now_boottime_usec)
+            || entry.has_flag(IFA_F_TENTATIVE, "tentative")
+        {
             continue;
         }
         let Some(addr) = parse_ipv6_bytes(&entry.address) else {
             continue;
         };
-        if !is_routable_global_prefix(addr) {
+        if !is_routable_global_prefix(addr) || filter.is_some_and(|f| !f.matches(addr, 128)) {
             continue;
         }
-        if let Some(f) = filter
-            && !f.matches(addr, 128)
-        {
-            continue;
-        }
-
-        let pref_lt = entry
-            .preferred_lifetime_usec
-            .or(entry.preferred_lifetime_usec_compat);
-        let deprecated = has_flag(
-            entry.flags,
-            entry.flags_string.as_deref(),
-            IFA_F_DEPRECATED,
-            "deprecated",
-        ) || is_expired(pref_lt, now_boottime_usec);
-        let temporary = has_flag(
-            entry.flags,
-            entry.flags_string.as_deref(),
-            IFA_F_TEMPORARY,
-            "temporary",
-        );
-        let foreign = entry.config_source.as_deref() == Some("foreign");
 
         candidates.push(WanIpv6Candidate {
             addr,
             prefix_len: entry.prefix_length,
-            deprecated,
-            temporary,
-            foreign,
+            deprecated: entry.is_deprecated(now_boottime_usec),
+            temporary: entry.has_flag(IFA_F_TEMPORARY, "temporary"),
+            foreign: entry.config_source.as_deref() == Some("foreign"),
         });
     }
 
@@ -421,196 +455,60 @@ pub fn parse_describe_link_at(
     json: &str,
     now_boottime_usec: Option<u64>,
 ) -> Result<LinkPrefixes, MapEError> {
-    let desc: DescribeLink = serde_json::from_str(json)
-        .map_err(|e| MapEError::DbusError(format!("DescribeLink JSON parse failed: {e}")))?;
+    let desc = DescribeLink::parse(json)?;
 
     // 1. DHCPv6-PD (IA_PD)
     //    ValidLifetime 失効のみ除外し、PreferredLifetime 切れ（valid 残存）は
     //    deprecated=true として低優先度で保持する（一時的な Renew 失敗時の不要な撤去を防ぐ）。
-    let mut pd_active: BTreeSet<(u8, Ipv6Addr)> = BTreeSet::new();
-    let mut pd_deprecated: BTreeSet<(u8, Ipv6Addr)> = BTreeSet::new();
-    if let Some(client) = desc.dhcpv6_client {
-        for p in client.prefixes {
-            if p.prefix_length == 0 || p.prefix_length > 64 {
-                continue;
-            }
-            if is_expired(p.valid_lifetime_usec, now_boottime_usec) {
-                continue;
-            }
-            let Some(addr) = parse_ipv6_bytes(&p.prefix) else {
-                continue;
-            };
-            let masked = mask_ipv6_prefix(addr, p.prefix_length);
-            if !is_routable_global_prefix(masked) {
-                continue;
-            }
-            if is_expired(p.preferred_lifetime_usec, now_boottime_usec) {
-                pd_deprecated.insert((p.prefix_length, masked));
-            } else {
-                pd_active.insert((p.prefix_length, masked));
-            }
+    let mut pd = PrefixSet::default();
+    for p in desc.dhcpv6_client.iter().flat_map(|c| &c.prefixes) {
+        if !is_expired(p.valid_lifetime_usec, now_boottime_usec) {
+            let deprecated = is_expired(p.preferred_lifetime_usec, now_boottime_usec);
+            pd.insert(&p.prefix, p.prefix_length, deprecated);
         }
     }
-    let pd_deprecated_only: BTreeSet<(u8, Ipv6Addr)> =
-        pd_deprecated.difference(&pd_active).copied().collect();
 
     // 2. RA (NDisc) — Addresses（UseAutonomousPrefix=yes 時）
     //    ValidLifetime 失効のみ除外する。同一プレフィックスに複数の SLAAC アドレス
     //    （通常 + 一時アドレス等）がある場合、1 つでも非 deprecated ならプレフィックス自体は
-    //    preferred（deprecated=false）とみなす。全アドレスが deprecated なプレフィックスは
-    //    ra_deprecated_only に記録し、Routes のオンリンク経路から非 deprecated へ昇格させない
-    //    （valid lifetime が残っている間は deprecated=true の低優先度候補として保持する）。
-    let mut ra_addr_active: BTreeSet<(u8, Ipv6Addr)> = BTreeSet::new();
-    let mut ra_addr_deprecated: BTreeSet<(u8, Ipv6Addr)> = BTreeSet::new();
-
+    //    preferred（deprecated=false）とみなす。
+    let mut ra = PrefixSet::default();
     for entry in &desc.addresses {
-        if entry.family != Some(AF_INET6) {
-            continue;
-        }
-        if entry.config_source.as_deref() != Some("NDisc") {
-            continue;
-        }
-        if is_removing(entry.config_state.as_deref()) {
-            continue;
-        }
-        if entry.prefix_length == 0 || entry.prefix_length > 64 {
-            continue;
-        }
-        if entry.scope.is_some_and(|s| s != RT_SCOPE_UNIVERSE) {
-            continue;
-        }
-        if has_flag(
-            entry.flags,
-            entry.flags_string.as_deref(),
-            IFA_F_DADFAILED,
-            "dadfailed",
-        ) {
-            continue;
-        }
-        let valid_lt = entry
-            .valid_lifetime_usec
-            .or(entry.valid_lifetime_usec_compat);
-        if is_expired(valid_lt, now_boottime_usec) {
-            continue;
-        }
-        let Some(addr) = parse_ipv6_bytes(&entry.address) else {
-            continue;
-        };
-        let masked = mask_ipv6_prefix(addr, entry.prefix_length);
-        if !is_routable_global_prefix(masked) {
-            continue;
-        }
-
-        let pref_lt = entry
-            .preferred_lifetime_usec
-            .or(entry.preferred_lifetime_usec_compat);
-        let deprecated = has_flag(
-            entry.flags,
-            entry.flags_string.as_deref(),
-            IFA_F_DEPRECATED,
-            "deprecated",
-        ) || is_expired(pref_lt, now_boottime_usec);
-
-        if deprecated {
-            ra_addr_deprecated.insert((entry.prefix_length, masked));
-        } else {
-            ra_addr_active.insert((entry.prefix_length, masked));
+        if entry.config_source.as_deref() == Some("NDisc")
+            && entry.is_valid_global_ipv6(now_boottime_usec)
+        {
+            let deprecated = entry.is_deprecated(now_boottime_usec);
+            ra.insert(&entry.address, entry.prefix_length, deprecated);
         }
     }
-
-    let ra_deprecated_only: BTreeSet<(u8, Ipv6Addr)> = ra_addr_deprecated
-        .difference(&ra_addr_active)
-        .copied()
-        .collect();
 
     // 3. RA (NDisc) — オンリンク Routes（UseAutonomousPrefix=no かつ UseOnLinkPrefix=yes 時）
-    //    Gateway が付いている経路（デフォルト経路や RFC 4191 RIO）は除外する。
-    let mut ra_active = ra_addr_active;
+    //    全アドレスが deprecated なプレフィックスは、オンリンク経路があっても非 deprecated へ
+    //    昇格させない（valid lifetime が残っている間は deprecated=true の低優先度候補として保持する）。
     for route in &desc.routes {
-        if route.family != Some(AF_INET6) {
-            continue;
-        }
-        if route.config_source.as_deref() != Some("NDisc") {
-            continue;
-        }
-        if is_removing(route.config_state.as_deref()) {
-            continue;
-        }
-        if has_gateway(route.gateway.as_deref()) {
-            continue;
-        }
-        if route.route_type.is_some_and(|t| t != RTN_UNICAST) {
-            continue;
-        }
-        if route.destination_prefix_length == 0 || route.destination_prefix_length > 64 {
-            continue;
-        }
-        if is_expired(route.lifetime_usec, now_boottime_usec) {
-            continue;
-        }
-        let Some(dst) = parse_ipv6_bytes(&route.destination) else {
-            continue;
-        };
-        let masked = mask_ipv6_prefix(dst, route.destination_prefix_length);
-        if !is_routable_global_prefix(masked) {
-            continue;
-        }
-        let key = (route.destination_prefix_length, masked);
-        if !ra_deprecated_only.contains(&key) {
-            ra_active.insert(key);
+        if route.is_valid_ra_onlink(now_boottime_usec) {
+            ra.insert_active_unless_deprecated(&route.destination, route.destination_prefix_length);
         }
     }
 
-    let dhcpv6_pd = pd_active
-        .into_iter()
-        .map(|(len, addr)| PrefixCandidate {
-            addr,
-            len,
-            origin: PrefixOrigin::Dhcpv6Pd,
-            deprecated: false,
-        })
-        .chain(
-            pd_deprecated_only
-                .into_iter()
-                .map(|(len, addr)| PrefixCandidate {
-                    addr,
-                    len,
-                    origin: PrefixOrigin::Dhcpv6Pd,
-                    deprecated: true,
-                }),
-        )
-        .collect();
-    let ra = ra_active
-        .into_iter()
-        .map(|(len, addr)| PrefixCandidate {
-            addr,
-            len,
-            origin: PrefixOrigin::Ra,
-            deprecated: false,
-        })
-        .chain(
-            ra_deprecated_only
-                .into_iter()
-                .map(|(len, addr)| PrefixCandidate {
-                    addr,
-                    len,
-                    origin: PrefixOrigin::Ra,
-                    deprecated: true,
-                }),
-        )
-        .collect();
-
-    Ok(LinkPrefixes { dhcpv6_pd, ra })
+    Ok(LinkPrefixes {
+        dhcpv6_pd: pd.into_candidates(PrefixOrigin::Dhcpv6Pd),
+        ra: ra.into_candidates(PrefixOrigin::Ra),
+    })
 }
 
 #[cfg(target_os = "linux")]
 mod linux {
+    use std::fmt;
     use std::time::Duration;
 
+    use netlink_sys::{AsyncSocket, AsyncSocketExt};
     use tokio::sync::watch;
+    use tracing::{debug, info, warn};
 
     use super::{
-        PrefixCandidate, WanIpv6Candidate, parse_describe_link_at, parse_describe_link_wan_addrs_at,
+        PrefixCandidate, WanIpv6Candidate, format_candidates, parse_describe_link_at,
+        parse_describe_link_wan_addrs_at,
     };
     use crate::config::{Ipv6PrefixFilter, PrefixSource};
     use crate::error::MapEError;
@@ -666,35 +564,13 @@ mod linux {
             .map_err(|e| MapEError::DbusError(format!("DescribeLink reply decode failed: {e}")))
     }
 
-    /// D-Bus 経由で networkd に問い合わせ、現在の有効な IPv6 プレフィックス候補を返す。
-    async fn query_prefixes(
-        conn: &zbus::Connection,
-        ifindex: u32,
-        source: PrefixSource,
-        filter: Option<Ipv6PrefixFilter>,
-    ) -> Result<Vec<PrefixCandidate>, MapEError> {
-        let json = describe_link_json(conn, ifindex).await?;
-        let prefixes = parse_describe_link_at(&json, now_boottime_usec())?;
-        Ok(prefixes.select(source, filter))
-    }
-
-    /// D-Bus 経由で networkd に問い合わせ、現在の有効な WAN 側グローバル IPv6 アドレス候補を返す。
-    async fn query_wan_addrs(
-        conn: &zbus::Connection,
-        ifindex: u32,
-        filter: Option<Ipv6PrefixFilter>,
-    ) -> Result<Vec<WanIpv6Candidate>, MapEError> {
-        let json = describe_link_json(conn, ifindex).await?;
-        parse_describe_link_wan_addrs_at(&json, now_boottime_usec(), filter)
-    }
-
     /// netlink のルート / アドレス / リンク変化を購読するソケットを作る。
     ///
     /// イベントは再取得のきっかけにしか使わないため、メッセージは解析しない。
     /// （rtnetlink の接続で受けると全メッセージが解析され、新しいカーネルのリンク属性で
     /// netlink-packet-route が警告を出す）
     fn subscribe_netlink() -> Result<netlink_sys::TokioSocket, MapEError> {
-        use netlink_sys::{AsyncSocket, SocketAddr, TokioSocket, protocols::NETLINK_ROUTE};
+        use netlink_sys::{SocketAddr, TokioSocket, protocols::NETLINK_ROUTE};
         use rtnetlink::constants::{RTMGRP_IPV6_IFADDR, RTMGRP_IPV6_ROUTE, RTMGRP_LINK};
 
         let mut socket = TokioSocket::new(NETLINK_ROUTE)
@@ -707,20 +583,21 @@ mod linux {
         Ok(socket)
     }
 
-    /// 指定インターフェースの IPv6 プレフィックス候補（DHCPv6-PD / RA）を監視し、
-    /// 変化があれば `tx` に送る。
+    /// `DescribeLink` の結果を監視し、`parse` で取り出した候補一覧に変化があれば `tx` に送る。
     ///
-    /// プレフィックスがすべて失われた場合は空の `Vec` を送る。
+    /// `parse` には JSON と現在の `CLOCK_BOOTTIME`（μs）を渡す。
+    /// `singular` / `plural` はログに出す候補の呼び名。
+    /// 候補がすべて失われた場合は空の `Vec` を送る。
     /// D-Bus 問い合わせに失敗した場合は状態を変えずにログを出して次の契機を待つ。
-    pub async fn run_prefix_watcher(
+    async fn watch_link<T>(
         ifname: &str,
-        source: PrefixSource,
-        filter: Option<Ipv6PrefixFilter>,
-        tx: watch::Sender<Vec<PrefixCandidate>>,
-    ) -> Result<(), MapEError> {
-        use netlink_sys::{AsyncSocket, AsyncSocketExt};
-        use tracing::{debug, info, warn};
-
+        (singular, plural): (&str, &str),
+        parse: impl Fn(&str, Option<u64>) -> Result<Vec<T>, MapEError>,
+        tx: watch::Sender<Vec<T>>,
+    ) -> Result<(), MapEError>
+    where
+        T: PartialEq + fmt::Display,
+    {
         let ifindex = crate::netlink::ifindex(ifname)?;
 
         let conn = zbus::Connection::system()
@@ -732,18 +609,19 @@ mod linux {
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
         loop {
-            match query_prefixes(&conn, ifindex, source, filter).await {
+            let result = describe_link_json(&conn, ifindex)
+                .await
+                .and_then(|json| parse(&json, now_boottime_usec()));
+            match result {
                 Ok(candidates) => {
                     tx.send_if_modified(|cur| {
                         if *cur == candidates {
                             return false;
                         }
                         if candidates.is_empty() {
-                            info!("IPv6 prefix on {ifname} lost");
+                            info!("{singular} on {ifname} lost");
                         } else {
-                            let list: Vec<String> =
-                                candidates.iter().map(ToString::to_string).collect();
-                            info!("IPv6 prefixes on {ifname}: {}", list.join(", "));
+                            info!("{plural} on {ifname}: {}", format_candidates(&candidates));
                         }
                         *cur = candidates;
                         true
@@ -770,6 +648,20 @@ mod linux {
         }
     }
 
+    /// 指定インターフェースの IPv6 プレフィックス候補（DHCPv6-PD / RA）を監視し、
+    /// 変化があれば `tx` に送る。
+    pub async fn run_prefix_watcher(
+        ifname: &str,
+        source: PrefixSource,
+        filter: Option<Ipv6PrefixFilter>,
+        tx: watch::Sender<Vec<PrefixCandidate>>,
+    ) -> Result<(), MapEError> {
+        let parse = |json: &str, now| {
+            parse_describe_link_at(json, now).map(|prefixes| prefixes.select(source, filter))
+        };
+        watch_link(ifname, ("IPv6 prefix", "IPv6 prefixes"), parse, tx).await
+    }
+
     /// 指定インターフェースの WAN 側グローバル IPv6 アドレス候補（DS-Lite 用）を監視し、
     /// 変化があれば `tx` に送る。
     pub async fn run_wan_addr_watcher(
@@ -777,55 +669,14 @@ mod linux {
         filter: Option<Ipv6PrefixFilter>,
         tx: watch::Sender<Vec<WanIpv6Candidate>>,
     ) -> Result<(), MapEError> {
-        use netlink_sys::{AsyncSocket, AsyncSocketExt};
-        use tracing::{debug, info, warn};
-
-        let ifindex = crate::netlink::ifindex(ifname)?;
-
-        let conn = zbus::Connection::system()
-            .await
-            .map_err(|e| MapEError::DbusError(format!("D-Bus system bus connect failed: {e}")))?;
-
-        let events = subscribe_netlink()?;
-        let mut ticker = tokio::time::interval(POLL_INTERVAL);
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-
-        loop {
-            match query_wan_addrs(&conn, ifindex, filter).await {
-                Ok(candidates) => {
-                    tx.send_if_modified(|cur| {
-                        if *cur == candidates {
-                            return false;
-                        }
-                        if candidates.is_empty() {
-                            info!("WAN IPv6 address on {ifname} lost");
-                        } else {
-                            let list: Vec<String> =
-                                candidates.iter().map(ToString::to_string).collect();
-                            info!("WAN IPv6 addresses on {ifname}: {}", list.join(", "));
-                        }
-                        *cur = candidates;
-                        true
-                    });
-                }
-                Err(e) => warn!("{e}"),
-            }
-
-            tokio::select! {
-                _ = ticker.tick() => {}
-                received = events.recv_from_full() => {
-                    if let Err(e) = received {
-                        return Err(MapEError::NetlinkError(format!("netlink receive failed: {e}")));
-                    }
-                    tokio::time::sleep(DEBOUNCE).await;
-                    let mut drained = 0usize;
-                    while events.socket_ref().recv_from_full().is_ok() {
-                        drained += 1;
-                    }
-                    debug!("netlink change detected ({} more queued)", drained);
-                }
-            }
-        }
+        let parse = |json: &str, now| parse_describe_link_wan_addrs_at(json, now, filter);
+        watch_link(
+            ifname,
+            ("WAN IPv6 address", "WAN IPv6 addresses"),
+            parse,
+            tx,
+        )
+        .await
     }
 }
 

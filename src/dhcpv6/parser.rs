@@ -23,20 +23,7 @@ const OPTION_S46_CONT_MAPE: u16 = 94;
 /// - `Err(MapEError::MissingBrAddress)` if OPTION_S46_BR is absent inside CONT_MAPE
 /// - `Err(MapEError::InvalidMapRule)` if OPTION_S46_RULE is truncated or PORTPARAMS contain invalid values
 pub fn parse_mape_option(payload: &[u8]) -> Result<Option<Vec<MapRule>>, MapEError> {
-    if payload.len() < 4 {
-        return Ok(None);
-    }
-
-    let msg_type = payload[0];
-    if msg_type != MSG_ADVERTISE && msg_type != MSG_REPLY {
-        return Ok(None);
-    }
-
-    // Skip 1-byte message type + 3-byte transaction ID
-    let options = &payload[4..];
-    let cont_mape_data = find_option(options, OPTION_S46_CONT_MAPE);
-
-    let Some(cont_mape_data) = cont_mape_data else {
+    let Some(cont_mape_data) = find_message_option(payload, OPTION_S46_CONT_MAPE) else {
         return Ok(None);
     };
 
@@ -44,32 +31,14 @@ pub fn parse_mape_option(payload: &[u8]) -> Result<Option<Vec<MapRule>>, MapEErr
     let mut rules: Vec<MapRule> = Vec::new();
     let mut br_addr: Option<Ipv6Addr> = None;
 
-    let mut pos = 0;
-    while pos + 4 <= cont_mape_data.len() {
-        let code = u16::from_be_bytes([cont_mape_data[pos], cont_mape_data[pos + 1]]);
-        let len = u16::from_be_bytes([cont_mape_data[pos + 2], cont_mape_data[pos + 3]]) as usize;
-        pos += 4;
-
-        if pos + len > cont_mape_data.len() {
-            break;
-        }
-
-        let data = &cont_mape_data[pos..pos + len];
-
+    for (code, data) in iter_options(cont_mape_data) {
         match code {
-            OPTION_S46_RULE => {
-                let rule = parse_s46_rule(data)?;
-                rules.push(rule);
-            }
-            OPTION_S46_BR if br_addr.is_none() && data.len() >= 16 => {
-                let mut octets = [0u8; 16];
-                octets.copy_from_slice(&data[..16]);
-                br_addr = Some(Ipv6Addr::from(octets));
+            OPTION_S46_RULE => rules.push(parse_s46_rule(data)?),
+            OPTION_S46_BR if br_addr.is_none() => {
+                br_addr = data.first_chunk::<16>().copied().map(Ipv6Addr::from);
             }
             _ => {}
         }
-
-        pos += len;
     }
 
     let br_addr = br_addr.ok_or(MapEError::MissingBrAddress)?;
@@ -93,17 +62,7 @@ pub fn parse_mape_option(payload: &[u8]) -> Result<Option<Vec<MapRule>>, MapEErr
 /// - `Ok(Some(fqdn))` if an AFTR FQDN was successfully decoded (lowercase, without trailing dot)
 /// - `Err(MapEError::InvalidAftrName)` if the DNS wire-format FQDN is malformed
 pub fn parse_aftr_name_option(payload: &[u8]) -> Result<Option<String>, MapEError> {
-    if payload.len() < 4 {
-        return Ok(None);
-    }
-
-    let msg_type = payload[0];
-    if msg_type != MSG_ADVERTISE && msg_type != MSG_REPLY {
-        return Ok(None);
-    }
-
-    let options = &payload[4..];
-    let Some(aftr_data) = find_option(options, OPTION_AFTR_NAME) else {
+    let Some(aftr_data) = find_message_option(payload, OPTION_AFTR_NAME) else {
         return Ok(None);
     };
 
@@ -183,26 +142,33 @@ fn decode_dns_wire_fqdn(data: &[u8]) -> Result<String, MapEError> {
     Ok(fqdn)
 }
 
-/// Search for an option with the given code in the options slice.
-/// Options are TLV: 2-byte code (big-endian), 2-byte length (big-endian), variable data.
-fn find_option(options: &[u8], target_code: u16) -> Option<&[u8]> {
-    let mut pos = 0;
-    while pos + 4 <= options.len() {
-        let code = u16::from_be_bytes([options[pos], options[pos + 1]]);
-        let len = u16::from_be_bytes([options[pos + 2], options[pos + 3]]) as usize;
-        pos += 4;
-
-        if pos + len > options.len() {
-            break;
-        }
-
-        if code == target_code {
-            return Some(&options[pos..pos + len]);
-        }
-
-        pos += len;
+/// Search for a top-level option in a DHCPv6 message.
+///
+/// Returns `None` if the message type is not Advertise(2) or Reply(7), or the option is absent.
+fn find_message_option(payload: &[u8], target_code: u16) -> Option<&[u8]> {
+    // 1-byte message type + 3-byte transaction ID
+    let ([msg_type, _, _, _], options) = payload.split_first_chunk::<4>()?;
+    if !matches!(*msg_type, MSG_ADVERTISE | MSG_REPLY) {
+        return None;
     }
-    None
+    find_option(options, target_code)
+}
+
+/// Search for an option with the given code in the options slice.
+fn find_option(options: &[u8], target_code: u16) -> Option<&[u8]> {
+    iter_options(options).find_map(|(code, data)| (code == target_code).then_some(data))
+}
+
+/// Iterate over `(code, data)` of the options, stopping at the first truncated one.
+/// Options are TLV: 2-byte code (big-endian), 2-byte length (big-endian), variable data.
+fn iter_options(mut options: &[u8]) -> impl Iterator<Item = (u16, &[u8])> {
+    std::iter::from_fn(move || {
+        let ([c0, c1, l0, l1], rest) = options.split_first_chunk::<4>()?;
+        let len = usize::from(u16::from_be_bytes([*l0, *l1]));
+        let (data, rest) = rest.split_at_checked(len)?;
+        options = rest;
+        Some((u16::from_be_bytes([*c0, *c1]), data))
+    })
 }
 
 /// Parse OPTION_S46_RULE data bytes into a MapRule.

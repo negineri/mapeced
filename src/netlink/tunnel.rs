@@ -6,6 +6,8 @@ use rtnetlink::{Handle, LinkMessageBuilder, LinkUnspec};
 
 use crate::error::MapEError;
 
+use super::netlink_error;
+
 /// IFLA_IPTUN_DATA の中身（トンネル作成・changelink 共通）
 ///
 /// `Ip6TunnelFlags::IgnEncapLimit`（IP6_TNL_F_IGN_ENCAP_LIMIT）を必ず立て、
@@ -46,8 +48,8 @@ fn ip6tnl_builder() -> LinkMessageBuilder<LinkUnspec> {
     LinkMessageBuilder::<LinkUnspec>::new_with_info_kind(InfoKind::Ip6Tnl)
 }
 
-/// 名前のインターフェースが存在すれば削除する
-async fn delete_link_if_exists(handle: &Handle, name: &str) -> Result<(), MapEError> {
+/// ip6tnl トンネルインターフェースを削除する（存在しない場合は成功を返す）
+pub async fn delete_tunnel(handle: &Handle, name: &str) -> Result<(), MapEError> {
     let ifindex = match nix::net::if_::if_nametoindex(name) {
         Ok(idx) => idx,
         Err(nix::errno::Errno::ENODEV | nix::errno::Errno::ENXIO) => return Ok(()),
@@ -62,7 +64,7 @@ async fn delete_link_if_exists(handle: &Handle, name: &str) -> Result<(), MapEEr
         .del(ifindex)
         .execute()
         .await
-        .map_err(|e| MapEError::NetlinkError(e.to_string()))
+        .map_err(netlink_error)
 }
 
 /// ip6tnl トンネルインターフェースを DOWN 状態で作成する
@@ -92,17 +94,15 @@ pub async fn create_tunnel(
         .add(message)
         .execute()
         .await
-        .map_err(|e| MapEError::NetlinkError(e.to_string()))?;
+        .map_err(netlink_error)?;
 
-    let ifindex = match super::ifindex(name) {
-        Ok(idx) => idx,
+    match super::ifindex(name) {
+        Ok(ifindex) => Ok(ifindex),
         Err(e) => {
-            let _ = delete_link_if_exists(handle, name).await;
-            return Err(e);
+            let _ = delete_tunnel(handle, name).await;
+            Err(e)
         }
-    };
-
-    Ok(ifindex)
+    }
 }
 
 /// トンネルインターフェースを UP にする（アドレス・nftables・tc 適用後に呼ぶ）
@@ -112,12 +112,7 @@ pub async fn set_tunnel_up(handle: &Handle, ifindex: u32) -> Result<(), MapEErro
         .set(LinkUnspec::new_with_index(ifindex).up().build())
         .execute()
         .await
-        .map_err(|e| MapEError::NetlinkError(e.to_string()))
-}
-
-/// ip6tnl トンネルインターフェースを削除する（存在しない場合は成功を返す）
-pub async fn delete_tunnel(handle: &Handle, name: &str) -> Result<(), MapEError> {
-    delete_link_if_exists(handle, name).await
+        .map_err(netlink_error)
 }
 
 /// トンネルが既に存在する場合は削除して再作成する（初回 apply・CE IPv6 変化時に使用）
@@ -130,7 +125,7 @@ pub async fn ensure_tunnel(
     mtu: Option<u32>,
 ) -> Result<u32, MapEError> {
     // 既存トンネルがあれば削除
-    delete_link_if_exists(handle, name).await?;
+    delete_tunnel(handle, name).await?;
 
     create_tunnel(handle, name, local, remote, link_ifindex, mtu).await
 }
@@ -158,7 +153,7 @@ pub async fn update_tunnel_remote(
         .set(message)
         .execute()
         .await
-        .map_err(|e| MapEError::NetlinkError(e.to_string()))
+        .map_err(netlink_error)
 }
 
 #[cfg(test)]

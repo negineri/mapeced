@@ -1,7 +1,6 @@
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::time::Duration;
 
-use libc;
 use tokio::io::unix::AsyncFd;
 use tokio::sync::mpsc;
 use tracing::{debug, warn};
@@ -28,67 +27,44 @@ const RECV_BACKOFF_MAX: Duration = Duration::from_secs(5);
 // Index 8: ret #65535            accept
 // Index 9: ret #0                reject
 static BPF_FILTER: [libc::sock_filter; 10] = [
-    libc::sock_filter {
-        code: 0x28,
-        jt: 0,
-        jf: 0,
-        k: 12,
-    }, // ldh [12]
-    libc::sock_filter {
-        code: 0x15,
-        jt: 0,
-        jf: 7,
-        k: 0x86dd,
-    }, // jeq #0x86dd jt=0 jf=7
-    libc::sock_filter {
-        code: 0x30,
-        jt: 0,
-        jf: 0,
-        k: 20,
-    }, // ldb [20]
-    libc::sock_filter {
-        code: 0x15,
-        jt: 0,
-        jf: 5,
-        k: 0x11,
-    }, // jeq #0x11 jt=0 jf=5
-    libc::sock_filter {
-        code: 0x28,
-        jt: 0,
-        jf: 0,
-        k: 56,
-    }, // ldh [56]
-    libc::sock_filter {
-        code: 0x15,
-        jt: 2,
-        jf: 0,
-        k: 0x222,
-    }, // jeq #0x222 jt=2 jf=0
-    libc::sock_filter {
-        code: 0x28,
-        jt: 0,
-        jf: 0,
-        k: 54,
-    }, // ldh [54]
-    libc::sock_filter {
-        code: 0x15,
-        jt: 0,
-        jf: 1,
-        k: 0x223,
-    }, // jeq #0x223 jt=0 jf=1
-    libc::sock_filter {
-        code: 0x06,
-        jt: 0,
-        jf: 0,
-        k: 65535,
-    }, // ret #65535
-    libc::sock_filter {
-        code: 0x06,
-        jt: 0,
-        jf: 0,
-        k: 0,
-    }, // ret #0
+    bpf_stmt(BPF_LDH_ABS, 12),
+    bpf_jeq(0x86dd, 0, 7),
+    bpf_stmt(BPF_LDB_ABS, 20),
+    bpf_jeq(0x11, 0, 5),
+    bpf_stmt(BPF_LDH_ABS, 56),
+    bpf_jeq(DHCPV6_CLIENT_PORT as u32, 2, 0),
+    bpf_stmt(BPF_LDH_ABS, 54),
+    bpf_jeq(DHCPV6_SERVER_PORT as u32, 0, 1),
+    bpf_stmt(BPF_RET_K, 65535),
+    bpf_stmt(BPF_RET_K, 0),
 ];
+
+/// `BPF_LD | BPF_H | BPF_ABS`
+const BPF_LDH_ABS: u16 = 0x28;
+/// `BPF_LD | BPF_B | BPF_ABS`
+const BPF_LDB_ABS: u16 = 0x30;
+/// `BPF_JMP | BPF_JEQ | BPF_K`
+const BPF_JEQ_K: u16 = 0x15;
+/// `BPF_RET | BPF_K`
+const BPF_RET_K: u16 = 0x06;
+
+const fn bpf_stmt(code: u16, k: u32) -> libc::sock_filter {
+    libc::sock_filter {
+        code,
+        jt: 0,
+        jf: 0,
+        k,
+    }
+}
+
+const fn bpf_jeq(k: u32, jt: u8, jf: u8) -> libc::sock_filter {
+    libc::sock_filter {
+        code: BPF_JEQ_K,
+        jt,
+        jf,
+        k,
+    }
+}
 
 /// Create a raw AF_PACKET socket bound to the given interface with a BPF filter
 /// for DHCPv6 packets (UDP dst port 546 or src port 547).
