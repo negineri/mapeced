@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, HashSet};
+use std::future::Future;
 use std::net::Ipv6Addr;
 use std::path::Path;
 use std::time::Duration;
@@ -8,12 +9,15 @@ use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 use tracing::{debug, error, info, warn};
 
-use crate::config::{AftrEndpoint, Config, MapeRuleSource};
+use crate::config::{
+    AftrEndpoint, Config, DsLiteConfig, FixedIpConfig, MapeConfig, MapeRuleSource,
+};
 use crate::dhcpv6::capture;
 use crate::dslite;
 use crate::error::MapEError;
+use crate::map::calc::ipv6_prefix_matches;
 use crate::map::rule::{MapRule, MapeParams};
-use crate::prefix_watcher::{self, PrefixCandidate, WanIpv6Candidate};
+use crate::prefix_watcher::{self, PrefixCandidate, WanIpv6Candidate, format_candidates};
 
 use super::{
     lifecycle::{self, DesiredTunnel},
@@ -27,6 +31,8 @@ pub async fn run(config: Config) -> Result<(), MapEError> {
         rtnetlink::new_connection().map_err(|e| MapEError::NetlinkError(e.to_string()))?;
     tokio::spawn(connection);
 
+    log_fixed_ip_tunnels(&config);
+
     let mut state = DaemonState {
         applied: BTreeMap::new(),
         pending_map_rules: initial_rules(&config),
@@ -34,229 +40,256 @@ pub async fn run(config: Config) -> Result<(), MapEError> {
         nft_out_of_sync: false,
     };
 
-    let needs_prefix = config.mape.is_some() || !config.fixed_ip.is_empty();
-    let (mut prefix_rx, mut prefix_handle) = if needs_prefix {
-        let (rx, handle) = spawn_prefix_watcher(&config);
-        (Some(rx), Some(handle))
-    } else {
-        (None, None)
-    };
-
-    let (mut capture_rx, mut capture_handle) = match config.mape.as_ref().map(|m| m.rule_source()) {
-        Some(MapeRuleSource::Dhcpv6 { .. }) => {
-            let (rx, handle) = spawn_capture(&config);
-            (Some(rx), Some(handle))
-        }
-        Some(MapeRuleSource::StaticRules) | None => (None, None),
-    };
-
-    // DS-Lite 用: WAN IPv6 アドレス監視・AFTR 名前解決・（必要時）OPTION_AFTR_NAME キャプチャ
-    let (
-        mut wan_rx,
-        mut wan_handle,
-        aftr_target_tx,
-        mut aftr_addr_rx,
-        mut aftr_name_rx,
-        mut aftr_name_handle,
-    ) = if let Some(ref dslite_cfg) = config.dslite {
-        match &dslite_cfg.aftr {
-            Some(aftr) => info!(
-                "DS-Lite tunnel '{}': aftr={aftr} b4_ipv4={}",
-                dslite_cfg.tunnel_interface, dslite_cfg.b4_ipv4_addr
-            ),
-            None => info!(
-                "DS-Lite tunnel '{}': aftr=DHCPv6(OPTION_AFTR_NAME) b4_ipv4={}",
-                dslite_cfg.tunnel_interface, dslite_cfg.b4_ipv4_addr
-            ),
-        }
-        let (wan_rx, wan_handle) = spawn_wan_addr_watcher(&config);
-        let (target_tx, target_rx) = watch::channel(dslite_cfg.aftr.clone());
-        let (addr_tx, addr_rx) = watch::channel(None);
-        let resolve_interval = Duration::from_secs(dslite_cfg.aftr_resolve_interval_secs);
-        tokio::spawn(dslite::run_aftr_resolver(
-            target_rx,
-            resolve_interval,
-            addr_tx,
-        ));
-        let (name_rx, name_handle) = if dslite_cfg.aftr.is_none() {
-            let (rx, handle) = spawn_aftr_capture(&config);
-            (Some(rx), Some(handle))
-        } else {
-            (None, None)
-        };
-        (
-            Some(wan_rx),
-            Some(wan_handle),
-            Some(target_tx),
-            Some(addr_rx),
-            name_rx,
-            name_handle,
-        )
-    } else {
-        (None, None, None, None, None, None)
-    };
+    let mut inputs = Inputs::start(&config);
 
     // 起動時クリーンアップ（再起動時の冪等性確保）
     lifecycle::startup_cleanup(&config, &rtnetlink).await?;
 
-    let mut sigterm = signal(SignalKind::terminate())
-        .map_err(|e| MapEError::SignalError(format!("failed to install SIGTERM handler: {e}")))?;
-
-    let mut exit_err: Option<MapEError> = None;
-
-    loop {
-        tokio::select! {
-            // IPv6 プレフィックス変化（DHCPv6-PD / RA、MAP-E / 固定 IP 用）
-            result = watch_changed_or_pending(prefix_rx.as_mut()) => {
-                if result.is_err() {
-                    if let Some(handle) = prefix_handle.take() {
-                        exit_err = Some(resolve_task_failure(handle, "prefix_watcher").await);
-                    }
-                    break;
-                }
-                let prefixes = prefix_rx.as_mut().map(|r| r.borrow_and_update().clone()).unwrap_or_default();
-                let wan_addrs = wan_rx.as_ref().map(|r| r.borrow().clone()).unwrap_or_default();
-                let aftr_ipv6 = aftr_addr_rx.as_ref().and_then(|r| *r.borrow());
-                reconcile_all(&mut state, &prefixes, &wan_addrs, aftr_ipv6, &config, &rtnetlink).await;
-            }
-
-            // WAN グローバル IPv6 アドレス変化（DS-Lite 用）
-            result = watch_changed_or_pending(wan_rx.as_mut()) => {
-                if result.is_err() {
-                    if let Some(handle) = wan_handle.take() {
-                        exit_err = Some(resolve_task_failure(handle, "wan_addr_watcher").await);
-                    }
-                    break;
-                }
-                let wan_addrs = wan_rx.as_mut().map(|r| r.borrow_and_update().clone()).unwrap_or_default();
-                let prefixes = prefix_rx.as_ref().map(|r| r.borrow().clone()).unwrap_or_default();
-                let aftr_ipv6 = aftr_addr_rx.as_ref().and_then(|r| *r.borrow());
-                reconcile_all(&mut state, &prefixes, &wan_addrs, aftr_ipv6, &config, &rtnetlink).await;
-            }
-
-            // AFTR IPv6 アドレス解決・更新（DS-Lite 用）
-            result = watch_changed_or_pending(aftr_addr_rx.as_mut()) => {
-                if result.is_err() {
-                    // 解決タスクは target 送信側（このループが保持）が生きている限り終了しないため、
-                    // ここに来るのはパニック等の異常終了。systemd に再起動させるためエラー終了する
-                    exit_err = Some(MapEError::AftrResolutionError(
-                        "AFTR resolver task exited unexpectedly".to_string(),
-                    ));
-                    break;
-                }
-                let aftr_ipv6 = aftr_addr_rx.as_mut().and_then(|r| *r.borrow_and_update());
-                let prefixes = prefix_rx.as_ref().map(|r| r.borrow().clone()).unwrap_or_default();
-                let wan_addrs = wan_rx.as_ref().map(|r| r.borrow().clone()).unwrap_or_default();
-                reconcile_all(&mut state, &prefixes, &wan_addrs, aftr_ipv6, &config, &rtnetlink).await;
-            }
-
-            // DHCPv6 capture から MAP Rule 受信
-            capture_msg = recv_or_pending(capture_rx.as_mut()) => {
-                match capture_msg {
-                    Some(rules) if rules.is_empty() => {
-                        warn!("ignoring empty MAP rules from DHCPv6 capture");
-                    }
-                    Some(rules) => {
-                        if rules == state.pending_map_rules {
-                            debug!("received unchanged MAP rules from DHCPv6 capture");
-                        } else {
-                            info!("received {} MAP rules from DHCPv6 capture", rules.len());
-                            if let Some(MapeRuleSource::Dhcpv6 { cache_file: Some(path) }) =
-                                config.mape.as_ref().map(|m| m.rule_source())
-                            {
-                                save_cached_rules(path, &rules);
-                            }
-                            state.pending_map_rules = rules;
-
-                            let prefixes = prefix_rx.as_ref().map(|r| r.borrow().clone()).unwrap_or_default();
-                            if !prefixes.is_empty() {
-                                let wan_addrs = wan_rx.as_ref().map(|r| r.borrow().clone()).unwrap_or_default();
-                                let aftr_ipv6 = aftr_addr_rx.as_ref().and_then(|r| *r.borrow());
-                                reconcile_all(&mut state, &prefixes, &wan_addrs, aftr_ipv6, &config, &rtnetlink).await;
-                            }
-                        }
-                    }
-                    None => {
-                        capture_rx = None;
-                        let err = match capture_handle.take() {
-                            Some(handle) => resolve_task_failure(handle, "dhcpv6 capture").await,
-                            None => MapEError::CaptureError(
-                                "dhcpv6 capture task exited unexpectedly".to_string(),
-                            ),
-                        };
-                        if state.pending_map_rules.is_empty()
-                            && config.fixed_ip.is_empty()
-                            && config.dslite.is_none()
-                        {
-                            error!("dhcpv6 capture failed with no cached rules: {err}");
-                            exit_err = Some(err);
-                            break;
-                        }
-                        error!("dhcpv6 capture stopped (continuing with existing rules/tunnels): {err}");
-                    }
-                }
-            }
-
-            // DHCPv6 capture から OPTION_AFTR_NAME 受信（DS-Lite 用）
-            aftr_msg = recv_or_pending(aftr_name_rx.as_mut()) => {
-                match aftr_msg {
-                    Some(fqdn) => {
-                        if let Some(ref target_tx) = aftr_target_tx {
-                            let new_target = Some(AftrEndpoint::Fqdn(fqdn.clone()));
-                            target_tx.send_if_modified(|cur| {
-                                if *cur == new_target {
-                                    debug!("received unchanged AFTR name '{fqdn}' from DHCPv6 capture");
-                                    return false;
-                                }
-                                info!("received AFTR name '{fqdn}' from DHCPv6 capture");
-                                *cur = new_target;
-                                true
-                            });
-                        }
-                    }
-                    None => {
-                        aftr_name_rx = None;
-                        let err = match aftr_name_handle.take() {
-                            Some(handle) => resolve_task_failure(handle, "dhcpv6 aftr capture").await,
-                            None => MapEError::CaptureError(
-                                "dhcpv6 aftr capture task exited unexpectedly".to_string(),
-                            ),
-                        };
-                        let has_aftr = aftr_addr_rx.as_ref().is_some_and(|r| r.borrow().is_some());
-                        if !has_aftr && config.mape.is_none() && config.fixed_ip.is_empty() {
-                            error!("dhcpv6 aftr capture failed with no resolved AFTR: {err}");
-                            exit_err = Some(err);
-                            break;
-                        }
-                        error!("dhcpv6 aftr capture stopped (continuing with existing tunnels): {err}");
-                    }
-                }
-            }
-
-            _ = tokio::signal::ctrl_c() => {
-                info!("received SIGINT, shutting down");
-                break;
-            }
-
-            _ = sigterm.recv() => {
-                info!("received SIGTERM, shutting down");
-                break;
-            }
-        }
-    }
+    let result = event_loop(&mut state, &mut inputs, &config, &rtnetlink).await;
 
     if let Err(e) = lifecycle::cleanup(&mut state, &rtnetlink).await {
         error!("cleanup error: {e}");
     }
 
-    match exit_err {
-        Some(err) => Err(err),
-        None => Ok(()),
+    result
+}
+
+/// 入力の変化を待ち、変化のたびに全トンネルを差分適用する。
+///
+/// SIGINT / SIGTERM を受けると `Ok` を、継続できないタスク停止が起きるとその原因を `Err` で返す。
+async fn event_loop(
+    state: &mut DaemonState,
+    inputs: &mut Inputs,
+    config: &Config,
+    rtnetlink: &rtnetlink::Handle,
+) -> Result<(), MapEError> {
+    let mut sigterm = signal(SignalKind::terminate())
+        .map_err(|e| MapEError::SignalError(format!("failed to install SIGTERM handler: {e}")))?;
+
+    loop {
+        // 再計算が不要なイベントは `continue` し、それ以外は select! の後でまとめて差分適用する
+        tokio::select! {
+            result = watch_changed_or_pending(inputs.prefixes.as_mut().map(|t| &mut t.rx)) => {
+                if result.is_err() {
+                    return Err(take_failure(&mut inputs.prefixes).await);
+                }
+            }
+
+            result = watch_changed_or_pending(inputs.wan_addrs.as_mut().map(|t| &mut t.rx)) => {
+                if result.is_err() {
+                    return Err(take_failure(&mut inputs.wan_addrs).await);
+                }
+            }
+
+            result = watch_changed_or_pending(inputs.aftr.as_mut().map(|a| &mut a.addr_rx)) => {
+                if result.is_err() {
+                    // 解決タスクは target 送信側（`inputs` が保持）が生きている限り終了しないため、
+                    // ここに来るのはパニック等の異常終了。systemd に再起動させるためエラー終了する
+                    return Err(MapEError::AftrResolutionError(
+                        "AFTR resolver task exited unexpectedly".to_string(),
+                    ));
+                }
+            }
+
+            rules = recv_or_pending(inputs.map_rules.as_mut().map(|t| &mut t.rx)) => {
+                let Some(rules) = rules else {
+                    let err = take_failure(&mut inputs.map_rules).await;
+                    if state.pending_map_rules.is_empty()
+                        && config.fixed_ip.is_empty()
+                        && config.dslite.is_none()
+                    {
+                        error!("dhcpv6 capture failed with no cached rules: {err}");
+                        return Err(err);
+                    }
+                    error!("dhcpv6 capture stopped (continuing with existing rules/tunnels): {err}");
+                    continue;
+                };
+                if !accept_map_rules(state, config, rules) || inputs.current_prefixes().is_empty() {
+                    continue;
+                }
+            }
+
+            fqdn = recv_or_pending(inputs.aftr_name.as_mut().map(|t| &mut t.rx)) => {
+                if let Some(fqdn) = fqdn {
+                    // 解決結果は aftr.addr_rx の変化として届く
+                    inputs.set_aftr_fqdn(fqdn);
+                    continue;
+                }
+                let err = take_failure(&mut inputs.aftr_name).await;
+                if inputs.current_aftr_addr().is_none()
+                    && config.mape.is_none()
+                    && config.fixed_ip.is_empty()
+                {
+                    error!("dhcpv6 aftr capture failed with no resolved AFTR: {err}");
+                    return Err(err);
+                }
+                error!("dhcpv6 aftr capture stopped (continuing with existing tunnels): {err}");
+                continue;
+            }
+
+            _ = tokio::signal::ctrl_c() => {
+                info!("received SIGINT, shutting down");
+                return Ok(());
+            }
+
+            _ = sigterm.recv() => {
+                info!("received SIGTERM, shutting down");
+                return Ok(());
+            }
+        }
+
+        reconcile_all(
+            state,
+            &inputs.current_prefixes(),
+            &inputs.current_wan_addrs(),
+            inputs.current_aftr_addr(),
+            config,
+            rtnetlink,
+        )
+        .await;
     }
 }
 
-/// 起動時点で使える MAP Rule を用意する
-fn initial_rules(config: &Config) -> Vec<MapRule> {
+/// バックグラウンドタスクと、その結果の受信側
+struct BackgroundTask<R> {
+    name: &'static str,
+    rx: R,
+    handle: JoinHandle<Result<(), MapEError>>,
+}
+
+impl<R> BackgroundTask<R> {
+    /// `future` をタスクとして起動する。エラー終了はその時点でログに残す。
+    fn spawn(
+        name: &'static str,
+        rx: R,
+        future: impl Future<Output = Result<(), MapEError>> + Send + 'static,
+    ) -> Self {
+        let handle = tokio::spawn(async move {
+            let res = future.await;
+            if let Err(ref e) = res {
+                error!("{name} error: {e}");
+            }
+            res
+        });
+        Self { name, rx, handle }
+    }
+}
+
+/// AFTR 名前解決タスクとの接続（DS-Lite 用）
+struct AftrResolver {
+    /// 解決対象（設定ファイルの値または DHCPv6 の `OPTION_AFTR_NAME`）の送信側
+    target_tx: watch::Sender<Option<AftrEndpoint>>,
+    /// 解決済み AFTR IPv6 アドレスの受信側
+    addr_rx: watch::Receiver<Option<Ipv6Addr>>,
+}
+
+/// トンネル構成の計算に使う入力。設定上必要なものだけタスクを起動し、不要なものは `None` とする。
+#[derive(Default)]
+struct Inputs {
+    /// WAN 側 IPv6 プレフィックス（DHCPv6-PD / RA、MAP-E / 固定 IP 用）
+    prefixes: Option<BackgroundTask<watch::Receiver<Vec<PrefixCandidate>>>>,
+    /// DHCPv6 から取り出した MAP Rule（静的ルールを使わない MAP-E 用）
+    map_rules: Option<BackgroundTask<mpsc::Receiver<Vec<MapRule>>>>,
+    /// WAN 側グローバル IPv6 アドレス（DS-Lite 用）
+    wan_addrs: Option<BackgroundTask<watch::Receiver<Vec<WanIpv6Candidate>>>>,
+    /// AFTR の名前解決（DS-Lite 用）
+    aftr: Option<AftrResolver>,
+    /// DHCPv6 から取り出した `OPTION_AFTR_NAME`（`dslite.aftr` を省略した DS-Lite 用）
+    aftr_name: Option<BackgroundTask<mpsc::Receiver<String>>>,
+}
+
+impl Inputs {
+    /// 設定に応じて必要なタスクを起動する
+    fn start(config: &Config) -> Self {
+        let mut inputs = Self::default();
+
+        if config.mape.is_some() || !config.fixed_ip.is_empty() {
+            inputs.prefixes = Some(spawn_prefix_watcher(config));
+        }
+        if let Some(ref mape) = config.mape
+            && matches!(mape.rule_source(), MapeRuleSource::Dhcpv6 { .. })
+        {
+            inputs.map_rules = Some(spawn_capture(config));
+        }
+        if let Some(ref dslite_cfg) = config.dslite {
+            let aftr = match &dslite_cfg.aftr {
+                Some(aftr) => aftr.to_string(),
+                None => "DHCPv6(OPTION_AFTR_NAME)".to_string(),
+            };
+            info!(
+                "DS-Lite tunnel '{}': aftr={aftr} b4_ipv4={}",
+                dslite_cfg.tunnel_interface, dslite_cfg.b4_ipv4_addr
+            );
+            inputs.wan_addrs = Some(spawn_wan_addr_watcher(config));
+            inputs.aftr = Some(spawn_aftr_resolver(dslite_cfg));
+            if dslite_cfg.aftr.is_none() {
+                inputs.aftr_name = Some(spawn_aftr_capture(config));
+            }
+        }
+
+        inputs
+    }
+
+    fn current_prefixes(&self) -> Vec<PrefixCandidate> {
+        self.prefixes
+            .as_ref()
+            .map(|t| t.rx.borrow().clone())
+            .unwrap_or_default()
+    }
+
+    fn current_wan_addrs(&self) -> Vec<WanIpv6Candidate> {
+        self.wan_addrs
+            .as_ref()
+            .map(|t| t.rx.borrow().clone())
+            .unwrap_or_default()
+    }
+
+    fn current_aftr_addr(&self) -> Option<Ipv6Addr> {
+        self.aftr.as_ref().and_then(|a| *a.addr_rx.borrow())
+    }
+
+    /// DHCPv6 で受信した AFTR 名を名前解決の対象に設定する（変化がなければ何もしない）
+    fn set_aftr_fqdn(&self, fqdn: String) {
+        let Some(ref aftr) = self.aftr else {
+            return;
+        };
+        aftr.target_tx.send_if_modified(|cur| {
+            if matches!(cur, Some(AftrEndpoint::Fqdn(current)) if *current == fqdn) {
+                debug!("received unchanged AFTR name '{fqdn}' from DHCPv6 capture");
+                return false;
+            }
+            info!("received AFTR name '{fqdn}' from DHCPv6 capture");
+            *cur = Some(AftrEndpoint::Fqdn(fqdn));
+            true
+        });
+    }
+}
+
+/// DHCPv6 で受信した MAP Rule を `state` に取り込む。
+///
+/// 変化があればキャッシュにも保存して `true` を返す。空または変化なしの場合は無視して `false` を返す。
+fn accept_map_rules(state: &mut DaemonState, config: &Config, rules: Vec<MapRule>) -> bool {
+    if rules.is_empty() {
+        warn!("ignoring empty MAP rules from DHCPv6 capture");
+        return false;
+    }
+    if rules == state.pending_map_rules {
+        debug!("received unchanged MAP rules from DHCPv6 capture");
+        return false;
+    }
+    info!("received {} MAP rules from DHCPv6 capture", rules.len());
+    if let Some(MapeRuleSource::Dhcpv6 {
+        cache_file: Some(path),
+    }) = config.mape.as_ref().map(MapeConfig::rule_source)
+    {
+        save_cached_rules(path, &rules);
+    }
+    state.pending_map_rules = rules;
+    true
+}
+
+/// 固定 IP トンネルの設定内容をログに出す
+fn log_fixed_ip_tunnels(config: &Config) {
     for fixed in &config.fixed_ip {
         match fixed.ipv4_addr {
             Some(ipv4) => info!(
@@ -269,21 +302,20 @@ fn initial_rules(config: &Config) -> Vec<MapRule> {
             ),
         }
     }
+}
 
-    let Some(ref mape) = config.mape else {
-        return Vec::new();
-    };
-
-    match mape.rule_source() {
-        MapeRuleSource::StaticRules => {
+/// 起動時点で使える MAP Rule を用意する
+fn initial_rules(config: &Config) -> Vec<MapRule> {
+    match config.mape.as_ref().map(MapeConfig::rule_source) {
+        Some(MapeRuleSource::StaticRules) => {
             let rules = crate::map::static_rules::static_rules().to_vec();
             info!("using {} static MAP rules", rules.len());
             rules
         }
-        MapeRuleSource::Dhcpv6 {
+        Some(MapeRuleSource::Dhcpv6 {
             cache_file: Some(path),
-        } => load_cached_rules(path),
-        MapeRuleSource::Dhcpv6 { cache_file: None } => Vec::new(),
+        }) => load_cached_rules(path),
+        Some(MapeRuleSource::Dhcpv6 { cache_file: None }) | None => Vec::new(),
     }
 }
 
@@ -331,43 +363,65 @@ fn save_cached_rules(path: &Path, rules: &[MapRule]) {
 }
 
 /// WAN 側 IPv6 プレフィックス（DHCPv6-PD / RA）を監視するタスクを起動する
-fn spawn_prefix_watcher(
-    config: &Config,
-) -> (
-    watch::Receiver<Vec<PrefixCandidate>>,
-    JoinHandle<Result<(), MapEError>>,
-) {
+fn spawn_prefix_watcher(config: &Config) -> BackgroundTask<watch::Receiver<Vec<PrefixCandidate>>> {
     let (tx, rx) = watch::channel(Vec::new());
     let upstream = config.upstream_interface.clone();
     let source = config.prefix_source;
     let filter = config.prefix_filter;
-    let handle = tokio::spawn(async move {
-        let res = prefix_watcher::run_prefix_watcher(&upstream, source, filter, tx).await;
-        if let Err(ref e) = res {
-            error!("prefix_watcher error: {e}");
-        }
-        res
-    });
-    (rx, handle)
+    BackgroundTask::spawn("prefix_watcher", rx, async move {
+        prefix_watcher::run_prefix_watcher(&upstream, source, filter, tx).await
+    })
+}
+
+/// WAN 側グローバル IPv6 アドレスを監視するタスクを起動する（DS-Lite 用）
+fn spawn_wan_addr_watcher(
+    config: &Config,
+) -> BackgroundTask<watch::Receiver<Vec<WanIpv6Candidate>>> {
+    let (tx, rx) = watch::channel(Vec::new());
+    let upstream = config.upstream_interface.clone();
+    let filter = config.prefix_filter;
+    BackgroundTask::spawn("wan_addr_watcher", rx, async move {
+        prefix_watcher::run_wan_addr_watcher(&upstream, filter, tx).await
+    })
 }
 
 /// DHCPv6 から MAP Rule を取り出すキャプチャタスクを起動する
-fn spawn_capture(
-    config: &Config,
-) -> (
-    mpsc::Receiver<Vec<MapRule>>,
-    JoinHandle<Result<(), MapEError>>,
-) {
+fn spawn_capture(config: &Config) -> BackgroundTask<mpsc::Receiver<Vec<MapRule>>> {
     let (tx, rx) = mpsc::channel(16);
     let upstream = config.upstream_interface.clone();
-    let handle = tokio::spawn(async move {
-        let res = capture::run_capture(&upstream, tx).await;
-        if let Err(ref e) = res {
-            error!("capture error: {e}");
-        }
-        res
-    });
-    (rx, handle)
+    BackgroundTask::spawn("dhcpv6 capture", rx, async move {
+        capture::run_capture(&upstream, tx).await
+    })
+}
+
+/// DHCPv6 から OPTION_AFTR_NAME を取り出すキャプチャタスクを起動する（DS-Lite 用）
+fn spawn_aftr_capture(config: &Config) -> BackgroundTask<mpsc::Receiver<String>> {
+    let (tx, rx) = mpsc::channel(16);
+    let upstream = config.upstream_interface.clone();
+    BackgroundTask::spawn("dhcpv6 aftr capture", rx, async move {
+        capture::run_aftr_capture(&upstream, tx).await
+    })
+}
+
+/// AFTR の名前解決タスクを起動する（DS-Lite 用）
+fn spawn_aftr_resolver(dslite_cfg: &DsLiteConfig) -> AftrResolver {
+    let (target_tx, target_rx) = watch::channel(dslite_cfg.aftr.clone());
+    let (addr_tx, addr_rx) = watch::channel(None);
+    let resolve_interval = Duration::from_secs(dslite_cfg.aftr_resolve_interval_secs);
+    tokio::spawn(dslite::run_aftr_resolver(
+        target_rx,
+        resolve_interval,
+        addr_tx,
+    ));
+    AftrResolver { target_tx, addr_rx }
+}
+
+/// 受信側が閉じたタスクを取り除き、その停止原因を返す
+async fn take_failure<R>(task: &mut Option<BackgroundTask<R>>) -> MapEError {
+    match task.take() {
+        Some(task) => resolve_task_failure(task.handle, task.name).await,
+        None => unreachable!("a disabled task never reports termination"),
+    }
 }
 
 /// 終了したバックグラウンドタスクからエラー原因を取り出す
@@ -398,42 +452,6 @@ async fn watch_changed_or_pending<T>(
         Some(rx) => rx.changed().await,
         None => std::future::pending().await,
     }
-}
-
-/// WAN 側グローバル IPv6 アドレスを監視するタスクを起動する（DS-Lite 用）
-fn spawn_wan_addr_watcher(
-    config: &Config,
-) -> (
-    watch::Receiver<Vec<WanIpv6Candidate>>,
-    JoinHandle<Result<(), MapEError>>,
-) {
-    let (tx, rx) = watch::channel(Vec::new());
-    let upstream = config.upstream_interface.clone();
-    let filter = config.prefix_filter;
-    let handle = tokio::spawn(async move {
-        let res = prefix_watcher::run_wan_addr_watcher(&upstream, filter, tx).await;
-        if let Err(ref e) = res {
-            error!("wan_addr_watcher error: {e}");
-        }
-        res
-    });
-    (rx, handle)
-}
-
-/// DHCPv6 から OPTION_AFTR_NAME を取り出すキャプチャタスクを起動する（DS-Lite 用）
-fn spawn_aftr_capture(
-    config: &Config,
-) -> (mpsc::Receiver<String>, JoinHandle<Result<(), MapEError>>) {
-    let (tx, rx) = mpsc::channel(16);
-    let upstream = config.upstream_interface.clone();
-    let handle = tokio::spawn(async move {
-        let res = capture::run_aftr_capture(&upstream, tx).await;
-        if let Err(ref e) = res {
-            error!("aftr capture error: {e}");
-        }
-        res
-    });
-    (rx, handle)
 }
 
 /// DS-Lite の `local` 候補から、mapeced 自身が MAP-E / 固定 IP 用に WAN へ付与する
@@ -478,14 +496,6 @@ fn select_wan_ipv6(
     Some(*best)
 }
 
-fn format_candidates(prefixes: &[PrefixCandidate]) -> String {
-    prefixes
-        .iter()
-        .map(ToString::to_string)
-        .collect::<Vec<_>>()
-        .join(", ")
-}
-
 /// 全トンネル（MAP-E / 固定 IP / DS-Lite）を再計算して差分適用する
 async fn reconcile_all(
     state: &mut DaemonState,
@@ -502,34 +512,8 @@ async fn reconcile_all(
     };
 
     if let Some(ref dslite_cfg) = config.dslite {
-        let current_wan = state
-            .applied
-            .get(&dslite_cfg.tunnel_interface)
-            .map(|a| a.params.ce_ipv6_addr);
         let wan_addrs = exclude_managed_wan_addrs(wan_addrs, state, &desired);
-        if let Some(selected_wan) = select_wan_ipv6(current_wan, &wan_addrs) {
-            if let Some(aftr_addr) = aftr_ipv6 {
-                let params =
-                    MapeParams::dslite(selected_wan.addr, aftr_addr, dslite_cfg.b4_ipv4_addr);
-                info!(
-                    "computed DS-Lite params for '{}': local={} aftr={} b4_ipv4={}",
-                    dslite_cfg.tunnel_interface,
-                    params.ce_ipv6_addr,
-                    params.br_ipv6_addr,
-                    dslite_cfg.b4_ipv4_addr
-                );
-                desired.push(DesiredTunnel {
-                    tunnel_interface: dslite_cfg.tunnel_interface.clone(),
-                    tunnel_mtu: dslite_cfg.tunnel_mtu,
-                    params,
-                });
-            } else {
-                debug!(
-                    "WAN IPv6 {} ready for '{}', waiting for AFTR address resolution",
-                    selected_wan, dslite_cfg.tunnel_interface
-                );
-            }
-        }
+        desired.extend(compute_dslite(state, dslite_cfg, &wan_addrs, aftr_ipv6));
     }
 
     if desired.is_empty() {
@@ -547,6 +531,33 @@ async fn reconcile_all(
     }
 }
 
+/// DS-Lite トンネルの目標構成を計算する（WAN アドレスまたは AFTR が未確定なら `None`）。
+fn compute_dslite(
+    state: &DaemonState,
+    dslite_cfg: &DsLiteConfig,
+    wan_addrs: &[WanIpv6Candidate],
+    aftr_ipv6: Option<Ipv6Addr>,
+) -> Option<DesiredTunnel> {
+    let iface = &dslite_cfg.tunnel_interface;
+    let current_wan = state.applied.get(iface).map(|a| a.params.ce_ipv6_addr);
+    let selected_wan = select_wan_ipv6(current_wan, wan_addrs)?;
+    let Some(aftr_addr) = aftr_ipv6 else {
+        debug!("WAN IPv6 {selected_wan} ready for '{iface}', waiting for AFTR address resolution");
+        return None;
+    };
+
+    let params = MapeParams::dslite(selected_wan.addr, aftr_addr, dslite_cfg.b4_ipv4_addr);
+    info!(
+        "computed DS-Lite params for '{iface}': local={} aftr={} b4_ipv4={}",
+        params.ce_ipv6_addr, params.br_ipv6_addr, dslite_cfg.b4_ipv4_addr
+    );
+    Some(DesiredTunnel {
+        tunnel_interface: iface.clone(),
+        tunnel_mtu: dslite_cfg.tunnel_mtu,
+        params,
+    })
+}
+
 /// 全トンネル（`[mape]` および `[[fixed_ip]]`）の目標構成を独立に計算し、
 /// ランタイムでの CE IPv6 アドレス衝突を検査して返す。
 pub(crate) fn compute_desired_tunnels(
@@ -557,96 +568,114 @@ pub(crate) fn compute_desired_tunnels(
     let mut desired: Vec<DesiredTunnel> = Vec::new();
     let mut used_ce_ipv6: HashSet<Ipv6Addr> = HashSet::new();
 
-    if let Some(ref mape) = config.mape {
-        if let Some((selected, params)) = select_from_candidates(
-            &state.pending_map_rules,
-            prefixes,
-            mape.p_exclude_max,
-            mape.ce_calc.use_v6plus(),
-        ) {
-            info!(
-                "computed MAP-E params for '{}' from {selected}: ce_ipv6={} ipv4={:?}",
-                mape.tunnel_interface, params.ce_ipv6_addr, params.ipv4_addr
-            );
-            used_ce_ipv6.insert(params.ce_ipv6_addr);
-            desired.push(DesiredTunnel {
-                tunnel_interface: mape.tunnel_interface.clone(),
-                tunnel_mtu: mape.tunnel_mtu,
-                params,
-            });
-        } else {
-            warn!(
-                "no MAP rule matches the IPv6 prefixes for '{}': [{}]",
-                mape.tunnel_interface,
-                format_candidates(prefixes)
-            );
-        }
+    if let Some(ref mape) = config.mape
+        && let Some(tunnel) = compute_mape(mape, &state.pending_map_rules, prefixes)
+    {
+        used_ce_ipv6.insert(tunnel.params.ce_ipv6_addr);
+        desired.push(tunnel);
     }
 
     for fixed in &config.fixed_ip {
-        let mut computed = None;
-        for candidate in prefixes {
-            match MapeParams::fixed_ip(
-                candidate.addr,
-                candidate.len,
-                fixed.ipv4_addr,
-                fixed.br_addr,
-                fixed.interface_id_bits(),
-            ) {
-                Ok(params) => {
-                    let same_tier_count = prefixes
-                        .iter()
-                        .filter(|c| {
-                            c.origin == candidate.origin && c.deprecated == candidate.deprecated
-                        })
-                        .count();
-                    if same_tier_count > 1 {
-                        warn!(
-                            "multiple {} IPv6 prefixes available for fixed_ip '{}' [{}], selecting {}; set prefix_filter to select a specific prefix",
-                            candidate.origin,
-                            fixed.tunnel_interface,
-                            format_candidates(prefixes),
-                            candidate
-                        );
-                    } else if prefixes.len() > 1 {
-                        debug!(
-                            "multiple IPv6 prefixes present for fixed_ip '{}' [{}], selected {}",
-                            fixed.tunnel_interface,
-                            format_candidates(prefixes),
-                            candidate
-                        );
-                    }
-                    computed = Some((*candidate, params));
-                    break;
-                }
-                Err(e) => warn!(
-                    "cannot build fixed IP params for '{}' from {candidate}: {e}",
-                    fixed.tunnel_interface
-                ),
-            }
-        }
-
-        if let Some((selected, params)) = computed {
-            if !used_ce_ipv6.insert(params.ce_ipv6_addr) {
-                error!(
-                    "skipping fixed_ip tunnel '{}': CE IPv6 {} collides with another tunnel",
-                    fixed.tunnel_interface, params.ce_ipv6_addr
-                );
-                continue;
-            }
-            info!(
-                "computed fixed IP params for '{}' from {selected}: ce_ipv6={} ipv4={:?}",
-                fixed.tunnel_interface, params.ce_ipv6_addr, params.ipv4_addr
+        let Some((selected, params)) = select_fixed_ip(fixed, prefixes) else {
+            continue;
+        };
+        if !used_ce_ipv6.insert(params.ce_ipv6_addr) {
+            error!(
+                "skipping fixed_ip tunnel '{}': CE IPv6 {} collides with another tunnel",
+                fixed.tunnel_interface, params.ce_ipv6_addr
             );
-            desired.push(DesiredTunnel {
-                tunnel_interface: fixed.tunnel_interface.clone(),
-                tunnel_mtu: fixed.tunnel_mtu,
-                params,
-            });
+            continue;
         }
+        info!(
+            "computed fixed IP params for '{}' from {selected}: ce_ipv6={} ipv4={:?}",
+            fixed.tunnel_interface, params.ce_ipv6_addr, params.ipv4_addr
+        );
+        desired.push(DesiredTunnel {
+            tunnel_interface: fixed.tunnel_interface.clone(),
+            tunnel_mtu: fixed.tunnel_mtu,
+            params,
+        });
     }
 
     desired
+}
+
+/// MAP-E トンネルの目標構成を計算する（一致する MAP Rule がなければ `None`）。
+fn compute_mape(
+    mape: &MapeConfig,
+    rules: &[MapRule],
+    prefixes: &[PrefixCandidate],
+) -> Option<DesiredTunnel> {
+    let Some((selected, params)) = select_from_candidates(
+        rules,
+        prefixes,
+        mape.p_exclude_max,
+        mape.ce_calc.use_v6plus(),
+    ) else {
+        warn!(
+            "no MAP rule matches the IPv6 prefixes for '{}': [{}]",
+            mape.tunnel_interface,
+            format_candidates(prefixes)
+        );
+        return None;
+    };
+    info!(
+        "computed MAP-E params for '{}' from {selected}: ce_ipv6={} ipv4={:?}",
+        mape.tunnel_interface, params.ce_ipv6_addr, params.ipv4_addr
+    );
+    Some(DesiredTunnel {
+        tunnel_interface: mape.tunnel_interface.clone(),
+        tunnel_mtu: mape.tunnel_mtu,
+        params,
+    })
+}
+
+/// 固定 IP トンネルに使うプレフィックスを優先順に試し、最初にパラメータを構成できたものを返す。
+fn select_fixed_ip(
+    fixed: &FixedIpConfig,
+    prefixes: &[PrefixCandidate],
+) -> Option<(PrefixCandidate, MapeParams)> {
+    for candidate in prefixes {
+        match MapeParams::fixed_ip(
+            candidate.addr,
+            candidate.len,
+            fixed.ipv4_addr,
+            fixed.br_addr,
+            fixed.interface_id_bits(),
+        ) {
+            Ok(params) => {
+                log_prefix_ambiguity(&fixed.tunnel_interface, candidate, prefixes);
+                return Some((*candidate, params));
+            }
+            Err(e) => warn!(
+                "cannot build fixed IP params for '{}' from {candidate}: {e}",
+                fixed.tunnel_interface
+            ),
+        }
+    }
+    None
+}
+
+/// 固定 IP 用のプレフィックス候補が複数ある場合にログへ残す。
+///
+/// 選んだものと同じ優先度の候補が他にもあれば選択が恣意的になるため警告し、`prefix_filter` を促す。
+fn log_prefix_ambiguity(iface: &str, selected: &PrefixCandidate, prefixes: &[PrefixCandidate]) {
+    let same_tier_count = prefixes
+        .iter()
+        .filter(|c| c.origin == selected.origin && c.deprecated == selected.deprecated)
+        .count();
+    if same_tier_count > 1 {
+        warn!(
+            "multiple {} IPv6 prefixes available for fixed_ip '{iface}' [{}], selecting {selected}; set prefix_filter to select a specific prefix",
+            selected.origin,
+            format_candidates(prefixes),
+        );
+    } else if prefixes.len() > 1 {
+        debug!(
+            "multiple IPv6 prefixes present for fixed_ip '{iface}' [{}], selected {selected}",
+            format_candidates(prefixes),
+        );
+    }
 }
 
 /// 複数プレフィックス候補から MAP Rule に一致し、計算された CE IPv6 アドレスが受信プレフィックス内に収まるものを選択する。
@@ -707,23 +736,11 @@ fn select_and_compute(
     None
 }
 
-/// IPv6 プレフィックスマッチ: `addr` の上位 `prefix_len` ビットが `prefix` と一致するか
-fn ipv6_prefix_matches(addr: Ipv6Addr, prefix: Ipv6Addr, prefix_len: u8) -> bool {
-    if prefix_len == 0 {
-        return true;
-    }
-    let addr_bits = u128::from_be_bytes(addr.octets());
-    let prefix_bits = u128::from_be_bytes(prefix.octets());
-    let shift = 128u32.saturating_sub(prefix_len as u32);
-    let mask = if shift >= 128 { 0u128 } else { !0u128 << shift };
-    (addr_bits & mask) == (prefix_bits & mask)
-}
-
 #[cfg(test)]
 mod tests {
     use super::{
-        compute_desired_tunnels, exclude_managed_wan_addrs, ipv6_prefix_matches, load_cached_rules,
-        save_cached_rules, select_from_candidates,
+        compute_desired_tunnels, exclude_managed_wan_addrs, load_cached_rules, save_cached_rules,
+        select_from_candidates,
     };
     use crate::config::{Config, FixedIpConfig, MapeConfig, PrefixSource};
     use crate::daemon::lifecycle::DesiredTunnel;
@@ -821,19 +838,6 @@ mod tests {
         let path = dir.path().join("no-such-dir").join("rules.cache");
         save_cached_rules(&path, &[sample_rule()]);
         assert!(!path.exists());
-    }
-
-    #[test]
-    fn test_ipv6_prefix_matches() {
-        let addr: Ipv6Addr = "2400:4050:1234:5678::".parse().unwrap();
-        let prefix: Ipv6Addr = "2400:4050::".parse().unwrap();
-        assert!(ipv6_prefix_matches(addr, prefix, 32));
-        assert!(!ipv6_prefix_matches(
-            "2401:4050:1234:5678::".parse().unwrap(),
-            prefix,
-            32
-        ));
-        assert!(ipv6_prefix_matches(addr, Ipv6Addr::UNSPECIFIED, 0));
     }
 
     #[tokio::test]

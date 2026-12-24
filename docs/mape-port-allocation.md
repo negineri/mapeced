@@ -1,6 +1,6 @@
 # MAP-Eの非連続ポートレンジ算出アルゴリズム
 
-この文書は、mapeced が nftables と tc（`src/nftables/manager.rs`）で
+この文書は、mapeced が nftables と tc（`src/nftables/`）で
 「MAP-Eで許可される非連続ポート集合」へ SNAT する考え方をまとめたものです。
 実際に生成されるルールは `cargo run --example show_nft_rules` と `cargo run --example show_tc_commands` で確認できます。
 
@@ -95,8 +95,8 @@ Mは`M = 16 - A - PSID_LEN`で表せます。
 3. `psid` を `bits[M+PSID_LEN-1 : M]` に埋め込む（`C` の `a` の位置は PSID の位置に含まれるため、ここで上書きされる）
 4. TCP/UDPはchecksumを再計算
 
-tc のフィルタは優先度を指定せずに追加しており、後から追加したものほど先に実行されます。
-`src/nftables/manager.rs` ではこの手順を逆順に追加しています。
+tc のフィルタには昇順の優先度（`pref`）を明示しており、追加した順に実行されます。
+`src/nftables/tc.rs` ではこの手順と同じ順に追加しています。
 
 これは単なるビット置換＋固定値埋め込みなので、`C` と `S` の間で 1対1 対応を作れます。  
 そのため、SNATの割り当てを壊さずに、MAP-E要件のポート集合へ正確に変換できます。
@@ -121,7 +121,7 @@ tc のフィルタは優先度を指定せずに追加しており、後から�
 
 ### パケットマーク
 
-nftables（送信）と tc（受信）が付けるマークは `src/nftables/manager.rs` の `mark` モジュールで定義しています。
+nftables（送信）と tc（受信）が付けるマークは `src/nftables/mod.rs` の `mark` モジュールで定義しています。
 
 | マーク | 対象 |
 |---|---|

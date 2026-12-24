@@ -6,8 +6,8 @@ use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
 use crate::error::MapEError;
+use crate::map::calc::mask_ipv6_prefix;
 use crate::map::static_rules::CeCalcMethod;
-use crate::prefix_watcher::mask_ipv6_prefix;
 
 fn default_p_exclude_max() -> u16 {
     1023
@@ -72,14 +72,7 @@ impl Ipv6PrefixFilter {
                 self.addr, self.len, self.len
             )));
         }
-        if self.addr.is_unspecified()
-            || self.addr.is_loopback()
-            || self.addr.is_multicast()
-            || self.addr.is_unicast_link_local()
-            || self.addr.is_unique_local()
-            || (self.addr.segments()[0] & 0xffc0) == 0xfec0
-            || self.addr.to_ipv4_mapped().is_some()
-        {
+        if !is_routable_global_prefix(self.addr) {
             return Err(MapEError::InvalidConfig(format!(
                 "prefix_filter must be a global unicast prefix, got {self}"
             )));
@@ -305,6 +298,21 @@ impl<'de> Deserialize<'de> for AftrEndpoint {
     }
 }
 
+/// グローバルユニキャスト IPv6 プレフィックスとして利用可能か判定する。
+///
+/// リンクローカル（`fe80::/10`）、ULA（`fc00::/7`）、廃止されたサイトローカル（`fec0::/10`）、
+/// マルチキャスト（`ff00::/8`）、未指定（`::`）、ループバック（`::1`）、
+/// IPv4 射影アドレス（`::ffff:0:0/96`）を除外する。
+pub(crate) fn is_routable_global_prefix(addr: Ipv6Addr) -> bool {
+    !(addr.is_unspecified()
+        || addr.is_loopback()
+        || addr.is_multicast()
+        || addr.is_unicast_link_local()
+        || addr.is_unique_local()
+        || (addr.segments()[0] & 0xffc0) == 0xfec0
+        || addr.to_ipv4_mapped().is_some())
+}
+
 /// AFTR として利用可能な IPv6 アドレスか検証する。
 pub fn is_valid_aftr_ipv6(addr: Ipv6Addr) -> bool {
     !(addr.is_unspecified()
@@ -456,6 +464,22 @@ fn validate_interface_name(name: &str, field: &str) -> Result<(), MapEError> {
     Ok(())
 }
 
+/// インターフェース名を `seen` に登録し、既出ならエラーを返す。
+///
+/// `location` はエラーメッセージで名前の直後に置く補足（例: `" in dslite"`）。
+fn insert_unique_interface<'a>(
+    seen: &mut HashSet<&'a str>,
+    name: &'a str,
+    location: &str,
+) -> Result<(), MapEError> {
+    if !seen.insert(name) {
+        return Err(MapEError::InvalidConfig(format!(
+            "duplicate interface name '{name}'{location} (upstream_interface and all tunnel_interface must be unique)"
+        )));
+    }
+    Ok(())
+}
+
 fn validate_tunnel_mtu(mtu: Option<u32>, field: &str) -> Result<(), MapEError> {
     if let Some(mtu) = mtu {
         if mtu < 1280 {
@@ -507,12 +531,7 @@ impl Config {
 
         if let Some(ref mape) = self.mape {
             mape.validate()?;
-            if !seen_ifaces.insert(mape.tunnel_interface.as_str()) {
-                return Err(MapEError::InvalidConfig(format!(
-                    "duplicate interface name '{}' (upstream_interface and all tunnel_interface must be unique)",
-                    mape.tunnel_interface
-                )));
-            }
+            insert_unique_interface(&mut seen_ifaces, &mape.tunnel_interface, "")?;
         }
 
         let mut seen_iids: HashSet<Ipv6Addr> = HashSet::new();
@@ -520,12 +539,11 @@ impl Config {
 
         for (i, fixed) in self.fixed_ip.iter().enumerate() {
             fixed.validate(i)?;
-            if !seen_ifaces.insert(fixed.tunnel_interface.as_str()) {
-                return Err(MapEError::InvalidConfig(format!(
-                    "duplicate interface name '{}' in fixed_ip[{i}] (upstream_interface and all tunnel_interface must be unique)",
-                    fixed.tunnel_interface
-                )));
-            }
+            insert_unique_interface(
+                &mut seen_ifaces,
+                &fixed.tunnel_interface,
+                &format!(" in fixed_ip[{i}]"),
+            )?;
             if !seen_iids.insert(fixed.interface_id) {
                 return Err(MapEError::InvalidConfig(format!(
                     "duplicate interface_id '{}' across [[fixed_ip]] entries",
@@ -543,12 +561,7 @@ impl Config {
 
         if let Some(ref dslite) = self.dslite {
             dslite.validate()?;
-            if !seen_ifaces.insert(dslite.tunnel_interface.as_str()) {
-                return Err(MapEError::InvalidConfig(format!(
-                    "duplicate interface name '{}' in dslite (upstream_interface and all tunnel_interface must be unique)",
-                    dslite.tunnel_interface
-                )));
-            }
+            insert_unique_interface(&mut seen_ifaces, &dslite.tunnel_interface, " in dslite")?;
         }
 
         Ok(())

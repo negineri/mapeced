@@ -1,5 +1,39 @@
 use std::net::{Ipv4Addr, Ipv6Addr};
 
+/// 上位 `prefix_len` ビットが 1 のマスクを返す（128 を超える値は 128 とみなす）。
+#[inline]
+fn ipv6_prefix_mask(prefix_len: u8) -> u128 {
+    if prefix_len == 0 {
+        0
+    } else {
+        !0u128 << 128u32.saturating_sub(u32::from(prefix_len))
+    }
+}
+
+/// ホストビットを 0 に落として正規化した IPv6 プレフィックスを返す。
+pub fn mask_ipv6_prefix(addr: Ipv6Addr, prefix_len: u8) -> Ipv6Addr {
+    Ipv6Addr::from(u128::from(addr) & ipv6_prefix_mask(prefix_len))
+}
+
+/// IPv6 プレフィックスマッチ: `addr` の上位 `prefix_len` ビットが `prefix` と一致するか
+pub fn ipv6_prefix_matches(addr: Ipv6Addr, prefix: Ipv6Addr, prefix_len: u8) -> bool {
+    mask_ipv6_prefix(addr, prefix_len) == mask_ipv6_prefix(prefix, prefix_len)
+}
+
+/// CE IPv6 アドレスの上位 64 bit（`[rule_ipv6_prefix][EA-bits]`、下位 64 bit は 0）を構成する。
+#[inline]
+fn ce_ipv6_upper_bits(
+    rule_ipv6_prefix: u128,
+    rule_prefix_len: u8,
+    ea_bits: u64,
+    ea_len: u8,
+) -> u128 {
+    let ea_shift = 128u32.saturating_sub(u32::from(rule_prefix_len) + u32::from(ea_len));
+    let base =
+        (rule_ipv6_prefix & ipv6_prefix_mask(rule_prefix_len)) | (u128::from(ea_bits) << ea_shift);
+    base & (u128::MAX << 64)
+}
+
 /// CE プレフィックスから EA-bits を抽出する。
 ///
 /// `ce_prefix` は IPv6 アドレスを big-endian で u128 に格納した値（MSB = IPv6 先頭ビット = bit127）。
@@ -102,19 +136,11 @@ pub fn build_ce_ipv6_rfc(
     psid: u16,
     _psid_len: u8,
 ) -> Ipv6Addr {
-    let prefix_mask = if rule_prefix_len == 0 {
-        0u128
-    } else {
-        !0u128 << (128u32.saturating_sub(u32::from(rule_prefix_len)))
-    };
-    let ea_shift = 128u32.saturating_sub(u32::from(rule_prefix_len) + u32::from(ea_len));
-    let base = (rule_ipv6_prefix & prefix_mask) | ((ea_bits as u128) << ea_shift);
-
     // IID: [0x0000(16)] [IPv4(32)] [PSID(16)]
     // bits 47..16: IPv4（<< 16）, bits 15..0: PSID
     let iid = ((u32::from(ipv4_addr) as u128) << 16) | (psid as u128);
 
-    let upper = base & (u128::MAX << 64);
+    let upper = ce_ipv6_upper_bits(rule_ipv6_prefix, rule_prefix_len, ea_bits, ea_len);
     Ipv6Addr::from(upper | iid)
 }
 
@@ -137,14 +163,6 @@ pub fn build_ce_ipv6_v6plus(
     psid: u16,
     psid_len: u8,
 ) -> Ipv6Addr {
-    let prefix_mask = if rule_prefix_len == 0 {
-        0u128
-    } else {
-        !0u128 << (128u32.saturating_sub(u32::from(rule_prefix_len)))
-    };
-    let ea_shift = 128u32.saturating_sub(u32::from(rule_prefix_len) + u32::from(ea_len));
-    let base = (rule_ipv6_prefix & prefix_mask) | ((ea_bits as u128) << ea_shift);
-
     // IID: [0x00(8)] [IPv4(32)] [PSID right-aligned(16)] [0x00(8)]
     // bits 55..24: IPv4（<< 24）, bits 23..8: PSID 右詰め（<< 8）
     let psid_field: u128 = if psid_len == 0 {
@@ -156,7 +174,7 @@ pub fn build_ce_ipv6_v6plus(
     };
     let iid = ((u32::from(ipv4_addr) as u128) << 24) | (psid_field << 8);
 
-    let upper = base & (u128::MAX << 64);
+    let upper = ce_ipv6_upper_bits(rule_ipv6_prefix, rule_prefix_len, ea_bits, ea_len);
     Ipv6Addr::from(upper | iid)
 }
 
@@ -444,5 +462,18 @@ mod tests {
                 .parse::<Ipv6Addr>()
                 .unwrap()
         );
+    }
+
+    #[test]
+    fn test_ipv6_prefix_matches() {
+        let addr: Ipv6Addr = "2400:4050:1234:5678::".parse().unwrap();
+        let prefix: Ipv6Addr = "2400:4050::".parse().unwrap();
+        assert!(ipv6_prefix_matches(addr, prefix, 32));
+        assert!(!ipv6_prefix_matches(
+            "2401:4050:1234:5678::".parse().unwrap(),
+            prefix,
+            32
+        ));
+        assert!(ipv6_prefix_matches(addr, Ipv6Addr::UNSPECIFIED, 0));
     }
 }
