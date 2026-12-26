@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.3](https://github.com/negineri/mapeced/compare/v0.4.2...v0.4.3) - 2026-12-26
+
+### Other
+
+- 重複コードと巨大関数を整理し、nftables モジュールを分割する ([#93](https://github.com/negineri/mapeced/pull/93))
+
 ## [0.4.2](https://github.com/negineri/mapeced/compare/v0.4.1...v0.4.2) - 2026-12-18
 
 ### Other
